@@ -73,6 +73,7 @@ if (Test-Path $StageDir) {
     Remove-Item -Recurse -Force $StageDir
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+Set-Content -Path (Join-Path $StageDir 'placeholder.txt') -Value 'Bundled kyomi-player staging directory placeholder for tauri-build resource globbing.' -Encoding UTF8
 
 $StagedExe = Join-Path $StageDir 'kyomi-player.exe'
 Copy-Item -Force $BuiltExe $StagedExe

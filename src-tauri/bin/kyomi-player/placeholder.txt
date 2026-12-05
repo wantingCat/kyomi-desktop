@@ -1,0 +1,1 @@
+Bundled kyomi-player staging directory placeholder for tauri-build resource globbing.

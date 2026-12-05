@@ -4,8 +4,8 @@ node_modules
 /.svelte-kit
 /package
 /src-tauri/target
-/src-tauri/bin/kyomi-player
-!/src-tauri/bin/kyomi-player/.gitkeep
+/src-tauri/bin/kyomi-player/*
+!/src-tauri/bin/kyomi-player/placeholder.txt
 /kyomi-player/build
 .env
 .env.*

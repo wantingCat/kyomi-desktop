@@ -65,13 +65,18 @@ jobs:
 
       - name: Build and stage kyomi-player
         run: |
-          $msysRoot = (Get-Command msys2.cmd -ErrorAction SilentlyContinue)?.Source
-          if ($msysRoot) {
-            $msysDir = Split-Path -Parent $msysRoot
-          } else {
-            $msysDir = 'D:\a\_temp\msys64'
+          $candidates = @()
+          if (Get-Command msys2.cmd -ErrorAction SilentlyContinue) {
+            $cygRoot = (& msys2.cmd -c 'cygpath -w /' 2>$null | Select-Object -Last 1)
+            if ($cygRoot) { $candidates += "$cygRoot".Trim() }
           }
+          $candidates += @('C:\msys64', "$env:RUNNER_TEMP\msys64", 'D:\a\_temp\msys64')
+          $msysDir = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ucrt64\bin\cmake.exe')) } | Select-Object -First 1
+          if (-not $msysDir) {
+            throw "Could not locate MSYS2 root containing ucrt64\bin\cmake.exe (checked: $($candidates -join ', '))"
+          }
+          Write-Host "Using MSYS2 root: $msysDir"
           & .\scripts\build-player.ps1 -MsysRoot $msysDir
 
       - name: Build unified Kyomi Desktop installer
-        run: npx tauri build
+        run: npx tauri build --bundles nsis
