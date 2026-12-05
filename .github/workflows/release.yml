@@ -1,0 +1,108 @@
+name: Release Kyomi Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install frontend dependencies & verify checks
+        run: |
+          npm ci
+          npm run check
+          npm test
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup MSYS2 UCRT64 for kyomi-player
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-declarative
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-json-c
+            mingw-w64-ucrt-x86_64-mecab
+
+      - name: Build and stage kyomi-player
+        run: |
+          $candidates = @()
+          if (Get-Command msys2.cmd -ErrorAction SilentlyContinue) {
+            $cygRoot = (& msys2.cmd -c 'cygpath -w /' 2>$null | Select-Object -Last 1)
+            if ($cygRoot) { $candidates += "$cygRoot".Trim() }
+          }
+          $candidates += @('C:\msys64', "$env:RUNNER_TEMP\msys64", 'D:\a\_temp\msys64')
+          $msysDir = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ucrt64\bin\cmake.exe')) } | Select-Object -First 1
+          if (-not $msysDir) {
+            throw "Could not locate MSYS2 root containing ucrt64\bin\cmake.exe (checked: $($candidates -join ', '))"
+          }
+          Write-Host "Using MSYS2 root: $msysDir"
+          & .\scripts\build-player.ps1 -MsysRoot $msysDir
+
+      - name: Build NSIS Windows installer
+        run: npx tauri build --bundles nsis
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          $nsisDir = 'src-tauri\target\release\bundle\nsis'
+          $setup = Get-ChildItem -Path $nsisDir -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $setup) {
+            throw "No *-setup.exe found in $nsisDir"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $setup.FullName).Hash.ToLowerInvariant()
+          "$hash  $($setup.Name)" | Set-Content -Path (Join-Path $nsisDir 'SHA256SUMS.txt') -Encoding UTF8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: Kyomi Desktop ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
