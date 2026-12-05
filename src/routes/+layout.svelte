@@ -1,0 +1,98 @@
+<script lang="ts">
+  import "@fontsource-variable/inter";
+  import "@fontsource-variable/noto-sans-jp";
+  import "@fontsource-variable/space-grotesk";
+  import "$lib/styles/global.css";
+  import { onMount } from "svelte";
+  import { afterNavigate } from "$app/navigation";
+  import { page } from "$app/state";
+  import { app } from "$lib/app.svelte";
+  import { detailsModal } from "$lib/detailsModal.svelte";
+  import TopBar from "$lib/components/TopBar.svelte";
+  import UpdateBanner from "$lib/components/UpdateBanner.svelte";
+  import Toasts from "$lib/components/Toasts.svelte";
+  import DetailsModal from "$lib/components/DetailsModal.svelte";
+  import DownloadModal from "$lib/components/DownloadModal.svelte";
+  import MobileTransferModal from "$lib/components/MobileTransferModal.svelte";
+  import OnboardingWizard from "$lib/components/OnboardingWizard.svelte";
+  import ChangelogModal from "$lib/components/ChangelogModal.svelte";
+  import { changelogModal } from "$lib/changelogModal.svelte";
+
+  let { children } = $props();
+  let main: HTMLElement | undefined = $state();
+
+  onMount(async () => {
+    await app.init();
+    await changelogModal.checkOnLaunch();
+  });
+
+  afterNavigate(({ type, from, to }) => {
+    const samePath = !!from?.url && !!to?.url && from.url.pathname === to.url.pathname;
+    if (type !== "popstate" && !samePath) {
+      main?.scrollTo({ top: 0, behavior: "instant" });
+    }
+  });
+
+  $effect(() => {
+    detailsModal.syncFromUrl(page.url);
+  });
+</script>
+
+<div class="shell">
+  {#if app.loaded && ((app.libraries.length > 0 && app.onboardingDone) || page.url.pathname !== "/")}
+    <TopBar />
+  {/if}
+  <main bind:this={main} id="main-scroll">
+    <UpdateBanner />
+    {@render children()}
+  </main>
+  <DetailsModal />
+  <ChangelogModal />
+</div>
+
+{#if app.onboardingModalOpen}
+  <OnboardingWizard modal onfinish={() => (app.onboardingModalOpen = false)} />
+{/if}
+
+{#if app.downloadTarget}
+  <DownloadModal
+    anilistId={app.downloadTarget.anilistId}
+    title={app.downloadTarget.title}
+    episodeNumber={app.downloadTarget.episodeNumber}
+    epKey={app.downloadTarget.epKey}
+    detail={app.downloadTarget.detail}
+    onclose={() => app.closeDownloadModal()}
+  />
+{/if}
+
+{#if app.mobileTarget}
+  <MobileTransferModal
+    detail={app.mobileTarget.detail}
+    title={app.mobileTarget.title}
+    onclose={() => app.closeMobileModal()}
+  />
+{/if}
+
+<Toasts />
+
+<style>
+  .shell {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+    background: transparent;
+  }
+
+  main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    position: relative;
+    scroll-behavior: smooth;
+  }
+</style>

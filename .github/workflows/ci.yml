@@ -1,0 +1,77 @@
+name: Kyomi Desktop CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install frontend dependencies & run checks
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Setup MSYS2 UCRT64 for kyomi-player
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-declarative
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-json-c
+            mingw-w64-ucrt-x86_64-mecab
+
+      - name: Build and stage kyomi-player
+        run: |
+          $msysRoot = (Get-Command msys2.cmd -ErrorAction SilentlyContinue)?.Source
+          if ($msysRoot) {
+            $msysDir = Split-Path -Parent $msysRoot
+          } else {
+            $msysDir = 'D:\a\_temp\msys64'
+          }
+          & .\scripts\build-player.ps1 -MsysRoot $msysDir
+
+      - name: Build unified Kyomi Desktop installer
+        run: npx tauri build

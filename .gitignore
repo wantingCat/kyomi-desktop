@@ -1,0 +1,16 @@
+.DS_Store
+node_modules
+/build
+/.svelte-kit
+/package
+/src-tauri/target
+/src-tauri/bin/kyomi-player
+!/src-tauri/bin/kyomi-player/.gitkeep
+/kyomi-player/build
+.env
+.env.*
+!.env.example
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+/Kyomi_*-setup.exe
+/Kyomi_*.msi

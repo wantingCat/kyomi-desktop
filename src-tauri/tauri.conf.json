@@ -1,0 +1,83 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kyomi",
+  "version": "1.0.0",
+  "identifier": "io.github.kyomi.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Kyomi · 興味",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 600,
+        "center": true,
+        "maximized": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https: data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; media-src 'self' asset: http://asset.localhost blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/images/**", "$LOCALAPPDATA/**/images/**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Kyomi contributors",
+    "copyright": "Copyright © 2026 Kyomi contributors. Licensed under GPL-3.0-or-later.",
+    "category": "Video",
+    "shortDescription": "Local-first Japanese anime immersion suite",
+    "longDescription": "Kyomi Desktop (興味) combines a local anime library, native RSS/Torznab qBittorrent smart downloading, hands-free Jimaku Japanese subtitle sidecar retiming, bundled kyomi-player hover lookups, vocabulary immersion tracking, two-way AniList sync, and 1-click Send & Sync with Kyomi Mobile (iOS & Android).",
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../LICENSE",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "bin/kyomi-player/**/*"
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["mpv"]
+      },
+      "rpm": {
+        "depends": ["mpv"]
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "installer/nsis-header.bmp",
+        "sidebarImage": "installer/nsis-sidebar.bmp",
+        "installMode": "currentUser"
+      },
+      "wix": {
+        "upgradeCode": "4B89B5E2-91F2-48D3-8C43-37C91E05A2B4",
+        "bannerPath": "installer/wix-banner.bmp",
+        "dialogImagePath": "installer/wix-dialog.bmp"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMyNjk5MDlEOUE3MjY0NkMKUldSc1pIS2FuWkJwd3Fxc1REbXdXU1RlQWR4S2k1MVYvOUQyZDEvMXFCTnpqTS9lVTZFR1dhVTAK",
+      "endpoints": ["https://github.com/wantingCat/kyomi-desktop/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

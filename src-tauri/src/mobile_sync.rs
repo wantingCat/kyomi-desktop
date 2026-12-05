@@ -1,0 +1,1232 @@
+//! 1-Click "Send to Kyomi Mobile" (`mobile_sync.rs` — iOS & Android):
+//! - Discovers Kyomi Mobile (`wifi_transfer_server.dart`) in <50ms via UDP broadcast (`:48888`),
+//!   cached recent device URLs (`pref.mobile_last_url` / `pref.mobile_recent_devices`), and `/24` LAN fallback (`:8080`).
+//! - Streams `.mkv`/`.mp4` episodes in `O(1)` RAM (`reqwest::Body::wrap_stream` + `Content-Length`)
+//!   to `POST /api/upload?series=<Title>&filename=<VideoFile>`, reporting live MB/s & `%`.
+//! - Smart-skips video files whose exact byte size is already present on Mobile (Protocol v2) while updating changed `.ja` sidecars!
+//! - Passes exact AniList metadata on `POST /api/series`, syncs two-way watch progress & saved words (`/api/sync/*`),
+//!   and supports 1-click Yomitan dictionary & AniList session handoff.
+
+use crate::db;
+use crate::service::AppState;
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Semaphore;
+use tokio_util::io::ReaderStream;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRemoteEpisode {
+    pub video_name: String,
+    pub episode_number: Option<f64>,
+    pub video_size_bytes: Option<u64>,
+    pub subtitle_name: Option<String>,
+    pub subtitle_size_bytes: Option<u64>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub completed: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRemoteSeries {
+    pub name: String,
+    pub anilist_id: Option<i64>,
+    pub episodes: Vec<MobileRemoteEpisode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileStatus {
+    pub reachable: bool,
+    pub base_url: String,
+    pub protocol_version: u32,
+    pub platform: Option<String>,
+    pub device_name: Option<String>,
+    pub anilist_connected: bool,
+    pub total_formatted: String,
+    pub series_count: usize,
+    pub dictionary_count: usize,
+    pub dictionaries: Vec<String>,
+    pub series: Vec<MobileRemoteSeries>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTransferProgress {
+    pub file_name: String,
+    pub series_name: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub pct: f64,
+    pub mbps: f64,
+    pub stage: String, // "uploading" | "completed" | "skipped" | "error"
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileEpisodeTransferItem {
+    pub ep_key: String,
+    pub video_path: String,
+    pub subtitle_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSyncStateReport {
+    pub protocol_version: u32,
+    pub pulled_progress: usize,
+    pub pushed_progress: usize,
+    pub pulled_words: usize,
+    pub pushed_words: usize,
+    pub linked_anilist: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileTransferReport {
+    pub uploaded_files: usize,
+    pub skipped_files: usize,
+    pub sync_report: Option<MobileSyncStateReport>,
+}
+
+fn lan_probe_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(380))
+            .timeout(Duration::from_millis(750))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn lan_upload_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub fn normalize_mobile_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.contains(':') {
+        format!("http://{trimmed}")
+    } else {
+        format!("http://{trimmed}:8080")
+    };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default().unwrap_or(8080);
+    Some(format!("{}://{}:{}", parsed.scheme(), host, port))
+}
+
+fn read_saved_last_url(conn: &Connection) -> Option<String> {
+    db::get_setting(conn, "pref.mobile_last_url")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            db::get_setting(conn, "pref.ipad_last_url")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+fn read_recent_device_urls(conn: &Connection) -> Vec<String> {
+    let mut urls: Vec<String> = db::get_setting(conn, "pref.mobile_recent_devices")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    if let Some(last) = read_saved_last_url(conn) {
+        if !urls.iter().any(|u| u.eq_ignore_ascii_case(&last)) {
+            urls.insert(0, last);
+        }
+    }
+    urls
+}
+
+fn remember_mobile_device(conn: &Connection, base_url: &str) {
+    let Some(norm) = normalize_mobile_url(base_url) else {
+        return;
+    };
+    let _ = db::set_setting(conn, "pref.mobile_last_url", &norm);
+    let mut recent = read_recent_device_urls(conn);
+    recent.retain(|u| !u.eq_ignore_ascii_case(&norm));
+    recent.insert(0, norm);
+    recent.truncate(6);
+    if let Ok(json_s) = serde_json::to_string(&recent) {
+        let _ = db::set_setting(conn, "pref.mobile_recent_devices", &json_s);
+    }
+}
+
+async fn probe_kyomi_mobile(base_url: &str) -> Option<MobileStatus> {
+    let norm = normalize_mobile_url(base_url)?;
+    let resp = lan_probe_client()
+        .get(format!("{norm}/api/status"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    if body.get("app").and_then(|a| a.as_str()) != Some("Kyomi") {
+        return None;
+    }
+
+    let protocol_version = body
+        .get("protocolVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    let platform = body
+        .get("platform")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let device_name = body
+        .get("deviceName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let anilist_connected = body
+        .get("anilistConnected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let total_formatted = body
+        .get("totalFormatted")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0 MB")
+        .to_string();
+
+    let mut series_out: Vec<MobileRemoteSeries> = Vec::new();
+    if let Some(arr) = body.get("series").and_then(|v| v.as_array()) {
+        for s in arr {
+            let name = s
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let anilist_id = s.get("anilistId").and_then(|v| v.as_i64());
+            let mut eps_out = Vec::new();
+            if let Some(eps) = s.get("episodes").and_then(|v| v.as_array()) {
+                for ep in eps {
+                    let video_name = ep
+                        .get("videoName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if video_name.is_empty() {
+                        continue;
+                    }
+                    eps_out.push(MobileRemoteEpisode {
+                        video_name,
+                        episode_number: ep.get("episodeNumber").and_then(|v| v.as_f64()),
+                        video_size_bytes: ep.get("videoSizeBytes").and_then(|v| v.as_u64()),
+                        subtitle_name: ep
+                            .get("subtitleName")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        subtitle_size_bytes: ep.get("subtitleSizeBytes").and_then(|v| v.as_u64()),
+                        position_ms: ep.get("positionMs").and_then(|v| v.as_i64()).unwrap_or(0),
+                        duration_ms: ep.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0),
+                        completed: ep.get("completed").and_then(|v| v.as_bool()).unwrap_or(false),
+                        updated_at: ep.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+                    });
+                }
+            }
+            series_out.push(MobileRemoteSeries {
+                name,
+                anilist_id,
+                episodes: eps_out,
+            });
+        }
+    }
+
+    let dicts: Vec<String> = body
+        .get("dictionaries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| d.get("title").and_then(|t| t.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(MobileStatus {
+        reachable: true,
+        base_url: norm,
+        protocol_version,
+        platform,
+        device_name,
+        anilist_connected,
+        total_formatted,
+        series_count: series_out.len(),
+        dictionary_count: dicts.len(),
+        dictionaries: dicts,
+        series: series_out,
+    })
+}
+
+fn local_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+/// Fast UDP broadcast discovery (`:48888`) for Protocol v2 Kyomi Mobile (iOS & Android) devices on any subnet/port.
+fn udp_discover_urls(my_ip: Option<Ipv4Addr>) -> Vec<String> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(65)));
+
+    let payload = b"KYOMI_DISCOVER";
+    let _ = sock.send_to(payload, SocketAddrV4::new(Ipv4Addr::BROADCAST, 48888));
+    if let Some(ip) = my_ip {
+        let o = ip.octets();
+        let subnet_bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
+        let _ = sock.send_to(payload, SocketAddrV4::new(subnet_bcast, 48888));
+    }
+
+    let mut urls = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(160);
+    let mut buf = [0u8; 1024];
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) if n > 0 => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&buf[..n]) {
+                    if val.get("app").and_then(|a| a.as_str()) == Some("Kyomi") {
+                        if let Some(u) = val
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_mobile_url)
+                        {
+                            if !urls.contains(&u) {
+                                urls.push(u);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let fallback = format!("http://{}:8080", src.ip());
+                if !urls.contains(&fallback) {
+                    urls.push(fallback);
+                }
+            }
+            _ => break,
+        }
+    }
+    urls
+}
+
+pub async fn check_mobile_status(st: &AppState, override_url: Option<String>) -> Option<MobileStatus> {
+    let target = override_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| read_saved_last_url(&st.db_read()));
+    let url = target?;
+    let status = probe_kyomi_mobile(&url).await?;
+    remember_mobile_device(&st.db(), &status.base_url);
+    Some(status)
+}
+
+/// Discover all reachable Kyomi Mobile devices (iOS & Android) on LAN:
+/// 1. Explicit `manual_hint`
+/// 2. UDP broadcast (`:48888`) + cached recent device URLs
+/// 3. Bounded `/24` HTTP fallback scan on `:8080`
+pub async fn discover_mobile_devices(
+    st: &AppState,
+    manual_hint: Option<String>,
+) -> Result<Vec<MobileStatus>> {
+    let mut found_devices: Vec<MobileStatus> = Vec::new();
+    let mut tried: HashSet<String> = HashSet::new();
+
+    if let Some(ref hint) = manual_hint.filter(|s| !s.trim().is_empty()) {
+        if let Some(norm) = normalize_mobile_url(hint) {
+            tried.insert(norm.clone());
+            if let Some(found) = probe_kyomi_mobile(&norm).await {
+                remember_mobile_device(&st.db(), &found.base_url);
+                crate::backup::mark_dirty();
+                found_devices.push(found);
+            }
+        }
+    }
+
+    let my_ip = local_lan_ipv4();
+    let udp_urls = tokio::task::spawn_blocking(move || udp_discover_urls(my_ip))
+        .await
+        .unwrap_or_default();
+    let recent_urls = read_recent_device_urls(&st.db_read());
+
+    let mut priority_candidates = Vec::new();
+    for u in udp_urls.into_iter().chain(recent_urls.into_iter()) {
+        if let Some(norm) = normalize_mobile_url(&u) {
+            if tried.insert(norm.clone()) {
+                priority_candidates.push(norm);
+            }
+        }
+    }
+
+    for cand in priority_candidates {
+        if let Some(found) = probe_kyomi_mobile(&cand).await {
+            if !found_devices.iter().any(|d| d.base_url == found.base_url) {
+                remember_mobile_device(&st.db(), &found.base_url);
+                found_devices.push(found);
+            }
+        }
+    }
+
+    if !found_devices.is_empty() {
+        crate::backup::mark_dirty();
+        return Ok(found_devices);
+    }
+
+    let Some(ip) = my_ip else {
+        return Ok(found_devices);
+    };
+    let octets = ip.octets();
+    let sem = Arc::new(Semaphore::new(48));
+    let mut handles = Vec::with_capacity(254);
+
+    for host in 1u8..=254u8 {
+        if host == octets[3] {
+            continue;
+        }
+        let candidate_url = format!("http://{}.{}.{}.{}:8080", octets[0], octets[1], octets[2], host);
+        if !tried.insert(candidate_url.clone()) {
+            continue;
+        }
+        let sem_clone = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_clone.acquire_owned().await.ok()?;
+            probe_kyomi_mobile(&candidate_url).await
+        }));
+    }
+
+    for h in handles {
+        if let Ok(Some(st_ok)) = h.await {
+            if !found_devices.iter().any(|d| d.base_url == st_ok.base_url) {
+                remember_mobile_device(&st.db(), &st_ok.base_url);
+                found_devices.push(st_ok);
+            }
+        }
+    }
+
+    if !found_devices.is_empty() {
+        crate::backup::mark_dirty();
+    }
+
+    Ok(found_devices)
+}
+
+pub async fn discover_mobile(st: &AppState, manual_hint: Option<String>) -> Result<Option<MobileStatus>> {
+    let mut list = discover_mobile_devices(st, manual_hint).await?;
+    Ok(if list.is_empty() {
+        None
+    } else {
+        Some(list.swap_remove(0))
+    })
+}
+
+fn build_series_metadata_payload(conn: &Connection, anilist_id: i64, clean_series: &str) -> Value {
+    if anilist_id <= 0 {
+        return json!({ "name": clean_series });
+    }
+
+    let media_opt = conn
+        .query_row(
+            "SELECT title_romaji, title_english, title_native, description, format, status, season, season_year,
+                    average_score, episodes, studios, genres, cover_color
+             FROM media WHERE anilist_id = ?1",
+            [anilist_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                ))
+            },
+        )
+        .ok();
+
+    let Some((
+        title_romaji,
+        title_english,
+        title_native,
+        description,
+        format,
+        status,
+        season,
+        season_year,
+        average_score,
+        total_episodes,
+        studios_raw,
+        genres_raw,
+        cover_color,
+    )) = media_opt
+    else {
+        return json!({ "name": clean_series, "anilistId": anilist_id });
+    };
+
+    let studio: Option<String> = studios_raw
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .and_then(|v| v.into_iter().next());
+    let genres: Vec<String> = genres_raw
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+
+    let mut ep_map = Map::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT number, title_en, title_ja, title_romaji, air_date, runtime
+         FROM episodes WHERE anilist_id = ?1 AND is_special = 0 ORDER BY number",
+    ) {
+        if let Ok(rows) = stmt.query_map([anilist_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        }) {
+            for (num, ten, tja, trom, air, rt) in rows.flatten() {
+                if num > 0 {
+                    ep_map.insert(
+                        num.to_string(),
+                        json!({
+                            "episodeNumber": num,
+                            "titleEn": ten,
+                            "titleJa": tja,
+                            "titleRomaji": trom,
+                            "airDate": air,
+                            "runtimeMinutes": rt,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    json!({
+        "name": clean_series,
+        "anilistId": anilist_id,
+        "metadata": {
+            "anilistId": anilist_id,
+            "titleRomaji": title_romaji,
+            "titleEnglish": title_english,
+            "titleNative": title_native,
+            "synopsis": description,
+            "format": format,
+            "status": status,
+            "season": season,
+            "seasonYear": season_year,
+            "averageScore": average_score,
+            "totalEpisodes": total_episodes,
+            "studio": studio,
+            "genres": genres,
+            "coverColorHex": cover_color,
+            "episodes": ep_map,
+        }
+    })
+}
+
+async fn stream_file_to_endpoint(
+    app: &AppHandle,
+    endpoint_url: &str,
+    file_path: &Path,
+    display_file_name: &str,
+    series_name: &str,
+    file_index: usize,
+    total_files: usize,
+) -> Result<()> {
+    let meta = tokio::fs::metadata(file_path)
+        .await
+        .with_context(|| format!("Cannot read {}", file_path.display()))?;
+    let total_bytes = meta.len();
+    let file = tokio::fs::File::open(file_path)
+        .await
+        .with_context(|| format!("Cannot open {}", file_path.display()))?;
+
+    let started = Instant::now();
+    let app_prog = app.clone();
+    let fname_prog = display_file_name.to_string();
+    let sname_prog = series_name.to_string();
+    let mut sent: u64 = 0;
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+    let reader_stream = ReaderStream::with_capacity(file, 256 * 1024).map(move |chunk_res| {
+        if let Ok(ref bytes) = chunk_res {
+            sent = sent.saturating_add(bytes.len() as u64);
+            if last_emit.elapsed() >= Duration::from_millis(120) || sent >= total_bytes {
+                last_emit = Instant::now();
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                let mbps = (sent as f64) / (1024.0 * 1024.0) / elapsed;
+                let pct = if total_bytes > 0 {
+                    ((sent as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9)
+                } else {
+                    100.0
+                };
+                let _ = app_prog.emit(
+                    "mobile-transfer-progress",
+                    MobileTransferProgress {
+                        file_name: fname_prog.clone(),
+                        series_name: sname_prog.clone(),
+                        file_index,
+                        total_files,
+                        bytes_sent: sent,
+                        total_bytes,
+                        pct,
+                        mbps,
+                        stage: "uploading".into(),
+                        message: None,
+                    },
+                );
+            }
+        }
+        chunk_res
+    });
+
+    let resp = lan_upload_client()
+        .post(endpoint_url)
+        .header(reqwest::header::CONTENT_LENGTH, total_bytes)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(reqwest::Body::wrap_stream(reader_stream))
+        .send()
+        .await
+        .map_err(|e| anyhow!("Transfer failed for {display_file_name}: {}", e.without_url()))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_txt = resp.text().await.unwrap_or_default();
+        bail!("Mobile device returned HTTP {status} for {display_file_name}: {err_txt}");
+    }
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let mbps = (total_bytes as f64) / (1024.0 * 1024.0) / elapsed;
+    let _ = app.emit(
+        "mobile-transfer-progress",
+        MobileTransferProgress {
+            file_name: display_file_name.to_string(),
+            series_name: series_name.to_string(),
+            file_index,
+            total_files,
+            bytes_sent: total_bytes,
+            total_bytes,
+            pct: 100.0,
+            mbps,
+            stage: "completed".into(),
+            message: Some("Transferred ✓".into()),
+        },
+    );
+
+    Ok(())
+}
+
+/// Stream selected episodes + paired `.ja.srt`/`.ja.ass` sidecar subtitles directly to Kyomi Mobile (iOS & Android)!
+/// Automatically skips identical multi-hundred-MB video files already present on Protocol v2 devices while pushing updated `.ja` subtitles.
+pub async fn transfer_episodes(
+    app: &AppHandle,
+    st: &Arc<AppState>,
+    base_url: &str,
+    anilist_id: Option<i64>,
+    series_title: &str,
+    items: Vec<MobileEpisodeTransferItem>,
+    skip_existing: bool,
+) -> Result<MobileTransferReport> {
+    let norm_base = normalize_mobile_url(base_url)
+        .ok_or_else(|| anyhow!("Invalid Kyomi Mobile address"))?;
+    let clean_series = crate::qbit::sanitize_save_folder_name(series_title);
+    let aid = anilist_id.unwrap_or(0);
+
+    let pre_status = probe_kyomi_mobile(&norm_base).await;
+
+    // 1. Ensure series folder (+ optional Protocol v2 AniList metadata) exists on Mobile (`POST /api/series`)
+    let create_payload = {
+        let conn = st.db_read();
+        build_series_metadata_payload(&conn, aid, &clean_series)
+    };
+    let create_resp = lan_upload_client()
+        .post(format!("{norm_base}/api/series"))
+        .json(&create_payload)
+        .send()
+        .await
+        .map_err(|e| anyhow!("Could not reach Kyomi Mobile at {norm_base}: {}", e.without_url()))?;
+    if !create_resp.status().is_success() {
+        bail!(
+            "Kyomi Mobile rejected series folder creation (HTTP {})",
+            create_resp.status()
+        );
+    }
+
+    remember_mobile_device(&st.db(), &norm_base);
+
+    // Map remote files already present in `clean_series` on Mobile for smart byte-size deduplication
+    let mut remote_videos: HashMap<String, Option<u64>> = HashMap::new();
+    let mut remote_subs: HashMap<String, Option<u64>> = HashMap::new();
+    if let Some(ref mst) = pre_status {
+        if let Some(rem_series) = mst
+            .series
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&clean_series) || (aid > 0 && s.anilist_id == Some(aid)))
+        {
+            for rep in &rem_series.episodes {
+                remote_videos.insert(rep.video_name.to_ascii_lowercase(), rep.video_size_bytes);
+                if let Some(ref sname) = rep.subtitle_name {
+                    remote_subs.insert(sname.to_ascii_lowercase(), rep.subtitle_size_bytes);
+                }
+            }
+        }
+    }
+
+    let mut upload_queue: Vec<(PathBuf, String)> = Vec::new();
+    let mut skipped_files = 0usize;
+
+    for ep in &items {
+        let vpath = PathBuf::from(&ep.video_path);
+        if !vpath.is_file() {
+            continue;
+        }
+        let vname = vpath
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("Episode_{}.mkv", ep.ep_key));
+        let vstem = vpath
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("Episode_{}", ep.ep_key));
+
+        let local_vsize = std::fs::metadata(&vpath).map(|m| m.len()).ok();
+        let skip_vid = skip_existing
+            && local_vsize.is_some()
+            && remote_videos.get(&vname.to_ascii_lowercase()).copied().flatten() == local_vsize;
+
+        if skip_vid {
+            skipped_files += 1;
+        } else {
+            upload_queue.push((vpath.clone(), vname));
+        }
+
+        // Resolve sidecar subtitle: explicit -> linked in DB -> sibling `.ja.srt`/`.ja.ass` on disk
+        let resolved_sub = ep
+            .subtitle_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| crate::subtitles::discover_existing_ja_sidecar(&vpath));
+
+        if let Some(sub_pb) = resolved_sub {
+            let ext = sub_pb
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("srt")
+                .to_ascii_lowercase();
+            let sub_fname_low = sub_pb
+                .file_name()
+                .map(|f| f.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let cc_part = if sub_fname_low.contains(".cc.") { ".cc" } else { "" };
+            let paired_sub_name = format!("{vstem}.ja{cc_part}.{ext}");
+
+            let local_ssize = std::fs::metadata(&sub_pb).map(|m| m.len()).ok();
+            let skip_sub = skip_existing
+                && local_ssize.is_some()
+                && remote_subs
+                    .get(&paired_sub_name.to_ascii_lowercase())
+                    .copied()
+                    .flatten()
+                    == local_ssize;
+
+            if skip_sub {
+                skipped_files += 1;
+            } else {
+                upload_queue.push((sub_pb, paired_sub_name));
+            }
+        }
+    }
+
+    let total_files = upload_queue.len();
+    let mut uploaded_files = 0usize;
+    let enc_series =
+        percent_encoding::utf8_percent_encode(&clean_series, percent_encoding::NON_ALPHANUMERIC);
+
+    for (idx, (local_path, target_name)) in upload_queue.into_iter().enumerate() {
+        let enc_name =
+            percent_encoding::utf8_percent_encode(&target_name, percent_encoding::NON_ALPHANUMERIC);
+        let endpoint = format!("{norm_base}/api/upload?series={enc_series}&filename={enc_name}");
+        stream_file_to_endpoint(
+            app,
+            &endpoint,
+            &local_path,
+            &target_name,
+            &clean_series,
+            idx + 1,
+            total_files,
+        )
+        .await?;
+        uploaded_files += 1;
+    }
+
+    // Best-effort Protocol v2 watch-progress & saved-words sync right after transfer
+    let sync_report = if pre_status.as_ref().map(|s| s.protocol_version >= 2).unwrap_or(false) {
+        sync_mobile_state(app, st, &norm_base).await.ok()
+    } else {
+        None
+    };
+
+    Ok(MobileTransferReport {
+        uploaded_files,
+        skipped_files,
+        sync_report,
+    })
+}
+
+/// 1-click "Send Yomitan Dictionaries to Mobile" (`POST /api/upload-dictionary?filename=<dict.zip>`).
+pub async fn transfer_dictionaries(
+    app: &AppHandle,
+    st: &AppState,
+    base_url: &str,
+) -> Result<usize> {
+    let norm_base = normalize_mobile_url(base_url)
+        .ok_or_else(|| anyhow!("Invalid Kyomi Mobile address"))?;
+    let zips = crate::dictionary::list_shared_dict_zips(&st.data_dir);
+    if zips.is_empty() {
+        bail!("No shared Yomitan .zip dictionaries found yet. Import a Yomitan .zip or click '1-Click Download JMdict + KANJIDIC' in Settings → Subtitles & Dictionaries first.");
+    }
+
+    let total = zips.len();
+    let mut sent = 0usize;
+    for (idx, zip_path) in zips.into_iter().enumerate() {
+        let fname = zip_path
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dictionary.zip".to_string());
+        let enc_name =
+            percent_encoding::utf8_percent_encode(&fname, percent_encoding::NON_ALPHANUMERIC);
+        let endpoint = format!("{norm_base}/api/upload-dictionary?filename={enc_name}");
+        stream_file_to_endpoint(
+            app,
+            &endpoint,
+            &zip_path,
+            &fname,
+            "Yomitan Dictionaries",
+            idx + 1,
+            total,
+        )
+        .await?;
+        sent += 1;
+    }
+
+    remember_mobile_device(&st.db(), &norm_base);
+    Ok(sent)
+}
+
+/// Two-way Protocol v2 sync with Kyomi Mobile (iOS & Android):
+/// 1. Pulls newer episode watch progress from Mobile into Desktop (`watch_progress` + `watch_state` + AniList scrobble queue!)
+/// 2. Pushes Desktop watch progress to Mobile (`/api/sync/progress`)
+/// 3. Syncs bookmarked immersion vocabulary both ways (`/api/sync/words`)
+/// 4. Optionally hands over Desktop's AniList session token if Mobile isn't connected yet (`/api/sync/anilist-auth`)
+pub async fn sync_mobile_state(
+    app: &AppHandle,
+    st: &Arc<AppState>,
+    base_url: &str,
+) -> Result<MobileSyncStateReport> {
+    let norm_base = normalize_mobile_url(base_url)
+        .ok_or_else(|| anyhow!("Invalid Kyomi Mobile address"))?;
+    let status = probe_kyomi_mobile(&norm_base)
+        .await
+        .ok_or_else(|| anyhow!("Could not reach Kyomi Mobile at {norm_base}"))?;
+
+    remember_mobile_device(&st.db(), &norm_base);
+
+    let mut report = MobileSyncStateReport {
+        protocol_version: status.protocol_version,
+        ..Default::default()
+    };
+
+    if status.protocol_version < 2 {
+        return Ok(report);
+    }
+
+    // 1. Pull watch progress from Mobile (`GET /api/sync/progress`)
+    if let Ok(resp) = lan_upload_client()
+        .get(format!("{norm_base}/api/sync/progress"))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                let items_opt = body
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .or_else(|| body.as_array());
+                if let Some(items) = items_opt {
+                    let mut newly_completed: Vec<(i64, i64)> = Vec::new();
+                    {
+                        let conn = st.db();
+                        for it in items {
+                            let Some(aid) = it.get("anilistId").and_then(|v| v.as_i64()).filter(|&id| id > 0) else {
+                                continue;
+                            };
+                            let Some(ep_num) = it
+                                .get("episodeNumber")
+                                .and_then(|v| v.as_f64())
+                                .map(|f| f.round() as i64)
+                                .filter(|&e| e > 0)
+                            else {
+                                continue;
+                            };
+                            let pos_ms = it.get("positionMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let dur_ms = it.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let completed = it
+                                .get("completed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or_else(|| dur_ms > 0 && (pos_ms as f64 / dur_ms as f64) >= 0.88);
+                            let updated_sec = it
+                                .get("updatedAt")
+                                .and_then(|v| v.as_i64())
+                                .map(|ms| if ms > 20_000_000_000 { ms / 1000 } else { ms })
+                                .unwrap_or_else(db::now);
+
+                            let ep_key = ep_num.to_string();
+                            let local_upd: i64 = conn
+                                .query_row(
+                                    "SELECT updated_at FROM watch_progress WHERE anilist_id = ?1 AND ep_key = ?2",
+                                    params![aid, ep_key],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+
+                            if updated_sec > local_upd && (pos_ms > 0 || completed) {
+                                let pos_s = (pos_ms as f64) / 1000.0;
+                                let dur_s = (dur_ms as f64) / 1000.0;
+                                let _ = conn.execute(
+                                    "INSERT INTO watch_progress (anilist_id, ep_key, position, duration, updated_at)
+                                     VALUES (?1, ?2, ?3, ?4, ?5)
+                                     ON CONFLICT(anilist_id, ep_key) DO UPDATE SET
+                                        position = excluded.position,
+                                        duration = excluded.duration,
+                                        updated_at = excluded.updated_at",
+                                    params![aid, ep_key, pos_s, dur_s, updated_sec],
+                                );
+                                report.pulled_progress += 1;
+                            }
+
+                            if completed {
+                                let already_watched: bool = conn
+                                    .query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM watch_state WHERE anilist_id = ?1 AND ep_key = ?2)",
+                                        params![aid, ep_key],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or(false);
+                                if !already_watched {
+                                    let _ = conn.execute(
+                                        "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at) VALUES (?1, ?2, ?3)",
+                                        params![aid, ep_key, updated_sec],
+                                    );
+                                    newly_completed.push((aid, ep_num));
+                                    report.pulled_progress += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    if !newly_completed.is_empty() {
+                        let _ = app.emit("library-changed", ());
+                        let unique_aids: HashSet<i64> =
+                            newly_completed.into_iter().map(|(aid, _)| aid).collect();
+                        for aid in unique_aids {
+                            crate::anilist_sync::on_episode_watched(app, st, aid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Push Desktop watch progress for series present on Mobile (`POST /api/sync/progress`)
+    let remote_aids: HashSet<i64> = status
+        .series
+        .iter()
+        .filter_map(|s| s.anilist_id.filter(|&id| id > 0))
+        .collect();
+    if !remote_aids.is_empty() {
+        let mut push_items = Vec::new();
+        {
+            let conn = st.db_read();
+            for &aid in &remote_aids {
+                let series_name: String = conn
+                    .query_row(
+                        "SELECT COALESCE(title_english, title_romaji, title_native, '') FROM media WHERE anilist_id = ?1",
+                        [aid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                let clean_s = crate::qbit::sanitize_save_folder_name(&series_name);
+
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT COALESCE(wp.ep_key, ws.ep_key) AS ek,
+                            COALESCE(wp.position, 0.0),
+                            COALESCE(wp.duration, 0.0),
+                            COALESCE(wp.updated_at, ws.watched_at, 0),
+                            ws.watched_at IS NOT NULL
+                     FROM watch_state ws
+                     LEFT JOIN watch_progress wp ON wp.anilist_id = ws.anilist_id AND wp.ep_key = ws.ep_key
+                     WHERE ws.anilist_id = ?1
+                     UNION
+                     SELECT wp.ep_key, wp.position, wp.duration, wp.updated_at, ws.watched_at IS NOT NULL
+                     FROM watch_progress wp
+                     LEFT JOIN watch_state ws ON ws.anilist_id = wp.anilist_id AND ws.ep_key = wp.ep_key
+                     WHERE wp.anilist_id = ?1",
+                ) {
+                    if let Ok(rows) = stmt.query_map([aid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, f64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, bool>(4)?,
+                        ))
+                    }) {
+                        for (ek, pos_s, dur_s, upd_sec, is_done) in rows.flatten() {
+                            let Ok(ep_num) = ek.trim().parse::<i64>() else {
+                                continue;
+                            };
+                            let (p_ms, d_ms) = if is_done && dur_s <= 0.0 {
+                                (1440_000i64, 1440_000i64)
+                            } else if is_done {
+                                let d = (dur_s * 1000.0).round() as i64;
+                                (d, d)
+                            } else {
+                                ((pos_s * 1000.0).round() as i64, (dur_s * 1000.0).round() as i64)
+                            };
+                            push_items.push(json!({
+                                "seriesName": clean_s,
+                                "anilistId": aid,
+                                "episodeNumber": ep_num,
+                                "positionMs": p_ms,
+                                "durationMs": d_ms,
+                                "updatedAt": upd_sec * 1000,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !push_items.is_empty() {
+            if let Ok(resp) = lan_upload_client()
+                .post(format!("{norm_base}/api/sync/progress"))
+                .json(&json!({ "items": push_items }))
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        report.pushed_progress =
+                            v.get("updated").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Two-way Saved Words sync (`/api/sync/words`)
+    if let Ok(resp) = lan_upload_client()
+        .get(format!("{norm_base}/api/sync/words?since=0"))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                if let Some(words) = body.get("words").and_then(|v| v.as_array()) {
+                    let conn = st.db();
+                    for w in words {
+                        let expr = w.get("expression").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let reading = w.get("reading").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let gloss = w.get("glossarySummary").or_else(|| w.get("glossary_summary")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let sentence = w.get("sentence").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if expr.is_empty() {
+                            continue;
+                        }
+                        let ts_sec = w
+                            .get("createdAt")
+                            .or_else(|| w.get("created_at"))
+                            .and_then(|v| v.as_i64())
+                            .map(|ms| if ms > 20_000_000_000 { ms / 1000 } else { ms })
+                            .unwrap_or_else(db::now);
+                        let gloss_json = serde_json::to_string(&vec![gloss]).unwrap_or_else(|_| "[]".into());
+                        let ins = conn
+                            .execute(
+                                "INSERT OR IGNORE INTO immersion_words (expression, reading, glossary_json, first_seen_at, last_seen_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                                params![expr, reading, gloss_json, ts_sec],
+                            )
+                            .unwrap_or(0);
+                        if ins > 0 {
+                            report.pulled_words += 1;
+                        }
+                        if !sentence.is_empty() {
+                            if let Ok(wid) = conn.query_row(
+                                "SELECT id FROM immersion_words WHERE expression = ?1 AND reading = ?2",
+                                params![expr, reading],
+                                |r| r.get::<_, i64>(0),
+                            ) {
+                                let _ = conn.execute(
+                                    "INSERT OR IGNORE INTO immersion_contexts (word_id, sentence, matched_surface, created_at)
+                                     VALUES (?1, ?2, ?3, ?4)",
+                                    params![wid, sentence, expr, ts_sec],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let desktop_words: Vec<Value> = {
+        let conn = st.db_read();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT w.expression, w.reading, w.glossary_json, w.last_seen_at,
+                    COALESCE((SELECT c.sentence FROM immersion_contexts c WHERE c.word_id = w.id ORDER BY c.created_at DESC LIMIT 1), '')
+             FROM immersion_words w
+             ORDER BY w.last_seen_at DESC LIMIT 400",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (expr, reading, gloss_json, seen_sec, sent) in rows.flatten() {
+                    let gloss_summary = serde_json::from_str::<Vec<String>>(&gloss_json)
+                        .ok()
+                        .map(|v| v.join("; "))
+                        .unwrap_or_default();
+                    out.push(json!({
+                        "expression": expr,
+                        "reading": reading,
+                        "glossarySummary": gloss_summary,
+                        "sentence": sent,
+                        "createdAt": seen_sec * 1000,
+                    }));
+                }
+            }
+        }
+        out
+    };
+
+    if !desktop_words.is_empty() {
+        if let Ok(resp) = lan_upload_client()
+            .post(format!("{norm_base}/api/sync/words"))
+            .json(&json!({ "words": desktop_words }))
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    report.pushed_words =
+                        v.get("inserted").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
+                }
+            }
+        }
+    }
+
+    // 4. Optional 1-click AniList token handoff if Desktop is logged in and Mobile isn't yet
+    if !status.anilist_connected {
+        let desktop_token = db::get_setting(&st.db_read(), "anilist.token")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(tok) = desktop_token {
+            if let Ok(resp) = lan_upload_client()
+                .post(format!("{norm_base}/api/sync/anilist-auth"))
+                .json(&json!({ "token": tok }))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    report.linked_anilist = true;
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_mobile_lan_urls() {
+        assert_eq!(
+            normalize_mobile_url("192.168.1.44").as_deref(),
+            Some("http://192.168.1.44:8080")
+        );
+        assert_eq!(
+            normalize_mobile_url("192.168.1.44:8088/").as_deref(),
+            Some("http://192.168.1.44:8088")
+        );
+        assert_eq!(
+            normalize_mobile_url("http://10.0.0.12:8080/").as_deref(),
+            Some("http://10.0.0.12:8080")
+        );
+    }
+}
