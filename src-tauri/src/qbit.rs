@@ -30,9 +30,21 @@ pub struct QbitStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QbitEpisodeProgress {
+    pub anilist_id: i64,
+    pub season: i64,
+    pub episode: i64,
+    pub progress: f64,
+    pub size: i64,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QbitDownloadLive {
     pub info_hash: String,
     pub anilist_id: i64,
+    pub related_anilist_ids: Vec<i64>,
     pub ep_key: Option<String>,
     pub name: String,
     pub state: String,
@@ -55,6 +67,8 @@ pub struct QbitDownloadLive {
     pub paused_episodes: Vec<i64>,
     pub active_episodes: Vec<i64>,
     pub next_priority_episode: Option<i64>,
+    pub next_priority_season: Option<i64>,
+    pub episode_progress: Vec<QbitEpisodeProgress>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,9 +115,10 @@ pub struct RawQbitTorrentFile {
     pub priority: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentFileRole {
-    Episode(i64),
+    Episode { season: i64, episode: i64 },
+    Movie { number: i64 },
     Extra,
 }
 
@@ -113,6 +128,7 @@ pub struct ClassifiedTorrentFile {
     pub rel_name: String,
     pub role: TorrentFileRole,
     pub is_video: bool,
+    pub size: i64,
     pub progress: f64,
     pub priority: i32,
 }
@@ -1795,15 +1811,120 @@ fn is_companion_sub_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Classify raw qBittorrent file entries into main numbered episodes vs non-episode extras.
+/// Read already-cached mainline TV season chain (`Season 1`, `Season 2`, ...) from SQLite without blocking on HTTP.
+fn cached_season_chain_from_db(conn: &Connection, base: i64) -> Vec<i64> {
+    if base <= 0 {
+        return Vec::new();
+    }
+    let base_format = db::media_lite(conn, base)
+        .ok()
+        .flatten()
+        .and_then(|m| m.format)
+        .unwrap_or_default();
+
+    let mut visited: HashSet<i64> = HashSet::new();
+    let mut queue: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+    queue.push_back(base);
+    visited.insert(base);
+
+    while let Some(cur) = queue.pop_front() {
+        if visited.len() > 40 {
+            break;
+        }
+        let Ok(rels) = db::relations(conn, cur) else { continue };
+        for r in rels {
+            if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
+                continue;
+            }
+            let is_mainline = matches!(r.relation_type.as_str(), "PREQUEL" | "SEQUEL")
+                || (r.relation_type == "SUMMARY" && r.format.as_deref() == Some("MOVIE"));
+            if is_mainline && visited.insert(r.related_id) {
+                queue.push_back(r.related_id);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for id in &visited {
+        if let Ok(Some(m)) = db::media_lite(conn, *id) {
+            let fmt = m.format.as_deref().unwrap_or("");
+            if matches!(fmt, "TV" | "TV_SHORT" | "ONA") || fmt == base_format {
+                let start = m.start_date.unwrap_or_else(|| "9999".into());
+                let year = m.season_year.unwrap_or(9999);
+                entries.push((*id, start, year));
+            }
+        }
+    }
+    entries.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
+    let mut chain: Vec<i64> = entries.into_iter().map(|(id, ..)| id).collect();
+    if !chain.contains(&base) {
+        chain.insert(0, base);
+    }
+    chain
+}
+
+static WARMED_FRANCHISE_CHAINS: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+
+fn spawn_franchise_chain_warmup_once(st: &AppState, base: i64) {
+    if base <= 0 {
+        return;
+    }
+    let set = WARMED_FRANCHISE_CHAINS.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_spawn = set
+        .lock()
+        .map(|mut g| g.insert(base))
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    // Warm sequel metadata via a lightweight async task using Providers + db
+    let db_path = st.data_dir.join("kyomi.db");
+    tauri::async_runtime::spawn(async move {
+        let http_providers = crate::providers::Providers::new();
+        let Ok(conn) = db::open(&db_path) else { return };
+        let token = db::get_setting(&conn, "anilist.token")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let mut visited: HashSet<i64> = HashSet::new();
+        let mut queue: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+        queue.push_back(base);
+        visited.insert(base);
+        while let Some(cur) = queue.pop_front() {
+            if visited.len() > 24 {
+                break;
+            }
+            if db::media_lite(&conn, cur).ok().flatten().is_none() {
+                if let Ok(m) = http_providers.anilist_media_authed(cur, token.as_deref()).await {
+                    let _ = crate::store::upsert_media(&conn, &m);
+                }
+            }
+            if let Ok(rels) = db::relations(&conn, cur) {
+                for r in rels {
+                    if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
+                        continue;
+                    }
+                    if matches!(r.relation_type.as_str(), "PREQUEL" | "SEQUEL" | "SUMMARY")
+                        && visited.insert(r.related_id)
+                    {
+                        queue.push_back(r.related_id);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Classify raw qBittorrent file entries into season-aware episodes, movies, and non-episode extras.
 pub fn classify_torrent_files(
     raw_files: &[RawQbitTorrentFile],
     prequel_offset: i64,
     total_series_episodes: Option<i64>,
 ) -> Vec<ClassifiedTorrentFile> {
-    let mut prelim: Vec<(usize, String, bool, bool, Option<i64>, f64, i32)> =
+    let mut prelim: Vec<(usize, String, bool, i64, TorrentFileRole, f64, i32)> =
         Vec::with_capacity(raw_files.len());
-    let mut video_candidates = 0usize;
+    let mut unnumbered_videos = 0usize;
+    let mut total_non_extra_videos = 0usize;
 
     for (pos, rf) in raw_files.iter().enumerate() {
         let idx = rf.index.unwrap_or(pos);
@@ -1823,58 +1944,113 @@ pub fn classify_torrent_files(
         let is_vid = crate::parser::is_video_file(rel_path);
         let is_sub = is_companion_sub_extension(rel_path);
 
-        if is_vid && !in_extra_dir {
-            video_candidates += 1;
-        }
-
         if in_extra_dir || (!is_vid && !is_sub) {
-            prelim.push((idx, rf.name.clone(), is_vid, true, None, rf.progress, rf.priority));
+            prelim.push((
+                idx,
+                rf.name.clone(),
+                is_vid,
+                rf.size,
+                TorrentFileRole::Extra,
+                rf.progress,
+                rf.priority,
+            ));
             continue;
         }
 
+        let sub_season = sub_dirs
+            .iter()
+            .rev()
+            .find_map(|d| crate::parser::parse_folder(d).season);
         let parsed = crate::parser::parse_filename(file_name);
-        if parsed.extra || parsed.special.is_some() || parsed.episode_fraction {
-            prelim.push((idx, rf.name.clone(), is_vid, true, None, rf.progress, rf.priority));
+
+        if parsed.extra {
+            prelim.push((
+                idx,
+                rf.name.clone(),
+                is_vid,
+                rf.size,
+                TorrentFileRole::Extra,
+                rf.progress,
+                rf.priority,
+            ));
             continue;
         }
 
+        if parsed.special == Some(crate::parser::SpecialKind::Movie) {
+            let m_num = parsed.special_number.unwrap_or(1).max(1) as i64;
+            prelim.push((
+                idx,
+                rf.name.clone(),
+                is_vid,
+                rf.size,
+                TorrentFileRole::Movie { number: m_num },
+                rf.progress,
+                rf.priority,
+            ));
+            continue;
+        }
+
+        if parsed.special.is_some() || parsed.episode_fraction {
+            prelim.push((
+                idx,
+                rf.name.clone(),
+                is_vid,
+                rf.size,
+                TorrentFileRole::Extra,
+                rf.progress,
+                rf.priority,
+            ));
+            continue;
+        }
+
+        if is_vid {
+            total_non_extra_videos += 1;
+        }
+
+        let raw_season = parsed.season.or(sub_season).map(|s| s as i64);
         let mut ep_num = parsed.episode.map(|e| e as i64);
         if let Some(ep) = ep_num {
-            if prequel_offset > 0 && ep > prequel_offset {
+            if raw_season.is_none() && prequel_offset > 0 && ep > prequel_offset {
                 let shifted = ep - prequel_offset;
-                if total_series_episodes.map(|tot| tot <= 0 || shifted <= tot + 4).unwrap_or(true) {
+                if total_series_episodes
+                    .map(|tot| tot <= 0 || shifted <= tot + 4)
+                    .unwrap_or(true)
+                {
                     ep_num = Some(shifted);
                 }
             }
+        } else if is_vid {
+            unnumbered_videos += 1;
         }
 
-        prelim.push((idx, rf.name.clone(), is_vid, false, ep_num, rf.progress, rf.priority));
+        let role = if let Some(ep) = ep_num.filter(|&e| e > 0) {
+            let season = raw_season.unwrap_or(1).max(1);
+            TorrentFileRole::Episode { season, episode: ep }
+        } else {
+            TorrentFileRole::Extra
+        };
+
+        prelim.push((idx, rf.name.clone(), is_vid, rf.size, role, rf.progress, rf.priority));
     }
 
     // Single-movie torrent fallback: if there is exactly 1 non-extra video file and no episode number in its title, treat it as Episode 1
-    let single_movie = video_candidates == 1
-        && prelim
-            .iter()
-            .filter(|(_, _, is_vid, is_ext, _, _, _)| *is_vid && !*is_ext)
-            .all(|(_, _, _, _, ep, _, _)| ep.is_none());
+    let single_movie = total_non_extra_videos == 1 && unnumbered_videos == 1;
 
     prelim
         .into_iter()
-        .map(|(index, rel_name, is_video, is_extra, ep_opt, progress, priority)| {
-            let role = if is_extra {
-                TorrentFileRole::Extra
-            } else if let Some(ep) = ep_opt.filter(|&e| e > 0) {
-                TorrentFileRole::Episode(ep)
-            } else if single_movie && is_video {
-                TorrentFileRole::Episode(1)
-            } else {
-                TorrentFileRole::Extra
-            };
+        .map(|(index, rel_name, is_video, size, mut role, progress, priority)| {
+            if single_movie && is_video && role == TorrentFileRole::Extra {
+                role = TorrentFileRole::Episode {
+                    season: 1,
+                    episode: 1,
+                };
+            }
             ClassifiedTorrentFile {
                 index,
                 rel_name,
                 role,
                 is_video,
+                size,
                 progress,
                 priority,
             }
@@ -1883,62 +2059,60 @@ pub fn classify_torrent_files(
 }
 
 /// Compute target qBittorrent `filePrio` (`0` = skip, `1` = normal, `6` = high, `7` = maximal)
-/// for every file in a batch torrent:
-/// - `batch_mode == "range"`: unselected episodes AND non-episode extras get `0` (Do Not Download);
-///   within `selected_eps`, the first incomplete episode from `anchor_ep` gets `7` (`Maximal`),
-///   the next 10 incomplete selected episodes get `6` (`High`), and the rest get `1` (`Normal`).
-/// - `batch_mode == "all"` (when `smart_enabled`): downloads everything (including extras at `1` / low priority after episodes),
-///   giving the first incomplete episode from `anchor_ep` `7` (`Maximal`) and the next 10 incomplete episodes `6` (`High`).
+/// across single-season or multi-season (`S1 -> S2 -> Movies -> Extras`) batch torrents!
 pub fn compute_smart_file_priorities(
     files: &[ClassifiedTorrentFile],
     smart_enabled: bool,
     batch_mode: &str,
     anchor_ep: i64,
     selected_eps: Option<&BTreeSet<i64>>,
-) -> (HashMap<usize, i32>, Option<i64>) {
+) -> (HashMap<usize, i32>, Option<(i64, i64)>) {
     let is_range = batch_mode.eq_ignore_ascii_case("range") && selected_eps.is_some();
 
-    let mut ep_incomplete: BTreeMap<i64, bool> = BTreeMap::new();
+    let mut ep_incomplete: BTreeMap<(i64, i64), bool> = BTreeMap::new();
     for f in files {
-        if let TorrentFileRole::Episode(ep) = f.role {
+        if let TorrentFileRole::Episode { season, episode } = f.role {
             let inc = f.progress < 0.9999;
             ep_incomplete
-                .entry(ep)
+                .entry((season, episode))
                 .and_modify(|v| *v |= inc)
                 .or_insert(inc);
         }
     }
 
-    let allowed_eps: Vec<i64> = ep_incomplete
+    let primary_season = ep_incomplete.keys().next().map(|(s, _)| *s).unwrap_or(1);
+
+    let allowed_keys: Vec<(i64, i64)> = ep_incomplete
         .keys()
         .copied()
-        .filter(|ep| {
+        .filter(|&(season, ep)| {
             if let Some(sel) = selected_eps.filter(|_| is_range) {
-                sel.contains(ep)
+                season == primary_season && sel.contains(&ep)
             } else {
                 true
             }
         })
         .collect();
 
-    let mut ordered_incomplete: Vec<i64> = Vec::new();
-    for &ep in &allowed_eps {
-        if ep >= anchor_ep && ep_incomplete.get(&ep).copied().unwrap_or(false) {
-            ordered_incomplete.push(ep);
+    let anchor_key = (primary_season, anchor_ep.max(1));
+    let mut ordered_incomplete: Vec<(i64, i64)> = Vec::new();
+    for &key in &allowed_keys {
+        if key >= anchor_key && ep_incomplete.get(&key).copied().unwrap_or(false) {
+            ordered_incomplete.push(key);
         }
     }
-    for &ep in &allowed_eps {
-        if ep < anchor_ep && ep_incomplete.get(&ep).copied().unwrap_or(false) {
-            ordered_incomplete.push(ep);
+    for &key in &allowed_keys {
+        if key < anchor_key && ep_incomplete.get(&key).copied().unwrap_or(false) {
+            ordered_incomplete.push(key);
         }
     }
 
-    let maximal_ep: Option<i64> = if smart_enabled {
+    let maximal_key: Option<(i64, i64)> = if smart_enabled {
         ordered_incomplete.first().copied()
     } else {
         None
     };
-    let high_eps: HashSet<i64> = if smart_enabled {
+    let high_keys: HashSet<(i64, i64)> = if smart_enabled {
         ordered_incomplete.iter().skip(1).take(10).copied().collect()
     } else {
         HashSet::new()
@@ -1947,16 +2121,17 @@ pub fn compute_smart_file_priorities(
     let mut desired: HashMap<usize, i32> = HashMap::with_capacity(files.len());
     for f in files {
         let target_prio = match f.role {
-            TorrentFileRole::Extra => {
+            TorrentFileRole::Extra | TorrentFileRole::Movie { .. } => {
                 if is_range {
                     if f.progress >= 0.9999 { 1 } else { 0 }
                 } else {
                     1
                 }
             }
-            TorrentFileRole::Episode(ep) => {
+            TorrentFileRole::Episode { season, episode } => {
+                let key = (season, episode);
                 let selected = if let Some(sel) = selected_eps.filter(|_| is_range) {
-                    sel.contains(&ep)
+                    season == primary_season && sel.contains(&episode)
                 } else {
                     true
                 };
@@ -1964,9 +2139,9 @@ pub fn compute_smart_file_priorities(
                     if f.progress >= 0.9999 { 1 } else { 0 }
                 } else if !smart_enabled || f.progress >= 0.9999 {
                     1
-                } else if maximal_ep == Some(ep) {
+                } else if maximal_key == Some(key) {
                     7
-                } else if high_eps.contains(&ep) {
+                } else if high_keys.contains(&key) {
                     6
                 } else {
                     1
@@ -1976,7 +2151,7 @@ pub fn compute_smart_file_priorities(
         desired.insert(f.index, target_prio);
     }
 
-    (desired, maximal_ep)
+    (desired, maximal_key)
 }
 
 #[derive(Debug, Clone)]
@@ -2015,22 +2190,54 @@ fn notified_completed_files() -> &'static Mutex<HashSet<String>> {
     NOTIFIED_COMPLETED_FILES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-async fn fetch_qbit_torrent_files(base_url: &str, hash: &str) -> Option<Vec<RawQbitTorrentFile>> {
-    let url = format!("{base_url}/api/v2/torrents/files?hash={hash}");
-    let resp = attach_qbit_headers(qbit_http().get(&url), base_url)
-        .timeout(Duration::from_millis(1500))
+async fn qbit_get_with_relogin(
+    base_url: &str,
+    url: &str,
+    username: &str,
+    password: &str,
+    timeout_ms: u64,
+) -> Option<reqwest::Response> {
+    let mut resp = attach_qbit_headers(qbit_http().get(url), base_url)
+        .timeout(Duration::from_millis(timeout_ms))
         .send()
         .await
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    if matches!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
+    ) && (!username.is_empty() || !password.is_empty())
+    {
+        if login_if_needed(base_url, username, password).await.is_ok() {
+            resp = attach_qbit_headers(qbit_http().get(url), base_url)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+                .ok()?;
+        }
     }
+    if resp.status().is_success() {
+        Some(resp)
+    } else {
+        None
+    }
+}
+
+async fn fetch_qbit_torrent_files(
+    base_url: &str,
+    hash: &str,
+    username: &str,
+    password: &str,
+) -> Option<Vec<RawQbitTorrentFile>> {
+    let url = format!("{base_url}/api/v2/torrents/files?hash={hash}");
+    let resp = qbit_get_with_relogin(base_url, &url, username, password, 4000).await?;
     resp.json::<Vec<RawQbitTorrentFile>>().await.ok()
 }
 
 async fn apply_qbit_file_priority_diff(
     base_url: &str,
     hash: &str,
+    username: &str,
+    password: &str,
     files: &[ClassifiedTorrentFile],
     desired: &HashMap<usize, i32>,
 ) -> bool {
@@ -2051,15 +2258,34 @@ async fn apply_qbit_file_priority_diff(
     for (prio, ids) in by_prio {
         let id_str = ids.join("|");
         let prio_str = prio.to_string();
-        let res = attach_qbit_headers(qbit_http().post(&prio_url), base_url)
+        let mut res = attach_qbit_headers(qbit_http().post(&prio_url), base_url)
             .form(&[
                 ("hash", hash),
                 ("id", id_str.as_str()),
                 ("priority", prio_str.as_str()),
             ])
-            .timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_millis(3000))
             .send()
             .await;
+        if let Ok(ref r) = res {
+            if matches!(
+                r.status(),
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
+            ) && (!username.is_empty() || !password.is_empty())
+            {
+                if login_if_needed(base_url, username, password).await.is_ok() {
+                    res = attach_qbit_headers(qbit_http().post(&prio_url), base_url)
+                        .form(&[
+                            ("hash", hash),
+                            ("id", id_str.as_str()),
+                            ("priority", prio_str.as_str()),
+                        ])
+                        .timeout(Duration::from_millis(3000))
+                        .send()
+                        .await;
+                }
+            }
+        }
         if !matches!(res, Ok(r) if r.status().is_success()) {
             all_ok = false;
         }
@@ -2076,9 +2302,10 @@ async fn reconcile_and_list_downloads(
     st: &AppState,
     collect_completed_videos: bool,
 ) -> Result<(Vec<QbitDownloadLive>, bool, Vec<PathBuf>)> {
-    let (base_url, smart_enabled, db_rows, media_meta) = {
+    let (base_url, username, password, smart_enabled, db_rows, media_meta) = {
         let conn = st.db_read();
         let base = qbit_base_url(&conn);
+        let (u, p, _) = qbit_credentials(&conn);
         let smart = db::get_setting(&conn, "pref.smart_download_priority")
             .ok()
             .flatten()
@@ -2114,7 +2341,7 @@ async fn reconcile_and_list_downloads(
             .flatten()
             .collect();
 
-        let mut meta_map: HashMap<i64, (i64, Option<i64>)> = HashMap::new();
+        let mut meta_map: HashMap<i64, (i64, Option<i64>, Vec<i64>)> = HashMap::new();
         for row in &rows {
             if row.anilist_id > 0 && !meta_map.contains_key(&row.anilist_id) {
                 let pre = compute_prequel_offset_for_media(&conn, row.anilist_id);
@@ -2126,10 +2353,11 @@ async fn reconcile_and_list_downloads(
                     )
                     .ok()
                     .flatten();
-                meta_map.insert(row.anilist_id, (pre, tot));
+                let chain = cached_season_chain_from_db(&conn, row.anilist_id);
+                meta_map.insert(row.anilist_id, (pre, tot, chain));
             }
         }
-        (base, smart, rows, meta_map)
+        (base, u, p, smart, rows, meta_map)
     };
 
     let mut by_hash: HashMap<String, TrackedDbRow> = HashMap::new();
@@ -2145,16 +2373,10 @@ async fn reconcile_and_list_downloads(
     }
 
     let info_url = format!("{base_url}/api/v2/torrents/info");
-    let Ok(resp) = attach_qbit_headers(qbit_http().get(&info_url), &base_url)
-        .timeout(Duration::from_millis(1500))
-        .send()
-        .await
+    let Some(resp) = qbit_get_with_relogin(&base_url, &info_url, &username, &password, 4000).await
     else {
         return Ok((Vec::new(), false, Vec::new()));
     };
-    if !resp.status().is_success() {
-        return Ok((Vec::new(), false, Vec::new()));
-    }
     let raw_list: Vec<RawQbitTorrentInfo> = resp.json().await.unwrap_or_default();
 
     let mut out = Vec::new();
@@ -2212,7 +2434,7 @@ async fn reconcile_and_list_downloads(
             continue;
         };
 
-        let completed = item.progress >= 0.999
+        let mut completed = item.progress >= 0.999
             || matches!(
                 item.state.as_str(),
                 "uploading" | "stalledUP" | "queuedUP" | "pausedUP" | "stoppedUP" | "forcedUP" | "checkingUP"
@@ -2228,48 +2450,83 @@ async fn reconcile_and_list_downloads(
         let mut paused_episodes: Vec<i64> = Vec::new();
         let mut active_episodes: Vec<i64> = Vec::new();
         let mut next_priority_episode: Option<i64> = None;
+        let mut next_priority_season: Option<i64> = None;
+        let mut episode_progress: Vec<QbitEpisodeProgress> = Vec::new();
+        let mut related_ids_set: BTreeSet<i64> = BTreeSet::new();
+        if tracked.anilist_id > 0 {
+            related_ids_set.insert(tracked.anilist_id);
+        }
+        let mut effective_progress = item.progress.clamp(0.0, 1.0);
 
         if should_inspect_files && !h_low.is_empty() {
-            if let Some(raw_files) = fetch_qbit_torrent_files(&base_url, &h_low).await {
+            if let Some(raw_files) =
+                fetch_qbit_torrent_files(&base_url, &h_low, &username, &password).await
+            {
                 if !raw_files.is_empty() {
-                    let (prequel_off, series_tot) = media_meta
+                    let (prequel_off, series_tot, season_chain) = media_meta
                         .get(&tracked.anilist_id)
-                        .copied()
-                        .unwrap_or((0, None));
-                    let mut classified = classify_torrent_files(&raw_files, prequel_off, series_tot);
+                        .cloned()
+                        .unwrap_or_else(|| (0, None, Vec::new()));
+                    let mut classified =
+                        classify_torrent_files(&raw_files, prequel_off, series_tot);
 
-                    let distinct_eps: BTreeSet<i64> = classified
-                        .iter()
-                        .filter_map(|f| match f.role {
-                            TorrentFileRole::Episode(e) => Some(e),
-                            TorrentFileRole::Extra => None,
-                        })
-                        .collect();
-                    if distinct_eps.len() > 1 {
+                    let mut distinct_keys: BTreeSet<(i64, i64)> = BTreeSet::new();
+                    let mut max_season_seen = 1i64;
+                    for f in &classified {
+                        if let TorrentFileRole::Episode { season, episode } = f.role {
+                            distinct_keys.insert((season, episode));
+                            if season > max_season_seen {
+                                max_season_seen = season;
+                            }
+                        }
+                    }
+                    if distinct_keys.len() > 1 {
                         is_batch = true;
+                    }
+                    if max_season_seen > 1 && season_chain.len() < max_season_seen as usize {
+                        spawn_franchise_chain_warmup_once(st, tracked.anilist_id);
+                    }
+                    for s in 1..=max_season_seen {
+                        if let Some(&sid) = season_chain.get((s - 1) as usize) {
+                            if sid > 0 {
+                                related_ids_set.insert(sid);
+                            }
+                        }
                     }
 
                     if (is_batch || is_range_mode) && (smart_enabled || is_range_mode) {
                         let anchor = tracked.ep_start.unwrap_or(1).max(1);
-                        let (desired, max_ep) = compute_smart_file_priorities(
+                        let (desired, max_key) = compute_smart_file_priorities(
                             &classified,
                             smart_enabled,
                             &tracked.batch_mode,
                             anchor,
                             tracked.selected_eps.as_ref(),
                         );
-                        next_priority_episode = max_ep;
+                        if let Some((ms, me)) = max_key {
+                            next_priority_season = Some(ms);
+                            next_priority_episode = Some(me);
+                        }
 
                         if smart_enabled && !item.f_l_piece_prio && !completed {
                             let fl_url = format!("{base_url}/api/v2/torrents/toggleFirstLastPiecePrio");
                             let _ = attach_qbit_headers(qbit_http().post(&fl_url), &base_url)
                                 .form(&[("hashes", h_low.as_str())])
-                                .timeout(Duration::from_millis(1200))
+                                .timeout(Duration::from_millis(1500))
                                 .send()
                                 .await;
                         }
 
-                        if apply_qbit_file_priority_diff(&base_url, &h_low, &classified, &desired).await {
+                        if apply_qbit_file_priority_diff(
+                            &base_url,
+                            &h_low,
+                            &username,
+                            &password,
+                            &classified,
+                            &desired,
+                        )
+                        .await
+                        {
                             for cf in &mut classified {
                                 if let Some(&p) = desired.get(&cf.index) {
                                     cf.priority = p;
@@ -2289,8 +2546,19 @@ async fn reconcile_and_list_downloads(
                     }
 
                     let save_base = Path::new(&item.save_path);
-                    let mut ep_states: BTreeMap<i64, (bool, bool)> = BTreeMap::new();
+                    // `(season, ep)` -> `(any_selected, all_done, weighted_done_bytes, total_bytes, max_prio)`
+                    let mut ep_states: BTreeMap<(i64, i64), (bool, bool, f64, i64, i32)> =
+                        BTreeMap::new();
+                    let mut sel_done_bytes: f64 = 0.0;
+                    let mut sel_total_bytes: f64 = 0.0;
+
                     for cf in &classified {
+                        if cf.priority > 0 && cf.size > 0 {
+                            let sz = cf.size as f64;
+                            sel_total_bytes += sz;
+                            sel_done_bytes += sz * cf.progress.clamp(0.0, 1.0);
+                        }
+
                         let clean_rel = cf.rel_name.strip_suffix(".!qB").unwrap_or(&cf.rel_name);
                         let disk_path = save_base.join(clean_rel);
                         let disk_key = crate::service::normalize_disk_path_key(&disk_path);
@@ -2300,7 +2568,10 @@ async fn reconcile_and_list_downloads(
                         } else if collect_completed_videos
                             && cf.is_video
                             && cf.priority > 0
-                            && matches!(cf.role, TorrentFileRole::Episode(_))
+                            && matches!(
+                                cf.role,
+                                TorrentFileRole::Episode { .. } | TorrentFileRole::Movie { .. }
+                            )
                         {
                             let qb_part = PathBuf::from(format!("{}.!qB", disk_path.display()));
                             if disk_path.is_file() && !qb_part.exists() {
@@ -2316,23 +2587,63 @@ async fn reconcile_and_list_downloads(
                             }
                         }
 
-                        if let TorrentFileRole::Episode(ep) = cf.role {
+                        if let TorrentFileRole::Episode { season, episode } = cf.role {
                             if cf.is_video {
                                 let sel = cf.priority > 0;
                                 let done = cf.progress >= 0.9999;
+                                let sz = cf.size.max(0);
+                                let done_b = (sz as f64) * cf.progress.clamp(0.0, 1.0);
                                 ep_states
-                                    .entry(ep)
-                                    .and_modify(|(any_s, all_d)| {
+                                    .entry((season, episode))
+                                    .and_modify(|(any_s, all_d, acc_done, acc_sz, max_p)| {
                                         *any_s |= sel;
                                         *all_d &= done;
+                                        *acc_done += done_b;
+                                        *acc_sz += sz;
+                                        if cf.priority > *max_p {
+                                            *max_p = cf.priority;
+                                        }
                                     })
-                                    .or_insert((sel, done));
+                                    .or_insert((sel, done, done_b, sz, cf.priority));
                             }
                         }
                     }
 
+                    if sel_total_bytes > 0.0 {
+                        effective_progress = (sel_done_bytes / sel_total_bytes).clamp(0.0, 1.0);
+                        if effective_progress >= 0.9995 {
+                            completed = true;
+                            effective_progress = 1.0;
+                        }
+                    }
+
+                    let primary_season = ep_states.keys().next().map(|(s, _)| *s).unwrap_or(1);
                     total_eps = ep_states.len();
-                    for (ep, (sel, done)) in ep_states {
+                    for ((season, ep), (sel, done, done_b, tot_sz, max_p)) in ep_states {
+                        let ep_prog = if done {
+                            1.0
+                        } else if tot_sz > 0 {
+                            (done_b / (tot_sz as f64)).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let resolved_aid = season_chain
+                            .get((season - 1) as usize)
+                            .copied()
+                            .unwrap_or(if season == primary_season {
+                                tracked.anilist_id
+                            } else {
+                                0
+                            });
+                        episode_progress.push(QbitEpisodeProgress {
+                            anilist_id: resolved_aid,
+                            season,
+                            episode: ep,
+                            progress: ep_prog,
+                            size: tot_sz,
+                            priority: max_p,
+                        });
+
                         if done {
                             completed_eps_count += 1;
                             if sel {
@@ -2340,8 +2651,10 @@ async fn reconcile_and_list_downloads(
                             }
                         } else if sel {
                             selected_eps_count += 1;
-                            active_episodes.push(ep);
-                        } else {
+                            if season == primary_season || max_season_seen == 1 {
+                                active_episodes.push(ep);
+                            }
+                        } else if season == primary_season || max_season_seen == 1 {
                             paused_episodes.push(ep);
                         }
                     }
@@ -2352,10 +2665,11 @@ async fn reconcile_and_list_downloads(
         out.push(QbitDownloadLive {
             info_hash: h_low,
             anilist_id: tracked.anilist_id,
+            related_anilist_ids: related_ids_set.into_iter().collect(),
             ep_key: tracked.ep_key,
             name: item.name,
             state: item.state,
-            progress: item.progress.clamp(0.0, 1.0),
+            progress: effective_progress,
             dlspeed: item.dlspeed,
             upspeed: item.upspeed,
             eta: item.eta,
@@ -2374,6 +2688,8 @@ async fn reconcile_and_list_downloads(
             paused_episodes,
             active_episodes,
             next_priority_episode,
+            next_priority_season,
+            episode_progress,
         });
     }
 
@@ -2392,9 +2708,10 @@ pub async fn expand_or_unpause_batch(st: &AppState, req: ExpandBatchReq) -> Resu
         let h_low = h.trim().to_ascii_lowercase();
         current_list.iter().find(|d| d.info_hash == h_low)
     } else {
-        current_list
-            .iter()
-            .find(|d| d.anilist_id == req.anilist_id && (!d.paused_episodes.is_empty() || d.is_batch))
+        current_list.iter().find(|d| {
+            (d.anilist_id == req.anilist_id || d.related_anilist_ids.contains(&req.anilist_id))
+                && (!d.paused_episodes.is_empty() || d.is_batch)
+        })
     }
     .ok_or_else(|| anyhow!("No active or partial batch torrent found in qBittorrent for this anime."))?;
 
@@ -2662,31 +2979,85 @@ mod tests {
         });
 
         let classified = classify_torrent_files(&raw, 0, Some(15));
-        assert_eq!(classified[0].role, TorrentFileRole::Episode(1));
-        assert_eq!(classified[14].role, TorrentFileRole::Episode(15));
+        assert_eq!(classified[0].role, TorrentFileRole::Episode { season: 1, episode: 1 });
+        assert_eq!(classified[14].role, TorrentFileRole::Episode { season: 1, episode: 15 });
         assert_eq!(classified[15].role, TorrentFileRole::Extra);
         assert_eq!(classified[16].role, TorrentFileRole::Extra);
 
-        // 1. Full Batch ("all") starting from unwatched Episode 5 (with Ep 1 already 100% complete):
-        // Ep 5 -> Maximal (7), Eps 6..=15 -> High (6), earlier watched Eps 2..=4 -> fill remaining High/Normal, Extras -> Normal (1)!
         let (prios_all, max_ep) = compute_smart_file_priorities(&classified, true, "all", 5, None);
-        assert_eq!(max_ep, Some(5));
+        assert_eq!(max_ep, Some((1, 5)));
         assert_eq!(prios_all.get(&4), Some(&7)); // index 4 == Ep 5 -> Maximal (7)
         assert_eq!(prios_all.get(&5), Some(&6)); // index 5 == Ep 6 -> High (6)
         assert_eq!(prios_all.get(&14), Some(&6)); // index 14 == Ep 15 -> High (6)
         assert_eq!(prios_all.get(&15), Some(&1)); // Extras kept at Normal (1) on "all"
         assert_eq!(prios_all.get(&16), Some(&1)); // Scans kept at Normal (1) on "all"
 
-        // 2. Partial Range ("range"): First 3 episodes [1, 2, 3] (where Ep 1 is already 100% done -> Ep 2 promotes to Maximal 7!)
         let sel: BTreeSet<i64> = [1, 2, 3].into_iter().collect();
         let (prios_range, max_ep_range) =
             compute_smart_file_priorities(&classified, true, "range", 1, Some(&sel));
-        assert_eq!(max_ep_range, Some(2));
+        assert_eq!(max_ep_range, Some((1, 2)));
         assert_eq!(prios_range.get(&0), Some(&1)); // Ep 1 already 100% done -> 1
         assert_eq!(prios_range.get(&1), Some(&7)); // Ep 2 -> Maximal (7)
         assert_eq!(prios_range.get(&2), Some(&6)); // Ep 3 -> High (6)
         assert_eq!(prios_range.get(&3), Some(&0)); // Ep 4 -> Do Not Download (0)
         assert_eq!(prios_range.get(&15), Some(&0)); // Extras -> Do Not Download (0) on partial range!
         assert_eq!(prios_range.get(&16), Some(&0)); // Scans -> Do Not Download (0) on partial range!
+    }
+
+    #[test]
+    fn prioritizes_multi_season_packs_sequentially() {
+        let mut raw = Vec::new();
+        let mut idx = 0usize;
+        raw.push(RawQbitTorrentFile {
+            index: Some(idx),
+            name: "Pack (Seasons 1-2 + Movies 1-2)/[StudioEncode] Show - Extras/[StudioEncode] Show S1 - Opening.mkv".into(),
+            size: 30_000_000,
+            progress: 0.0,
+            priority: 1,
+        });
+        idx += 1;
+        raw.push(RawQbitTorrentFile {
+            index: Some(idx),
+            name: "Pack (Seasons 1-2 + Movies 1-2)/[StudioEncode] Show - Movies/[StudioEncode] Show Movie 01.mkv".into(),
+            size: 800_000_000,
+            progress: 0.0,
+            priority: 1,
+        });
+        idx += 1;
+        for ep in 1..=12 {
+            raw.push(RawQbitTorrentFile {
+                index: Some(idx),
+                name: format!("Pack (Seasons 1-2 + Movies 1-2)/[StudioEncode] Show - S1/[StudioEncode] Show S1 - {ep:02}.mkv"),
+                size: 250_000_000,
+                progress: 0.0,
+                priority: 1,
+            });
+            idx += 1;
+        }
+        for ep in 1..=12 {
+            raw.push(RawQbitTorrentFile {
+                index: Some(idx),
+                name: format!("Pack (Seasons 1-2 + Movies 1-2)/[StudioEncode] Show - S2/[StudioEncode] Show S2 - {ep:02}.mkv"),
+                size: 250_000_000,
+                progress: 0.0,
+                priority: 1,
+            });
+            idx += 1;
+        }
+
+        let classified = classify_torrent_files(&raw, 0, Some(12));
+        assert_eq!(classified[0].role, TorrentFileRole::Extra);
+        assert_eq!(classified[1].role, TorrentFileRole::Movie { number: 1 });
+        assert_eq!(classified[2].role, TorrentFileRole::Episode { season: 1, episode: 1 });
+        assert_eq!(classified[14].role, TorrentFileRole::Episode { season: 2, episode: 1 });
+
+        // Season 1 Ep 1 gets Maximal (7), Season 1 Eps 2..=11 get High (6), and Season 2 stays at Normal (1) until Season 1 progresses!
+        let (prios, max_key) = compute_smart_file_priorities(&classified, true, "all", 1, None);
+        assert_eq!(max_key, Some((1, 1)));
+        assert_eq!(prios.get(&2), Some(&7));  // S1 Ep 1 -> Maximal (7)
+        assert_eq!(prios.get(&3), Some(&6));  // S1 Ep 2 -> High (6)
+        assert_eq!(prios.get(&12), Some(&6)); // S1 Ep 11 -> High (6)
+        assert_eq!(prios.get(&13), Some(&1)); // S1 Ep 12 -> Normal (1)
+        assert_eq!(prios.get(&14), Some(&1)); // S2 Ep 1 -> Normal (1) (not competing with S1!)
     }
 }

@@ -290,6 +290,93 @@ mod win {
 
     const VIEWS: [u32; 2] = [KEY_WOW64_64KEY, KEY_WOW64_32KEY];
 
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const std::ffi::c_void,
+            lp_name: *const u16,
+        ) -> isize;
+        fn SetInformationJobObject(
+            h_job: isize,
+            job_object_information_class: i32,
+            lp_job_object_information: *const std::ffi::c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    fn child_job_handle() -> Option<isize> {
+        static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+        *JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        })
+    }
+
+    /// Bind a spawned player process to Kyomi's process-lifetime Win32 Job Object so that if
+    /// `kyomi.exe` exits or is terminated by an installer/updater, Windows automatically closes
+    /// `kyomi-player.exe` and releases all DLL locks (`Qt6Core.dll`, `libmpv-2.dll`, etc.).
+    pub fn attach_child_to_kill_on_close_job(child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        if let Some(job) = child_job_handle() {
+            unsafe {
+                let _ = AssignProcessToJobObject(job, child.as_raw_handle() as isize);
+            }
+        }
+    }
+
     /// `App Paths\<exe>` default value (HKLM + HKCU, both registry views).
     pub fn app_path(exe: &str) -> Option<PathBuf> {
         let sub = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
@@ -398,6 +485,14 @@ mod win {
             assert_eq!(expand_env(r"%KURA_TEST_DIR%\bin"), r"C:\kura\bin");
             assert_eq!(expand_env(r"%NOPE_NOT_SET%\x"), r"%NOPE_NOT_SET%\x");
             assert_eq!(expand_env("plain"), "plain");
+        }
+
+        #[test]
+        fn creates_kill_on_close_job_object() {
+            assert!(
+                child_job_handle().is_some(),
+                "Win32 JobObjectExtendedLimitInformation must initialize cleanly"
+            );
         }
     }
 }
@@ -2055,6 +2150,8 @@ pub fn warm_standby_delayed(app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
                 .stderr(std::process::Stdio::null());
 
             let mut child = cmd.spawn()?;
+            #[cfg(windows)]
+            win::attach_child_to_kill_on_close_job(&child);
 
             let mut ready = false;
             for _ in 0..80 {
@@ -2369,6 +2466,10 @@ pub fn play_with_extra_subs(
     // The player's own logging (e.g. VLC's "direct3d11 vout display error") is not ours to show.
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let child = cmd.spawn().map_err(|e| anyhow!("Couldn't start {}: {e}", exe.display()))?;
+    #[cfg(windows)]
+    if p.kind == Kind::Kyomi {
+        win::attach_child_to_kill_on_close_job(&child);
+    }
     warm_standby_delayed(app.clone(), st.clone(), 3500);
     tauri::async_runtime::spawn(track(app, st, p, ep, pending, child, session));
     Ok(())

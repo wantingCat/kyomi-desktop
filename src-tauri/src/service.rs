@@ -249,6 +249,9 @@ pub async fn ensure_credits(st: &AppState, id: i64) -> Result<()> {
 }
 
 pub async fn ensure_episodes(st: &AppState, id: i64) -> Result<()> {
+    static EP_ATTEMPT_COOLDOWN: std::sync::OnceLock<Mutex<HashMap<i64, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+
     let Some(m) = db::media_lite(&st.db_read(), id)? else { return Ok(()) };
     let stale = match m.episodes_fetched_at {
         None => true,
@@ -260,6 +263,19 @@ pub async fn ensure_episodes(st: &AppState, id: i64) -> Result<()> {
     if !stale {
         return Ok(());
     }
+
+    let cooldown_map = EP_ATTEMPT_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cooldown_map.lock() {
+        if let Some(last) = guard.get(&id) {
+            if last.elapsed() < std::time::Duration::from_secs(300) {
+                return Ok(());
+            }
+        }
+    }
+    if let Ok(mut guard) = cooldown_map.lock() {
+        guard.insert(id, std::time::Instant::now());
+    }
+
     if let Err(e) = fetch_episodes(st, &m).await {
         crate::klog!("[kyomi] episode fetch for {id} failed: {}", safe_err_msg(&e));
     }
@@ -390,7 +406,16 @@ pub async fn fetch_episodes(st: &AppState, m: &MediaLite) -> Result<()> {
     store::replace_episodes(&mut st.db(), m.id, &eps, &source.join("+"))
 }
 
+/// Ordered mainline season chain (`Season 1`, `Season 2`, ...) for `base`.
+/// Walks strictly `PREQUEL` / `SEQUEL` edges (including across bridge OVAs/Movies like
+/// `TV S1 -> SEQUEL OVA -> SEQUEL TV S2`), intentionally excluding `SIDE_STORY` / `SPIN_OFF`
+/// ONAs (e.g. *Chuunibyou Lite*, *Break Time*, *Pleiades*) so they never shift Season 2's index!
 pub async fn franchise_chain(st: &AppState, base: i64) -> Result<Vec<i64>> {
+    ensure_media(st, base).await?;
+    let base_format = db::media_lite(&st.db_read(), base)?
+        .and_then(|m| m.format)
+        .unwrap_or_default();
+
     let mut visited: HashSet<i64> = HashSet::new();
     let mut queue: VecDeque<i64> = VecDeque::new();
     queue.push_back(base);
@@ -401,31 +426,31 @@ pub async fn franchise_chain(st: &AppState, base: i64) -> Result<Vec<i64>> {
             break;
         }
         ensure_media(st, cur).await?;
-        let rels = db::relations(&st.db(), cur)?;
+        let rels = db::relations(&st.db_read(), cur)?;
         for r in rels {
             if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
                 continue;
             }
-            let is_seq_or_pre = matches!(r.relation_type.as_str(), "PREQUEL" | "SEQUEL");
-            let is_side_tv = matches!(r.relation_type.as_str(), "SIDE_STORY" | "SPIN_OFF" | "PARENT")
-                && r.format.as_deref().map_or(false, |f| SERIES_FORMATS.contains(&f));
+            let is_mainline_step = matches!(r.relation_type.as_str(), "PREQUEL" | "SEQUEL")
+                || (r.relation_type == "SUMMARY" && r.format.as_deref() == Some("MOVIE"));
 
-            if is_seq_or_pre || is_side_tv {
-                if visited.insert(r.related_id) {
-                    queue.push_back(r.related_id);
-                }
+            if is_mainline_step && visited.insert(r.related_id) {
+                queue.push_back(r.related_id);
             }
         }
     }
 
-    let conn = st.db();
     let mut series_entries = Vec::new();
-    for id in &visited {
-        if let Some(m) = db::media_lite(&conn, *id)? {
-            if m.format.as_deref().map_or(false, |f| SERIES_FORMATS.contains(&f)) {
-                let start = m.start_date.clone().unwrap_or_else(|| "9999".into());
-                let year = m.season_year.unwrap_or(9999);
-                series_entries.push((*id, start, year));
+    {
+        let conn = st.db_read();
+        for id in &visited {
+            if let Some(m) = db::media_lite(&conn, *id)? {
+                let fmt = m.format.as_deref().unwrap_or("");
+                if SERIES_FORMATS.contains(&fmt) || fmt == base_format {
+                    let start = m.start_date.clone().unwrap_or_else(|| "9999".into());
+                    let year = m.season_year.unwrap_or(9999);
+                    series_entries.push((*id, start, year));
+                }
             }
         }
     }
@@ -443,6 +468,49 @@ pub async fn franchise_chain(st: &AppState, base: i64) -> Result<Vec<i64>> {
     Ok(chain)
 }
 
+/// Chronologically ordered `MOVIE` entries across the franchise graph for `base`
+/// (`Movie 01` -> `movies[0]`, `Movie 02` -> `movies[1]`, etc.).
+pub async fn franchise_movies(st: &AppState, base: i64) -> Result<Vec<i64>> {
+    let mut visited: HashSet<i64> = HashSet::new();
+    let mut queue: VecDeque<i64> = VecDeque::new();
+    queue.push_back(base);
+    visited.insert(base);
+
+    while let Some(cur) = queue.pop_front() {
+        if visited.len() > 40 {
+            break;
+        }
+        ensure_media(st, cur).await?;
+        let rels = db::relations(&st.db_read(), cur)?;
+        for r in rels {
+            if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
+                continue;
+            }
+            if matches!(
+                r.relation_type.as_str(),
+                "PREQUEL" | "SEQUEL" | "SUMMARY" | "SIDE_STORY" | "PARENT"
+            ) && visited.insert(r.related_id)
+            {
+                queue.push_back(r.related_id);
+            }
+        }
+    }
+
+    let conn = st.db_read();
+    let mut movie_entries = Vec::new();
+    for id in &visited {
+        if let Some(m) = db::media_lite(&conn, *id)? {
+            if m.format.as_deref() == Some("MOVIE") {
+                let start = m.start_date.clone().unwrap_or_else(|| "9999".into());
+                let year = m.season_year.unwrap_or(9999);
+                movie_entries.push((*id, start, year));
+            }
+        }
+    }
+    movie_entries.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
+    Ok(movie_entries.into_iter().map(|(id, ..)| id).collect())
+}
+
 fn episode_count(conn: &Connection, id: i64) -> Option<i64> {
     let m = db::media_lite(conn, id).ok()??;
     m.episodes.or(m.next_airing_episode.map(|n| n - 1)).filter(|n| *n > 0)
@@ -453,7 +521,7 @@ async fn rollover(st: &AppState, chain: &[i64], start_idx: usize, ep: i64) -> (i
     let mut idx = start_idx;
     loop {
         let id = chain[idx];
-        let count = episode_count(&st.db(), id);
+        let count = episode_count(&st.db_read(), id);
         match count {
             Some(c) if n > c && idx + 1 < chain.len() => {
                 n -= c;
@@ -462,6 +530,46 @@ async fn rollover(st: &AppState, chain: &[i64], start_idx: usize, ep: i64) -> (i
             _ => return (id, n),
         }
     }
+}
+
+/// Check if an explicit-season overflow episode (e.g. `S1 - 13.mkv` on a 12-ep TV season)
+/// corresponds to that season's Blu-ray bonus OVA/Special (e.g. *Slapstick Noel* / *Rikka Wars*)
+/// rather than rolling over onto Episode 1 of Season 2.
+async fn resolve_season_bonus_ova(
+    st: &AppState,
+    season_id: i64,
+    season_eps: i64,
+    ep: i64,
+) -> Result<Option<(i64, String)>> {
+    let rem = ep - season_eps;
+    if !(1..=6).contains(&rem) {
+        return Ok(None);
+    }
+
+    let rels = db::relations(&st.db_read(), season_id)?;
+    for rel_kind in ["SEQUEL", "SIDE_STORY"] {
+        for r in &rels {
+            if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
+                continue;
+            }
+            if r.relation_type == rel_kind
+                && matches!(r.format.as_deref(), Some("OVA" | "SPECIAL"))
+                && r.episodes.unwrap_or(1) >= rem
+                && r.episodes.unwrap_or(1) <= 6
+            {
+                ensure_media(st, r.related_id).await?;
+                ensure_episodes(st, r.related_id).await?;
+                return Ok(Some((r.related_id, rem.to_string())));
+            }
+        }
+    }
+
+    let idx = db::episode_index(&st.db_read(), season_id)?;
+    if let Some((sp_key, ..)) = idx.iter().find(|(_, _, _, abs, sp)| *sp && *abs == Some(ep)) {
+        return Ok(Some((season_id, sp_key.clone())));
+    }
+
+    Ok(None)
 }
 
 pub struct FileHints<'a> {
@@ -478,24 +586,42 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
     }
     ensure_media(st, base).await?;
     ensure_episodes(st, base).await?;
-    let Some(lite) = db::media_lite(&st.db(), base)? else { return Ok(None) };
+    let Some(lite) = db::media_lite(&st.db_read(), base)? else { return Ok(None) };
     let base_format = lite.format.clone().unwrap_or_default();
+    let base_eps = episode_count(&st.db_read(), base);
 
     if p.special == Some(SpecialKind::Movie) && base_format != "MOVIE" {
-        let rels = db::relations(&st.db(), base)?;
-        let movies: Vec<_> = rels.iter().filter(|r| r.format.as_deref() == Some("MOVIE")).collect();
-        if movies.len() == 1 {
-            return Ok(Some((movies[0].related_id, "1".into())));
+        let movies = franchise_movies(st, base).await?;
+        if let Some(m_num) = p.special_number.filter(|&n| n >= 1) {
+            let idx = (m_num as usize) - 1;
+            if let Some(&movie_id) = movies.get(idx) {
+                ensure_episodes(st, movie_id).await?;
+                return Ok(Some((movie_id, "1".into())));
+            }
+            if m_num == 1 && movies.len() == 1 {
+                ensure_episodes(st, movies[0]).await?;
+                return Ok(Some((movies[0], "1".into())));
+            }
+        } else if movies.len() == 1 {
+            ensure_episodes(st, movies[0]).await?;
+            return Ok(Some((movies[0], "1".into())));
         }
         return Ok(None);
     }
-    if base_format == "MOVIE" || (p.episode.is_none() && p.special.is_none() && !h.special_folder) {
+    if base_format == "MOVIE" {
         return Ok(Some((base, "1".into())));
+    }
+    if p.episode.is_none() && p.special.is_none() && !h.special_folder {
+        // Only map unnumbered files to "1" on single-entry OVA/SPECIAL/ONA releases — never dump unnumbered extras onto Ep 1 of a TV series!
+        if matches!(base_format.as_str(), "OVA" | "SPECIAL" | "ONA") && base_eps.unwrap_or(1) <= 1 {
+            return Ok(Some((base, "1".into())));
+        }
+        return Ok(None);
     }
 
     if p.special.is_some() || h.special_folder {
         let n = p.special_number.or(p.episode).map(|n| n as i64);
-        let idx = db::episode_index(&st.db(), base)?;
+        let idx = db::episode_index(&st.db_read(), base)?;
         if let Some(n) = n {
             let key = format!("S{n}");
             if idx.iter().any(|(k, ..)| *k == key) {
@@ -511,7 +637,7 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
             Some(SpecialKind::Special) => Some("SPECIAL"),
             _ => None,
         };
-        let rels = db::relations(&st.db(), base)?;
+        let rels = db::relations(&st.db_read(), base)?;
         let all: Vec<_> = rels
             .iter()
             .filter(|r| r.media_type.as_deref().unwrap_or("ANIME") == "ANIME")
@@ -523,6 +649,8 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
         if pool.len() == 1 {
             let num = n.unwrap_or(1);
             if pool[0].episodes.map_or(true, |e| num <= e) {
+                ensure_media(st, pool[0].related_id).await?;
+                ensure_episodes(st, pool[0].related_id).await?;
                 return Ok(Some((pool[0].related_id, num.to_string())));
             }
         }
@@ -530,7 +658,6 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
     }
 
     let Some(ep) = p.episode.map(|e| e as i64) else { return Ok(None) };
-    let base_eps = episode_count(&st.db(), base);
     let season = h.season.map(|s| s as i64);
 
     if season.unwrap_or(1) <= 1 && base_eps.map_or(true, |c| ep <= c) {
@@ -547,19 +674,32 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
 
     if let Some(s) = season {
         for id in &chain {
-            let idx = db::episode_index(&st.db(), *id)?;
+            let idx = db::episode_index(&st.db_read(), *id)?;
             if let Some((k, ..)) = idx.iter().find(|(_, ts, te, _, sp)| !*sp && *ts == Some(s) && *te == Some(ep)) {
                 return Ok(Some((*id, k.clone())));
             }
         }
         let s_idx = (s as usize).saturating_sub(1);
         if s_idx < chain.len() {
+            let season_id = chain[s_idx];
+            let season_eps_opt = {
+                let conn = st.db_read();
+                episode_count(&conn, season_id)
+            };
+            if let Some(c) = season_eps_opt {
+                if ep <= c {
+                    return Ok(Some((season_id, ep.to_string())));
+                }
+                if let Some(ova_hit) = resolve_season_bonus_ova(st, season_id, c, ep).await? {
+                    return Ok(Some(ova_hit));
+                }
+            }
             let (id, n) = rollover(st, &chain, s_idx, ep).await;
             return Ok(Some((id, n.to_string())));
         }
     } else {
         for id in &chain {
-            let idx = db::episode_index(&st.db(), *id)?;
+            let idx = db::episode_index(&st.db_read(), *id)?;
             if let Some((k, ..)) = idx.iter().find(|(_, _, _, abs, sp)| !*sp && *abs == Some(ep)) {
                 if *id != base || base_eps.map_or(true, |c| ep > c) {
                     return Ok(Some((*id, k.clone())));

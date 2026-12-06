@@ -62,6 +62,15 @@ export interface DownloadModalTarget {
   detail?: MediaDetail | null;
 }
 
+export interface EpisodeLiveDownloadState {
+  download: QbitDownloadLive;
+  progress: number;
+  priority: number;
+  isMaxPriority: boolean;
+  isPaused: boolean;
+  dlspeed: number;
+}
+
 export interface MobileModalTarget {
   anilistId: number;
   title: string;
@@ -193,12 +202,22 @@ class AppStore {
       const prevCompleted = new Map(
         this.qbitDownloads.map((d) => [d.infoHash, { done: d.completed, eps: d.completedEpisodesCount ?? 0 }]),
       );
-      this.qbitDownloads = Array.isArray(list) ? list : [];
-      for (const item of this.qbitDownloads) {
+      const nextList = Array.isArray(list) ? list : [];
+      this.qbitDownloads = nextList;
+      let shouldRefresh = false;
+      for (const item of nextList) {
         const prev = prevCompleted.get(item.infoHash);
         if ((item.completed && !prev?.done) || (item.completedEpisodesCount ?? 0) > (prev?.eps ?? 0)) {
-          this.scheduleRefresh();
+          shouldRefresh = true;
         }
+      }
+      for (const [hash, prev] of prevCompleted) {
+        if (!prev.done && !nextList.some((n) => n.infoHash === hash)) {
+          shouldRefresh = true;
+        }
+      }
+      if (shouldRefresh) {
+        this.scheduleRefresh();
       }
     });
     api
@@ -311,22 +330,65 @@ class AppStore {
     return this.indexers.some((i) => i.enabled);
   }
 
-  /** Active (incomplete) qBittorrent download for a show/episode. */
+  #matchesMediaDownload(d: QbitDownloadLive, anilistId: number): boolean {
+    return d.anilistId === anilistId || (Array.isArray(d.relatedAnilistIds) && d.relatedAnilistIds.includes(anilistId));
+  }
+
+  /** Active (incomplete) qBittorrent download for a show (or single-episode torrent when `epKey` is passed). */
   activeDownloadFor(anilistId: number, epKey?: string | null): QbitDownloadLive | null {
-    const matches = this.qbitDownloads.filter((d) => d.anilistId === anilistId && !d.completed);
+    const matches = this.qbitDownloads.filter((d) => this.#matchesMediaDownload(d, anilistId) && !d.completed);
     if (matches.length === 0) return null;
     if (epKey) {
-      return matches.find((d) => d.epKey === epKey) ?? matches.find((d) => !d.epKey) ?? null;
+      return matches.find((d) => d.epKey === epKey) ?? null;
     }
     return matches[0] ?? null;
   }
 
-  /** Batch torrent in qBittorrent for this show that has paused or active episodes. */
+  /** Live per-episode download state inside either a batch torrent or a single-episode torrent. */
+  episodeDownloadState(
+    anilistId: number,
+    episodeNumber: number,
+    epKey?: string | null,
+  ): EpisodeLiveDownloadState | null {
+    for (const d of this.qbitDownloads) {
+      if (!this.#matchesMediaDownload(d, anilistId)) continue;
+      if (Array.isArray(d.episodeProgress) && d.episodeProgress.length > 0) {
+        const epEntry = d.episodeProgress.find(
+          (ep) =>
+            ep.episode === episodeNumber &&
+            (ep.anilistId === anilistId || (ep.anilistId === 0 && d.anilistId === anilistId && ep.season === 1)),
+        );
+        if (epEntry && epEntry.progress < 0.9999) {
+          if (d.completed && epEntry.priority > 0) continue;
+          return {
+            download: d,
+            progress: Math.max(0, Math.min(1, epEntry.progress)),
+            priority: epEntry.priority,
+            isMaxPriority: epEntry.priority >= 7,
+            isPaused: epEntry.priority === 0,
+            dlspeed: d.dlspeed,
+          };
+        }
+      } else if (!d.completed && epKey && d.epKey === epKey) {
+        return {
+          download: d,
+          progress: Math.max(0, Math.min(1, d.progress)),
+          priority: 7,
+          isMaxPriority: true,
+          isPaused: false,
+          dlspeed: d.dlspeed,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** Batch torrent in qBittorrent for this show (including multi-season packs) that has paused or active episodes. */
   batchDownloadFor(anilistId: number): QbitDownloadLive | null {
     return (
       this.qbitDownloads.find(
         (d) =>
-          d.anilistId === anilistId &&
+          this.#matchesMediaDownload(d, anilistId) &&
           (d.pausedEpisodes?.length > 0 || d.activeEpisodes?.length > 0 || d.isBatch),
       ) ?? null
     );

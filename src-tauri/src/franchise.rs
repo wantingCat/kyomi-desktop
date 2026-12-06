@@ -46,6 +46,7 @@ fn is_extra(format: Option<&str>) -> bool {
 fn links(from_format: Option<&str>, e: &Edge) -> bool {
     match e.kind.as_str() {
         "PREQUEL" | "SEQUEL" => true,
+        "SUMMARY" => from_format == Some("MOVIE") || e.to_format.as_deref() == Some("MOVIE"),
         // Side stories are often full spin-off series; only pull in short extras.
         "SIDE_STORY" => is_extra(e.to_format.as_deref()),
         "PARENT" => is_extra(from_format),

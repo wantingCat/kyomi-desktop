@@ -506,7 +506,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 2; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 3; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -534,6 +534,18 @@ fn migrate(conn: &Connection) -> Result<()> {
             }
         }
         conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+    if version < 3 {
+        // Re-index `local_files` on next startup scan so multi-season batches (`S1 + S2`),
+        // franchise movies (`Movie 01`, `Movie 02`), and prefixed Extras subfolders (`... - Extras`)
+        // re-map cleanly without losing watch history, progress, subtitles, or manual matches.
+        conn.execute_batch(
+            "BEGIN;
+             DELETE FROM local_files;
+             UPDATE qbit_downloads SET priorities_applied = 0;
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
     }
     Ok(())
 }

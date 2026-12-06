@@ -89,8 +89,9 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
 
-    let extra_folder = dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Extras));
-    let special_folder = dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Specials));
+    let sub_dirs = if dirs.len() > 1 { &dirs[1..] } else { &[][..] };
+    let extra_folder = sub_dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Extras));
+    let special_folder = sub_dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Specials));
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let root_s = root.to_string_lossy();
 
@@ -118,7 +119,8 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
         && parsed.title.chars().count() >= 5
         && !matcher::titles_related(&folder_title, &parsed.title);
 
-    let sub_season = dirs[1..].iter().find_map(|d| parser::parse_folder(d).season);
+    // Walk from innermost subfolder outward so `- S2` wins over an outer `(Seasons 1-2)` pack folder name!
+    let sub_season = dirs[1..].iter().rev().find_map(|d| parser::parse_folder(d).season);
     let season_hint = parsed.season.or(sub_season).or(pf.season);
     let folder_path = root.join(series).to_string_lossy().to_string();
 

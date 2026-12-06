@@ -555,9 +555,9 @@
                     {@const launchingThis = app.isLaunching(d.anilistId, e.epKey)}
                     {@const playingThis = playingKey === e.epKey}
                     {@const pct = e.watchedAt ? 100 : episodeProgressPct(e)}
-                    {@const activeDl = app.activeDownloadFor(d.anilistId, e.epKey)}
-                    {@const isPausedInBatch = !has && !!showBatchDl?.pausedEpisodes?.includes(e.number)}
-                    {@const isPriorityNext = !has && showBatchDl?.nextPriorityEpisode === e.number}
+                    {@const epLive = !has && !e.isSpecial ? app.episodeDownloadState(d.anilistId, e.number, e.epKey) : null}
+                    {@const isPausedInBatch = !has && (epLive ? epLive.isPaused : !!showBatchDl?.pausedEpisodes?.includes(e.number))}
+                    {@const isPriorityNext = !has && (epLive ? epLive.isMaxPriority : showBatchDl?.nextPriorityEpisode === e.number && showBatchDl?.anilistId === d.anilistId)}
                     <li class="dm-ep" class:next={isNext} class:missing={!has} class:watched={!!e.watchedAt}>
                       <button
                         class="dm-ep-btn"
@@ -580,8 +580,8 @@
                             {/if}
                           </span>
                           {#if e.watchedAt}<span class="dm-seen"><Icon name="check" size={11} stroke={3} /></span>{/if}
-                          {#if activeDl}
-                            <span class="neon-progress dm-ep-prog"><span style:width={`${Math.round(activeDl.progress * 100)}%`}></span></span>
+                          {#if epLive && !epLive.isPaused}
+                            <span class="neon-progress dm-ep-prog"><span style:width={`${Math.round(epLive.progress * 100)}%`}></span></span>
                           {:else if pct > 0}
                             <span class="neon-progress dm-ep-prog"><span style:width={`${pct}%`}></span></span>
                           {/if}
@@ -593,12 +593,16 @@
                               <span class="ja-tag">日本語</span>
                             {/if}
                           </span>
-                          {#if isPriorityNext}
-                            <span class="tn-label dm-upnext">Downloading next (Maximal priority)</span>
-                          {:else if isPausedInBatch}
+                          {#if isPausedInBatch}
                             <span class="dm-ep-missing">Paused in batch · Click to download now</span>
-                          {:else if activeDl}
-                            <span class="tn-label dm-upnext">Downloading · {Math.round(activeDl.progress * 100)}%</span>
+                          {:else if isPriorityNext && epLive}
+                            <span class="tn-label dm-upnext">Downloading next · {Math.round(epLive.progress * 100)}%</span>
+                          {:else if isPriorityNext}
+                            <span class="tn-label dm-upnext">Downloading next (Maximal priority)</span>
+                          {:else if epLive && epLive.progress > 0.002}
+                            <span class="tn-label dm-upnext">Pre-fetching · {Math.round(epLive.progress * 100)}%</span>
+                          {:else if epLive}
+                            <span class="dm-ep-missing">Queued in batch</span>
                           {:else if isNext}
                             <span class="tn-label dm-upnext">{e.progressPos ? "Resume" : "Up next"}</span>
                           {:else if !has}

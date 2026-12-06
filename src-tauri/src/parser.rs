@@ -51,7 +51,7 @@ macro_rules! re {
 re!(RE_GROUP, r"^\s*[\[【]([^\]】]+)[\]】]");
 re!(RE_BRACKETS, r"[\[\(\{【（]([^\]\)\}】）]*)[\]\)\}】）]");
 re!(RE_YEAR, r"^\s*((?:19|20)\d{2})\s*$");
-re!(RE_EXTRA, r"(?i)\b(NC\s?OP|NC\s?ED|NCOP\d*|NCED\d*|creditless|PV\s?\d*|CM\s?\d*|menu\s?\d*|trailer|teaser|preview|sample|bonus|making)\b");
+re!(RE_EXTRA, r"(?i)(?:\b(?:NC\s?OP|NC\s?ED|NCOP\d*|NCED\d*|creditless|textless\s*(?:op|ed|opening|ending)|clean\s*(?:op|ed|opening|ending)|PV\s?\d*|CM\s?\d*|menu\s?\d*|trailer|teaser|preview|sample|bonus|making|featurette)\b|(?:^|\s)-\s*(?:opening|ending)(?:\s*\d+|\s*\([^)]*\))?\s*$)");
 re!(RE_TECH, r"(?i)\b(\d{3,4}p|\d{3,4}x\d{3,4}|4k|uhd|x26[45]|h\s?26[45]|hevc|avc|av1|aac(\s?\d\s\d|\d\.\d)?|flac|opus|e?ac3|dts(-hd)?|ddp?\s?\d(\s\d)?|truehd|web(-?dl|-?rip)?|bd(rip)?|blu-?ray|dvd(rip)?|hdtv|tv(rip)?|10-?bits?|8-?bits?|hi10p?|hdr(10)?|dual[- ]audio|multi[- ]?subs?|eng(lish)?[- ]?(subs?|dub)|subbed|dubbed|uncensored|uncut|remux|batch|complete|crunchyroll|amzn|dsnp|hidive|b-global|v\d)\b");
 re!(RE_CRC, r"(?i)\b[0-9a-f]{8}\b");
 re!(RE_SCENE_GROUP, r"-([A-Za-z0-9]+)\s*$");
@@ -361,19 +361,69 @@ pub fn parse_folder(name: &str) -> Parsed {
     p
 }
 
-/// Folder names that hold specials / extras inside a series folder.
+/// Folder names that hold specials / extras inside a series folder (`dirs[1..]`).
+/// Handles both bare names (`Extras`, `Specials`, `NCOP`) and release-prefixed subfolders
+/// (`[Group] Show - Extras`, `Movie 01 Extras`, `S1 Bonus`, `BD Menus`, `Other`).
 pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
-    let n = name.trim().to_ascii_lowercase();
-    match n.as_str() {
-        "specials" | "special" | "sp" | "sps" | "ova" | "ovas" | "oad" | "season 0" | "season 00" | "s0" | "s00" => {
-            Some(SubfolderKind::Specials)
-        }
-        "extras" | "extra" | "nc" | "ncop" | "nced" | "creditless" | "bonus" | "menu" | "menus" | "pv" | "cm" | "scans"
-        | "featurettes" | "trailers" | "samples" | "sample" | "subs" | "subtitles" | "fonts" | "attachments" => {
-            Some(SubfolderKind::Extras)
-        }
-        _ => None,
+    let mut s = name.trim().to_string();
+    if let Some(c) = RE_GROUP.captures(&s) {
+        s = s[c.get(0).unwrap().end()..].trim().to_string();
     }
+    s = RE_BRACKETS.replace_all(&s, " ").to_string();
+    let n = clean_title(&s).to_ascii_lowercase();
+    if n.is_empty() {
+        return None;
+    }
+
+    match n.as_str() {
+        "specials" | "special" | "sp" | "sps" | "ova" | "ovas" | "oad" | "oads" | "season 0" | "season 00" | "s0"
+        | "s00" => return Some(SubfolderKind::Specials),
+        "extras" | "extra" | "nc" | "ncop" | "nced" | "creditless" | "bonus" | "bonuses" | "menu" | "menus"
+        | "pv" | "pvs" | "cm" | "cms" | "scans" | "scan" | "booklet" | "booklets" | "ost" | "soundtrack"
+        | "soundtracks" | "cd" | "cds" | "featurettes" | "featurette" | "trailers" | "trailer" | "samples"
+        | "sample" | "subs" | "subtitles" | "fonts" | "attachments" | "oped" | "op_ed" | "other" | "others" => {
+            return Some(SubfolderKind::Extras);
+        }
+        _ => {}
+    }
+
+    let tokens: Vec<&str> = n
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if let Some(&last) = tokens.last() {
+        if matches!(
+            last,
+            "extras"
+                | "ncop"
+                | "nced"
+                | "creditless"
+                | "bonus"
+                | "bonuses"
+                | "menus"
+                | "trailers"
+                | "featurettes"
+                | "scans"
+                | "booklets"
+                | "soundtrack"
+                | "soundtracks"
+                | "oped"
+        ) {
+            return Some(SubfolderKind::Extras);
+        }
+        // Only treat singular `- extra` / `- menu` / `- trailer` as Extras when preceded by `-` or `movie`/`s1`
+        if matches!(last, "extra" | "menu" | "trailer" | "ost") && (n.contains("- ") || tokens.len() <= 3) {
+            let is_fate_extra = n.contains("fate") && n.contains("encore");
+            if !is_fate_extra {
+                return Some(SubfolderKind::Extras);
+            }
+        }
+        if matches!(last, "specials" | "ovas" | "oads") || (matches!(last, "ova" | "oad") && n.contains("- ")) {
+            return Some(SubfolderKind::Specials);
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,7 +696,17 @@ mod tests {
     fn subfolders() {
         assert_eq!(classify_subfolder("Specials"), Some(SubfolderKind::Specials));
         assert_eq!(classify_subfolder("Extras"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("[StudioEncode] Show Title - Extras"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("Movie 01 Extras"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("Other"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("[StudioEncode] Show Title - S2 - Second Season"), None);
+        assert_eq!(classify_subfolder("[StudioEncode] Show Title - Movies"), None);
         assert_eq!(classify_subfolder("Season 2"), None);
+
+        let op = parse_filename("[StudioEncode] Show Title S1 - Opening (DC).mkv");
+        assert!(op.extra);
+        let ed = parse_filename("[StudioEncode] Show Title S2 - Ending.mkv");
+        assert!(ed.extra);
     }
 
     #[test]

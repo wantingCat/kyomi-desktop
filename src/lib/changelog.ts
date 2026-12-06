@@ -16,6 +16,32 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.1",
+    title: "Multi-Season Batch Downloads, Per-Episode Progress & Smooth Upgrades",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Accurate live download tracking and franchise mapping for multi-season batch packs, per-episode progress indicators, and cleaner Windows installer upgrades.",
+    items: [
+      {
+        type: "new",
+        text: "Per-Episode Download Progress: batch torrents now report individual episode percentages and live status badges (Downloading, Pre-fetching, Queued in batch) on episode cards instead of applying a single whole-pack percentage.",
+      },
+      {
+        type: "improvement",
+        text: "Multi-Season, Movie & Bonus OVA Resolution: multi-season packs automatically map Season 2+ episodes, chronological franchise movies, season-end Blu-ray OVAs, and Extras folders onto their matching AniList entries with sequential smart file prioritization.",
+      },
+      {
+        type: "fix",
+        text: "Reliable qBittorrent Progress Polling: automatically re-authenticates expired localhost WebUI sessions and measures batch completion against selected files so progress never stalls.",
+      },
+      {
+        type: "fix",
+        text: "Zero-Lock Windows Upgrades: standby kyomi-player workers are bound to a Win32 kill-on-close Job Object and NSIS pre-install hooks so installer updates never hit locked Qt6/libmpv DLLs.",
+      },
+    ],
+  },
+  {
     version: "1.0.0",
     title: "Kyomi Desktop (興味) — Japanese Anime Immersion Hub, Bundled Kyomi Player & 1-Click Mobile Sync",
     date: "December 2026",

@@ -474,9 +474,19 @@ export interface QbitStatus {
   iniPath: string | null;
 }
 
+export interface QbitEpisodeProgress {
+  anilistId: number;
+  season: number;
+  episode: number;
+  progress: number;
+  size: number;
+  priority: number;
+}
+
 export interface QbitDownloadLive {
   infoHash: string;
   anilistId: number;
+  relatedAnilistIds: number[];
   epKey: string | null;
   name: string;
   state: string;
@@ -499,6 +509,8 @@ export interface QbitDownloadLive {
   pausedEpisodes: number[];
   activeEpisodes: number[];
   nextPriorityEpisode: number | null;
+  nextPrioritySeason: number | null;
+  episodeProgress: QbitEpisodeProgress[];
 }
 
 export interface AddDownloadReq {

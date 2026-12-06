@@ -49,7 +49,11 @@ pub struct Providers {
 impl Providers {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("Kura/", env!("CARGO_PKG_VERSION"), " (+https://github.com/kura-app/kura)"))
+            .user_agent(concat!(
+                "Kyomi/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/wantingCat/kyomi-desktop)"
+            ))
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -1140,7 +1144,17 @@ impl Providers {
                 }
                 (data.anidb_id, eid)
             }
-            Err(_) => (None, None),
+            Err(_) => {
+                // Negative-cache 429 / network failures briefly (5 min equivalent via backdated Instant)
+                // so concurrent episode ingestions never hammer ani.zip in a tight loop.
+                if let Ok(mut guard) = cache.lock() {
+                    let backdated = Instant::now()
+                        .checked_sub(Duration::from_secs(3300))
+                        .unwrap_or_else(Instant::now);
+                    guard.insert(anilist_id, (backdated, None, HashMap::new()));
+                }
+                (None, None)
+            }
         }
     }
 

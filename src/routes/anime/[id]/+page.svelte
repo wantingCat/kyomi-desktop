@@ -945,9 +945,9 @@
                   {@const thumb = img(e.thumbPath, e.thumbUrl) ?? (d ? img(d.bannerPath, d.bannerUrl) : null)}
                   {@const isLaunchingThis = app.isLaunching(d?.anilistId, e.epKey)}
                   {@const isPlayingThis = playingKey === e.epKey}
-                  {@const epDl = d ? app.activeDownloadFor(d.anilistId, e.epKey) : null}
-                  {@const isPausedInBatch = !has && !!showBatchDl?.pausedEpisodes?.includes(e.number)}
-                  {@const isPriorityNext = !has && showBatchDl?.nextPriorityEpisode === e.number}
+                  {@const epLive = !has && d && !e.isSpecial ? app.episodeDownloadState(d.anilistId, e.number, e.epKey) : null}
+                  {@const isPausedInBatch = !has && (epLive ? epLive.isPaused : !!showBatchDl?.pausedEpisodes?.includes(e.number))}
+                  {@const isPriorityNext = !has && (epLive ? epLive.isMaxPriority : showBatchDl?.nextPriorityEpisode === e.number && showBatchDl?.anilistId === d?.anilistId)}
                   <li
                     class="ep"
                     class:missing={!has}
@@ -973,8 +973,8 @@
                         <span class="play-ov"><Icon name="download" size={20} /></span>
                       {/if}
                       {#if e.watchedAt}<span class="seen"><Icon name="check" size={12} stroke={3} /></span>{/if}
-                      {#if epDl}
-                        <span class="ep-prog neon-progress"><span style:width={`${Math.round(epDl.progress * 100)}%`}></span></span>
+                      {#if epLive && !epLive.isPaused}
+                        <span class="ep-prog neon-progress"><span style:width={`${Math.round(epLive.progress * 100)}%`}></span></span>
                       {:else if !e.watchedAt && episodeProgressPct(e) > 0}
                         <span class="ep-prog neon-progress"><span style:width={`${episodeProgressPct(e)}%`}></span></span>
                       {/if}
@@ -996,14 +996,20 @@
                             <span class="eq-bars"><span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span></span>
                             Playing
                           </span>
-                        {:else if isPriorityNext}
-                          <span class="badge badge-accent">Downloading next · {formatSpeed(showBatchDl?.dlspeed ?? 0)}</span>
                         {:else if isPausedInBatch}
                           <span class="badge">Paused in batch · Click to grab</span>
-                        {:else if epDl}
+                        {:else if isPriorityNext && epLive}
                           <span class="badge badge-accent">
-                            {Math.round(epDl.progress * 100)}% · {formatSpeed(epDl.dlspeed)}
+                            Downloading · {Math.round(epLive.progress * 100)}% · {formatSpeed(epLive.dlspeed)}
                           </span>
+                        {:else if isPriorityNext}
+                          <span class="badge badge-accent">Downloading next · {formatSpeed(showBatchDl?.dlspeed ?? 0)}</span>
+                        {:else if epLive && epLive.progress > 0.002}
+                          <span class="badge badge-accent">
+                            Pre-fetching · {Math.round(epLive.progress * 100)}%
+                          </span>
+                        {:else if epLive}
+                          <span class="badge">Queued in batch</span>
                         {:else if isNext}
                           <span class="badge badge-accent">Up next</span>
                         {/if}
