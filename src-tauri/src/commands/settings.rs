@@ -49,6 +49,8 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         } else {
             player::warm_standby_delayed(app.clone(), st.inner().clone(), 400);
         }
+    } else if clean_key.starts_with("player_") {
+        crate::player_bridge::push_player_settings_live(&st);
     }
     if clean_key == "smart_download_priority" {
         let app_dl = app.clone();
@@ -65,6 +67,11 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         // Clear negative Jimaku entry cache and immediately backfill library episodes missing `.ja` sidecars
         let _ = st.db().execute("DELETE FROM jimaku_cache WHERE payload = 'null'", []);
         crate::subtitles::spawn_backfill_library_subtitles(app, st.inner().clone(), false);
+    } else if clean_key == "local_subtitle_folders" {
+        let folders: Vec<String> = serde_json::from_str(&value).unwrap_or_default();
+        if !folders.is_empty() {
+            crate::subtitles::spawn_backfill_library_subtitles(app, st.inner().clone(), false);
+        }
     }
     crate::backup::mark_dirty();
     Ok(())

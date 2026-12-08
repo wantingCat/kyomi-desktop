@@ -64,6 +64,12 @@ class MpvState : public QObject
     )
 
     Q_PROPERTY(
+        double speed
+        READ speed
+        NOTIFY speedChanged
+    )
+
+    Q_PROPERTY(
         bool fullscreen
         READ fullscreen
         NOTIFY fullscreenChanged
@@ -763,6 +769,13 @@ signals:
      */
     void cursorAutoHideFullscreenOnlyChanged(bool value);
 
+    void speedChanged(double value);
+
+public:
+    [[nodiscard]]
+    double speed() const noexcept;
+    void setSpeed(double value);
+
 private:
     /* The player this state is tracking */
     MpvPlayer *m_player{nullptr};
@@ -836,4 +849,7 @@ private:
 
     /* true if the cursor should only be hidden in fullscreen */
     bool m_cursorAutoHideFullscreenOnly{false};
+
+    /* Current mpv playback speed */
+    double m_speed{1.0};
 };

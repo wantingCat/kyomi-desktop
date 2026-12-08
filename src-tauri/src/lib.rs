@@ -353,6 +353,7 @@ pub fn run() {
             commands::subtitles::remove_linked_subtitle,
             commands::subtitles::jimaku_search,
             commands::subtitles::jimaku_download,
+            commands::subtitles::inspect_local_subtitle_folder,
             commands::subtitles::sync_library_subtitles,
             // Immersion Hub & Shared Yomitan Dictionaries
             commands::immersion::lookup_japanese_at,

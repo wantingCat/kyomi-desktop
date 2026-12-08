@@ -146,27 +146,27 @@ Item {
                         }
                     }
 
-                    /* Kyomi Immersion Pills: Track / Known / Ignore */
+                    /* Kyomi Immersion Pills: Learning / Known / Ignore */
                     Repeater {
                         model: KyomiBridge.connected ? [
                             {
                                 key: "learning",
-                                label: root.kyomiStatus === "learning" ? "● Tracked" : "● Track",
-                                activeBg: "#3B2E68",
-                                activeBorder: "#A78BFA",
-                                activeText: "#DDD6FE"
+                                label: root.kyomiStatus === "learning" ? "● Learning" : "Learning",
+                                activeBg: "#FBBF24",
+                                activeBorder: "#FBBF24",
+                                activeText: "#0B0D14"
                             },
                             {
                                 key: "known",
-                                label: "✓ Known",
-                                activeBg: "#12332A",
+                                label: root.kyomiStatus === "known" ? "✓ Known" : "Known",
+                                activeBg: "#34D399",
                                 activeBorder: "#34D399",
-                                activeText: "#6EE7B7"
+                                activeText: "#0B0D14"
                             },
                             {
                                 key: "ignored",
-                                label: "✕ Ignore",
-                                activeBg: "#2A1A22",
+                                label: "✕",
+                                activeBg: "#3A1E28",
                                 activeBorder: "#F87171",
                                 activeText: "#FCA5A5"
                             }

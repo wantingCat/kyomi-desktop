@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Ripose.Memento
 
 Rectangle {
@@ -6,19 +7,13 @@ Rectangle {
 
     property int maxWidth: 16 * 13
     property int maxHeight: 9 * 13
-    property int margin: 15
+    property int margin: 5
     property string path: ""
     property real position: 0
 
     property bool active: false
     property string loadedPath: ""
 
-    /**
-     * Get if the given path is a remote URL.
-     * @param path The path to the media.
-     * @return true if the path is a remote file,
-     * @return false if the path is a local file.
-     */
     function isRemoteUrl(path) {
         return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(path)
             && !path.startsWith("file://")
@@ -38,8 +33,8 @@ Rectangle {
 
     width: thumbnail.implicitWidth + root.margin * 2
     height: thumbnail.implicitHeight + root.margin * 2
-    color: MementoPalette.window
-    border.color: MementoPalette.border
+    color: "#E812141F"
+    border.color: "#384163"
     border.width: 1
     radius: 10
 
@@ -122,6 +117,29 @@ Rectangle {
             {
                 thumbnail.controller.seekKeyframe(root.position);
             }
+        }
+    }
+
+    Rectangle {
+        anchors {
+            horizontalCenter: parent.horizontalCenter
+            bottom: parent.bottom
+            bottomMargin: root.margin + 5
+        }
+        width: timeLbl.implicitWidth + 14
+        height: 20
+        radius: 6
+        color: "#CC0B0D14"
+        border.width: 1
+        border.color: "#44FFFFFF"
+
+        Label {
+            id: timeLbl
+            anchors.centerIn: parent
+            text: Utils.toTimeString(root.position)
+            color: MementoPalette.text
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
         }
     }
 }

@@ -469,6 +469,7 @@ pub const DEFAULT_PREFS: &[(&str, &str)] = &[
     ("pref.airing_notifications", "1"),
     ("pref.jimaku_auto_sync", "1"),
     ("pref.jimaku_auto_retime", "1"),
+    ("pref.local_subtitle_folders", "[]"),
     ("pref.immersion_daily_goal", "60"),
     ("pref.anilist_immersion_list", ""),
     // qBittorrent & RSS/Torznab downloader preferences
@@ -487,6 +488,27 @@ pub const DEFAULT_PREFS: &[(&str, &str)] = &[
     ("pref.ipad_last_url", ""),
     ("pref.ja_accents", "1"),
     ("pref.title_lang", "english"),
+    // Unified Kyomi Player preferences (synced live to kyomi-player over --kyomi-rpc)
+    ("pref.player_sub_font", ""),
+    ("pref.player_sub_scale", "0.05"),
+    ("pref.player_sub_offset", "0.025"),
+    ("pref.player_sub_stroke", "11.0"),
+    ("pref.player_sub_bg_alpha", "0"),
+    ("pref.player_furigana", "0"),
+    ("pref.player_furigana_ratio", "0.42"),
+    ("pref.player_sub_auto_pause", "0"),
+    ("pref.player_sub_cursor_show", "0"),
+    ("pref.player_lookup_method", "hover"),
+    ("pref.player_lookup_delay", "250"),
+    ("pref.player_pause_on_hover", "1"),
+    ("pref.player_popup_width", "440"),
+    ("pref.player_popup_height", "320"),
+    ("pref.player_glossary_style", "bullet"),
+    ("pref.player_skip_oped_button", "1"),
+    ("pref.player_auto_skip_oped", "0"),
+    ("pref.player_preview_thumbs", "1"),
+    ("pref.player_osc_duration", "2000"),
+    ("pref.player_auto_fit", "0"),
 ];
 
 pub fn seed_default_prefs_if_missing(conn: &Connection) -> Result<()> {

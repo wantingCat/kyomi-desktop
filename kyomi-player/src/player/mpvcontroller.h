@@ -220,6 +220,8 @@ public:
      */
     Q_INVOKABLE void setVolume(int64_t value);
 
+    Q_INVOKABLE void setSpeed(double value);
+
     /**
      * @brief Shows text temporarily on the player.
      *

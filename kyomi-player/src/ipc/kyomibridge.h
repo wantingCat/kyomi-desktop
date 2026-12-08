@@ -27,6 +27,7 @@
 #include "dict/data/term.h"
 
 class DictionaryController;
+class Settings;
 
 /**
  * @brief Bridges kyomi-player with Kyomi Desktop over Named Pipe / Unix Socket
@@ -46,10 +47,17 @@ class KyomiBridge : public QObject
     Q_PROPERTY(bool hasNextEpisode READ hasNextEpisode NOTIFY sessionChanged)
     Q_PROPERTY(QStringList trackedForms READ trackedForms NOTIFY trackedFormsChanged)
     Q_PROPERTY(int revision READ revision NOTIFY wordStatusesChanged)
+    Q_PROPERTY(double opStart READ opStart NOTIFY skipTimesChanged)
+    Q_PROPERTY(double opEnd READ opEnd NOTIFY skipTimesChanged)
+    Q_PROPERTY(double edStart READ edStart NOTIFY skipTimesChanged)
+    Q_PROPERTY(double edEnd READ edEnd NOTIFY skipTimesChanged)
+    Q_PROPERTY(bool skipOpedButton READ skipOpedButton NOTIFY skipSettingsChanged)
+    Q_PROPERTY(bool autoSkipOped READ autoSkipOped NOTIFY skipSettingsChanged)
 
 public:
     explicit KyomiBridge(
         DictionaryController *dictController,
+        Settings *settings = nullptr,
         QObject *parent = nullptr);
     ~KyomiBridge() override = default;
 
@@ -62,6 +70,12 @@ public:
     [[nodiscard]] bool hasNextEpisode() const noexcept;
     [[nodiscard]] const QStringList &trackedForms() const noexcept;
     [[nodiscard]] int revision() const noexcept;
+    [[nodiscard]] double opStart() const noexcept;
+    [[nodiscard]] double opEnd() const noexcept;
+    [[nodiscard]] double edStart() const noexcept;
+    [[nodiscard]] double edEnd() const noexcept;
+    [[nodiscard]] bool skipOpedButton() const noexcept;
+    [[nodiscard]] bool autoSkipOped() const noexcept;
 
     /**
      * @brief Get the Kyomi status ("learning", "known", "ignored", or "")
@@ -98,6 +112,16 @@ public:
      */
     Q_INVOKABLE void requestNextEpisode();
 
+    /**
+     * @brief Sync a player quick-tweak change back to Kyomi Desktop's SQLite settings.
+     */
+    Q_INVOKABLE void updatePlayerSetting(const QString &key, const QString &value);
+
+    /**
+     * @brief Focus Kyomi Desktop and open its Settings page on the requested tab.
+     */
+    Q_INVOKABLE void openKyomiSettings(const QString &tab = QStringLiteral("player"));
+
 signals:
     void connectedChanged();
     void windowVisibleChanged();
@@ -105,6 +129,8 @@ signals:
     void sessionChanged();
     void trackedFormsChanged();
     void wordStatusesChanged();
+    void skipTimesChanged();
+    void skipSettingsChanged();
 
 private slots:
     void tryConnectRpc();
@@ -121,9 +147,11 @@ private:
 
     void parseCliArguments(DictionaryController *dictController);
     void processJsonLine(const QByteArray &line);
+    void applyPlayerSettings(const QJsonObject &obj);
     void sendJsonMessage(const QJsonObject &obj);
     static QString makeTermKey(const QString &expression, const QString &reading);
 
+    Settings *m_settings{nullptr};
     QLocalSocket *m_socket{nullptr};
     QTimer *m_reconnectTimer{nullptr};
     QByteArray m_readBuffer;
@@ -138,6 +166,13 @@ private:
     bool m_standby{false};
     bool m_windowVisible{true};
     QStringList m_trackedForms;
+
+    double m_opStart{-1.0};
+    double m_opEnd{-1.0};
+    double m_edStart{-1.0};
+    double m_edEnd{-1.0};
+    bool m_skipOpedButton{true};
+    bool m_autoSkipOped{false};
 
     QHash<QString, WordEntryState> m_wordStates;
     int m_revision{0};

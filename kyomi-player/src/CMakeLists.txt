@@ -47,7 +47,6 @@ qt_add_qml_module(
     VERSION 1.0
     QML_FILES
         qml/controls/CenteredFlow.qml
-        qml/controls/KeybindCommand.qml
         qml/controls/ManualSearchPage.qml
         qml/controls/Player.qml
         qml/controls/PlayerControls.qml
@@ -56,9 +55,6 @@ qt_add_qml_module(
         qml/controls/PlayerThumbnail.qml
         qml/controls/SearchableText.qml
         qml/controls/SelectableLabel.qml
-        qml/controls/SettingsBox.qml
-        qml/controls/SettingsBoxSeparator.qml
-        qml/controls/SideBarList.qml
         qml/controls/StrokeLabel.qml
         qml/controls/SubtitleList.qml
         qml/controls/SubtitleListPage.qml
@@ -82,14 +78,6 @@ qt_add_qml_module(
         qml/objects/CursorTimer.qml
         qml/objects/FullscreenController.qml
         qml/objects/MoveTimer.qml
-        qml/options/ApplicationPage.qml
-        qml/options/AudioSourcesPage.qml
-        qml/options/BehaviorPage.qml
-        qml/options/DictionaryPage.qml
-        qml/options/InterfacePage.qml
-        qml/options/KeybindsPage.qml
-        qml/options/OptionsWindow.qml
-        qml/options/SearchPage.qml
         qml/util/MementoPalette.qml
         qml/util/Utils.qml
 )

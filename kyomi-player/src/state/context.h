@@ -129,7 +129,7 @@ private:
 
     /* The Kyomi Desktop IPC & shared dictionary bridge */
     KyomiBridge *m_kyomiBridge{
-        new KyomiBridge(m_dictionaryController, this)
+        new KyomiBridge(m_dictionaryController, m_settings, this)
     };
 
     /* The application file open handler. Has ownership. */

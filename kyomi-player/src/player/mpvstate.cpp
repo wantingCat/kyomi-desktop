@@ -572,3 +572,18 @@ void MpvState::setCursorAutoHideFullscreenOnly(bool value)
     m_cursorAutoHideFullscreenOnly = value;
     emit cursorAutoHideFullscreenOnlyChanged(m_cursorAutoHideFullscreenOnly);
 }
+
+double MpvState::speed() const noexcept
+{
+    return m_speed;
+}
+
+void MpvState::setSpeed(double value)
+{
+    if (qFuzzyCompare(value, m_speed))
+    {
+        return;
+    }
+    m_speed = value;
+    emit speedChanged(m_speed);
+}

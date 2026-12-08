@@ -8,6 +8,8 @@ ApplicationWindow {
 
     width: 1280
     height: 720
+    property bool pinnedOnTop: false
+    flags: pinnedOnTop ? (Qt.Window | Qt.WindowStaysOnTopHint) : Qt.Window
     visible: !KyomiBridge.standby || KyomiBridge.windowVisible
     color: MementoPalette.base
     title: {
@@ -162,6 +164,8 @@ ApplicationWindow {
             objectName: "mainPlayer"
             focusPolicy: Qt.WheelFocus
             focus: true
+            pinnedOnTop: root.pinnedOnTop
+            onTogglePinRequested: root.pinnedOnTop = !root.pinnedOnTop
 
             onInitialized: {
                 const files = FileOpenHandler.takePendingFiles();
@@ -223,10 +227,9 @@ ApplicationWindow {
             id: toolSplitView
 
             readonly property bool hasVisibleChildren:
-                (MementoSettings.windowSearch && !MementoSettings.interfaceSearchWindow) ||
-                (MementoSettings.windowSubtitleList && !MementoSettings.interfaceSubtitleListWindow)
+                MementoSettings.windowSearch || MementoSettings.windowSubtitleList
 
-            property real savedWidth: 400
+            property real savedWidth: 340
             onWidthChanged: {
                 if (width > 0 && width !== SplitView.minimumWidth)
                 {
@@ -235,7 +238,7 @@ ApplicationWindow {
             }
 
             SplitView.preferredWidth: toolSplitView.hasVisibleChildren ? toolSplitView.savedWidth : 0
-            SplitView.minimumWidth: toolSplitView.hasVisibleChildren ? 300 : 0
+            SplitView.minimumWidth: toolSplitView.hasVisibleChildren ? 280 : 0
             parent: toolSplitView.hasVisibleChildren ? mainSplitView : null
             visible: toolSplitView.hasVisibleChildren
             orientation: Qt.Vertical
@@ -243,64 +246,14 @@ ApplicationWindow {
             Item {
                 id: inlineSearchHost
                 SplitView.minimumHeight: 200
-                SplitView.preferredHeight: 400
-                visible: MementoSettings.windowSearch && !MementoSettings.interfaceSearchWindow
+                SplitView.preferredHeight: 380
+                visible: MementoSettings.windowSearch
             }
 
             Item {
                 id: inlineSubtitleListHost
                 SplitView.minimumHeight: 200
-                visible: MementoSettings.windowSubtitleList && !MementoSettings.interfaceSubtitleListWindow
-            }
-        }
-    }
-
-    Loader {
-        id: searchWindowLoader
-
-        active: MementoSettings.interfaceSearchWindow
-        sourceComponent: Component {
-            Window {
-                id: searchPageWindow
-
-                property alias searchHost: searchWindowHost
-
-                width: 500
-                height: 500
-                color: MementoPalette.window
-                visible: MementoSettings.interfaceSearchWindow && MementoSettings.windowSearch
-                title: qsTr("Dictionary Search — Kyomi Player")
-                onClosing: if (visible) MementoSettings.windowSearch = false
-
-                Item {
-                    id: searchWindowHost
-                    anchors.fill: parent
-                }
-            }
-        }
-    }
-
-    Loader {
-        id: subtitleListWindowLoader
-
-        active: MementoSettings.interfaceSubtitleListWindow
-        sourceComponent: Component {
-            Window {
-                id: subtitleListWindow
-
-                property alias subtitleListHost: subtitleListWindowHost
-
-                width: 500
-                height: 720
-                color: MementoPalette.window
-                visible: MementoSettings.interfaceSubtitleListWindow && MementoSettings.windowSubtitleList
-                title: qsTr("Transcript — Kyomi Player")
-                onClosing: if (visible) MementoSettings.windowSubtitleList = false
-
-                Item {
-                    id: subtitleListWindowHost
-                    anchors.fill: parent
-                }
+                visible: MementoSettings.windowSubtitleList
             }
         }
     }
@@ -310,9 +263,7 @@ ApplicationWindow {
         property bool loaded: false
         active: loaded || MementoSettings.windowSearch
         source: Qt.resolvedUrl("controls/ManualSearchPage.qml")
-        parent: MementoSettings.interfaceSearchWindow ?
-                    searchWindowLoader.item?.searchHost ?? null :
-                    inlineSearchHost
+        parent: inlineSearchHost
         anchors.fill: parent
         visible: MementoSettings.windowSearch
         onLoaded: loaded = true
@@ -323,9 +274,7 @@ ApplicationWindow {
         property bool loaded: false
         active: loaded || MementoSettings.windowSubtitleList
         source: Qt.resolvedUrl("controls/SubtitleListPage.qml")
-        parent: MementoSettings.interfaceSubtitleListWindow ?
-                    subtitleListWindowLoader.item?.subtitleListHost ?? null :
-                    inlineSubtitleListHost
+        parent: inlineSubtitleListHost
         anchors.fill: parent
         visible: MementoSettings.windowSubtitleList
         onLoaded: {

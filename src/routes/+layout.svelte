@@ -4,8 +4,9 @@
   import "@fontsource-variable/space-grotesk";
   import "$lib/styles/global.css";
   import { onMount } from "svelte";
-  import { afterNavigate } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
+  import { events } from "$lib/api";
   import { app } from "$lib/app.svelte";
   import { detailsModal } from "$lib/detailsModal.svelte";
   import TopBar from "$lib/components/TopBar.svelte";
@@ -21,9 +22,19 @@
   let { children } = $props();
   let main: HTMLElement | undefined = $state();
 
-  onMount(async () => {
-    await app.init();
-    await changelogModal.checkOnLaunch();
+  onMount(() => {
+    let unsubOpenSettings: (() => void) | undefined;
+    void (async () => {
+      await app.init();
+      await changelogModal.checkOnLaunch();
+      unsubOpenSettings = await events.onOpenSettings((tab) => {
+        const cleanTab = tab && /^[a-z]+$/i.test(tab) ? tab : "player";
+        void goto(`/settings?tab=${cleanTab}`);
+      });
+    })();
+    return () => {
+      unsubOpenSettings?.();
+    };
   });
 
   afterNavigate(({ type, from, to }) => {

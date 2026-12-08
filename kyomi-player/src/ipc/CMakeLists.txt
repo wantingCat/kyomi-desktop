@@ -11,5 +11,7 @@ target_link_libraries(
     PUBLIC dictionary
     PUBLIC Qt6::Core
     PUBLIC Qt6::Network
+    PRIVATE Qt6::Gui
+    PRIVATE settings
     PRIVATE utils
 )

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { getVersion } from "@tauri-apps/api/app";
-  import { api, type DetectedPlayer, type Library } from "$lib/api";
+  import { api, type Library } from "$lib/api";
   import { app } from "$lib/app.svelte";
   import { updater } from "$lib/updater.svelte";
   import { changelogModal } from "$lib/changelogModal.svelte";
@@ -17,21 +17,10 @@
   let confirmDelete = $state<number | null>(null);
   let rebuilding = $state(false);
   let rebuildMsg = $state<string | null>(null);
-  let detected = $state<DetectedPlayer[]>([]);
   let version = $state("1.0");
-  let threshold = $state(app.playback.threshold);
-
-  $effect(() => {
-    threshold = app.playback.threshold;
-  });
 
   onMount(() => {
     void (async () => {
-      try {
-        detected = await api.detectPlayers();
-      } catch {
-        detected = [];
-      }
       try {
         version = (await getVersion()).replace(/\.0$/, "");
       } catch {
@@ -39,8 +28,6 @@
       }
     })();
   });
-
-  const kyomiPlayerFound = $derived(detected.find((d) => d.kind === "kyomi") ?? null);
 
   async function addFolder(lib: Library) {
     const picked = await open({ directory: true, multiple: true, title: `Add folders to ${lib.name}` });
@@ -204,89 +191,6 @@
         <button class="btn btn-sm" onclick={triggerRebuild} disabled={rebuilding || app.scanning} id="btn-rebuild-metadata">
           {#if rebuilding || app.scanning}<span class="spinner"></span> Rebuilding…{:else}<Icon name="refresh" size={14} /> Rebuild{/if}
         </button>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section class="block" id="set-player">
-  <h2 class="section-title">Kyomi Player &amp; Playback <Ja text={JA.settings.playback} class="ja-sub" /></h2>
-  <div class="card settings-card">
-    <div class="opt-head">
-      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-        <h3>Kyomi Player (Bundled)</h3>
-        <span class="badge" class:badge-ok={!!kyomiPlayerFound} class:badge-warn={!kyomiPlayerFound}>
-          {kyomiPlayerFound ? "Bundled · Ready" : "Not Found"}
-        </span>
-      </div>
-      <p class="faint">
-        Tokyo Night Memento fork with dual-channel IPC: playback progress, AniSkip &amp; Next Episode HUD on Channel 1, and MeCab + Yomitan hover lookups + live Vocabulary Bank tracking on Channel 2.
-      </p>
-    </div>
-
-    <div class="rows">
-      <div class="row">
-        <div class="row-text">
-          <strong>Mark as watched at <span class="pct">{threshold}%</span></strong>
-          <small>Counts an episode as watched once playback passes this point.</small>
-        </div>
-        <input
-          class="slider"
-          type="range"
-          min="50"
-          max="100"
-          step="5"
-          bind:value={threshold}
-          onchange={() => app.setPlayback("threshold", threshold)}
-          style:--fill={`${((threshold - 50) / 50) * 100}%`}
-          id="pref-threshold"
-          aria-label="Mark as watched at"
-        />
-      </div>
-      <div class="row">
-        <div class="row-text">
-          <strong>Resume where I left off</strong>
-          <small>Continue episodes from your last saved timestamp.</small>
-        </div>
-        <button
-          class="switch"
-          class:on={app.playback.resume}
-          role="switch"
-          aria-checked={app.playback.resume}
-          aria-label="Resume where I left off"
-          onclick={() => app.setPlayback("resume", !app.playback.resume)}
-          id="pref-resume"
-        ><span></span></button>
-      </div>
-      <div class="row">
-        <div class="row-text">
-          <strong>Autoplay next episode</strong>
-          <small>Advance to the next local episode automatically when an episode finishes (or via the Next Episode HUD button).</small>
-        </div>
-        <button
-          class="switch"
-          class:on={app.playback.autoplay}
-          role="switch"
-          aria-checked={app.playback.autoplay}
-          aria-label="Autoplay next episode"
-          onclick={() => app.setPlayback("autoplay", !app.playback.autoplay)}
-          id="pref-autoplay"
-        ><span></span></button>
-      </div>
-      <div class="row">
-        <div class="row-text">
-          <strong>Instant launch (Pre-warm Kyomi Player while browsing)</strong>
-          <small>Keeps one hidden idle player process ready (~110 MB RAM) so clicking Play opens immediately; automatically released when minimized to the tray.</small>
-        </div>
-        <button
-          class="switch"
-          class:on={app.playback.prewarm}
-          role="switch"
-          aria-checked={app.playback.prewarm}
-          aria-label="Instant launch pre-warm"
-          onclick={() => app.setPlayback("prewarm", !app.playback.prewarm)}
-          id="pref-prewarm"
-        ><span></span></button>
       </div>
     </div>
   </div>
@@ -481,8 +385,6 @@
     cursor: pointer;
   }
   .add-folder:hover { border-color: var(--neon-violet); color: var(--neon-violet); }
-  .opt-head h3 { font-size: 16.5px; margin: 0; }
-  .opt-head p { margin: 4px 0 0; font-size: 13px; }
   .rows { display: flex; flex-direction: column; margin-top: 8px; }
   .row {
     display: flex;
@@ -497,24 +399,6 @@
   .row-text small { color: var(--text-2); font-size: 12.5px; line-height: 1.45; }
   .row-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .ok-inline { color: var(--ok); font-size: 12px; font-weight: 600; margin-top: 4px; }
-  .pct { color: var(--neon-violet); }
-  .slider {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 200px;
-    height: 6px;
-    border-radius: 99px;
-    background: linear-gradient(to right, var(--neon-violet) 0%, var(--neon-pink) var(--fill), var(--surface-3) var(--fill));
-    cursor: pointer;
-  }
-  .slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: var(--neon-glow);
-  }
   .switch {
     position: relative;
     flex: none;

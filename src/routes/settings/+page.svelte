@@ -1,18 +1,21 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { page } from "$app/state";
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
   import { JA } from "$lib/ja";
   import LibrarySettings from "./LibrarySettings.svelte";
+  import PlayerSettings from "./PlayerSettings.svelte";
   import DownloaderSettings from "./DownloaderSettings.svelte";
   import SubtitlesDictSettings from "./SubtitlesDictSettings.svelte";
   import IntegrationsSettings from "./IntegrationsSettings.svelte";
   import BackupSettings from "./BackupSettings.svelte";
 
-  type CatId = "library" | "downloader" | "subtitles" | "integrations" | "backup";
+  type CatId = "library" | "player" | "downloader" | "subtitles" | "integrations" | "backup";
 
   const CATEGORIES: { id: CatId; label: string; ja: string; icon: string }[] = [
-    { id: "library", label: "Library & Player", ja: JA.settings.library, icon: "library" },
+    { id: "library", label: "Library", ja: JA.settings.library, icon: "library" },
+    { id: "player", label: "Kyomi Player", ja: JA.settings.playback, icon: "play" },
     { id: "downloader", label: "Downloader & RSS", ja: "ダウンロード", icon: "download" },
     { id: "subtitles", label: "Subtitles & Dicts", ja: "字幕・辞書", icon: "subtitles" },
     { id: "integrations", label: "Sync & Mobile", ja: "連携・モバイル", icon: "smartphone" },
@@ -21,6 +24,8 @@
 
   const CAT_KEY = "kyomi.settings.category";
   function loadCat(): CatId {
+    const param = page.url.searchParams.get("tab");
+    if (param && CATEGORIES.some((c) => c.id === param)) return param as CatId;
     try {
       const v = localStorage.getItem(CAT_KEY);
       if (v && CATEGORIES.some((c) => c.id === v)) return v as CatId;
@@ -33,19 +38,32 @@
   let rootEl = $state<HTMLElement>();
   let searchEl = $state<HTMLInputElement>();
 
+  $effect(() => {
+    const param = page.url.searchParams.get("tab");
+    if (param && CATEGORIES.some((c) => c.id === param)) {
+      active = param as CatId;
+      query = "";
+    }
+  });
+
   const catOf = (id: CatId) => CATEGORIES.find((c) => c.id === id)!;
 
   type Entry = { cat: CatId; label: string; hint: string; target: string; kw: string };
   const INDEX: Entry[] = [
     { cat: "library", label: "Anime libraries & folders", hint: "Create libraries, add folders, or rescan", target: "set-libraries", kw: "folder path add scan library" },
     { cat: "library", label: "Live folder watcher", hint: "Auto-import completed qBittorrent files", target: "pref-folder-watcher", kw: "watcher auto rescan qbittorrent" },
-    { cat: "library", label: "Kyomi Player & playback", hint: "Bundled Kyomi Player, watch threshold, resume & autoplay", target: "set-player", kw: "player kyomi memento playback yomitan" },
     { cat: "library", label: "Japanese accents", hint: "Native titles & kanji labels (日本語アクセント)", target: "set-japanese-accents", kw: "japanese kanji native theme appearance" },
     { cat: "library", label: "Updates & changelog", hint: "Auto-update checks and What's New", target: "set-updates", kw: "update version changelog release" },
+    { cat: "player", label: "Playback & watch tracking", hint: "Watched threshold, resume, autoplay & seekbar previews", target: "set-player-playback", kw: "player kyomi playback threshold resume autoplay thumbnail hud" },
+    { cat: "player", label: "Opening & Ending skip", hint: "Skip Opening/Ending [Tab] button, seekbar markers & auto-skip", target: "set-player-skip", kw: "skip opening ending op ed aniskip intro outro tab" },
+    { cat: "player", label: "Subtitle appearance & Furigana", hint: "Font, size, outline, position, furigana default & auto-pause", target: "set-player-subs", kw: "subtitle font size scale offset stroke furigana pause cursor" },
+    { cat: "player", label: "Dictionary hover lookup", hint: "Hover vs Shift trigger, delay, pause on hover & popup size", target: "set-player-lookup", kw: "yomitan lookup hover shift delay pause popup glossary" },
+    { cat: "player", label: "Player keyboard shortcuts", hint: "Cheat sheet for playback, subtitles & OP/ED skip keys", target: "set-player-shortcuts", kw: "keybind shortcut hotkey tab space furigana" },
     { cat: "downloader", label: "qBittorrent integration", hint: "1-Click Auto-Configure localhost WebUI & launch minimized", target: "set-qbit", kw: "qbittorrent torrent webui port magnet seed" },
     { cat: "downloader", label: "RSS & Torznab indexers", hint: "Add Prowlarr, Jackett, or standard RSS search templates", target: "set-indexers", kw: "rss torznab prowlarr jackett feed indexer search" },
     { cat: "downloader", label: "SeaDex Best Release badges", hint: "Highlight curated video/audio encodes via releases.moe", target: "set-seadex", kw: "seadex releases.moe best quality resolution 1080p dub" },
     { cat: "downloader", label: "Airing RSS auto-downloads", hint: "20-minute background poller for airing episodes", target: "set-rss-subs", kw: "airing auto subscribe rss poll" },
+    { cat: "subtitles", label: "Local subtitle folders", hint: "Use your offline Japanese subtitle archive before Jimaku", target: "set-local-subs", kw: "local subtitle folder archive offline pack srt ass" },
     { cat: "subtitles", label: "Jimaku Japanese sidecars", hint: "API key, portable .ja.srt/.ja.ass sidecars & airing retries", target: "set-jimaku", kw: "jimaku japanese subtitle sidecar srt ass alass retime" },
     { cat: "subtitles", label: "Shared Yomitan dictionaries", hint: "1-click JMdict + KANJIDIC or custom .zip import", target: "set-yomitan", kw: "yomitan dictionary jmdict kanjidic pitch furigana zip" },
     { cat: "subtitles", label: "Audio & subtitle priority", hint: "Default Japanese audio & subtitle fallback languages", target: "set-tracks", kw: "audio subtitle language track jpn eng" },
@@ -181,6 +199,8 @@
           <div class="pane">
             {#if active === "library"}
               <LibrarySettings />
+            {:else if active === "player"}
+              <PlayerSettings />
             {:else if active === "downloader"}
               <DownloaderSettings />
             {:else if active === "subtitles"}

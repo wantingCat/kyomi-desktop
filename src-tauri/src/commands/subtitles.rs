@@ -185,12 +185,32 @@ pub async fn jimaku_download(
 }
 
 #[tauri::command]
+pub async fn inspect_local_subtitle_folder(
+    path: String,
+) -> CmdResult<crate::subtitles::LocalSubtitleFolderStats> {
+    let pb = std::path::PathBuf::from(path);
+    tokio::task::spawn_blocking(move || crate::subtitles::inspect_local_subtitle_folder(&pb))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 pub async fn sync_library_subtitles(app: AppHandle, st: St<'_>) -> CmdResult<usize> {
-    let has_key = crate::subtitles::get_jimaku_api_key(&st.db_read()).is_some();
-    if !has_key {
-        return Err("Add and save your Jimaku.cc API key first.".into());
+    let (has_key, has_local) = {
+        let conn = st.db_read();
+        (
+            crate::subtitles::get_jimaku_api_key(&conn).is_some(),
+            !crate::subtitles::get_local_subtitle_folders(&conn).is_empty(),
+        )
+    };
+    if !has_key && !has_local {
+        return Err(
+            "Add a Local Subtitle Folder or save your Jimaku.cc API key first.".into(),
+        );
     }
-    let _ = st.db().execute("DELETE FROM jimaku_cache", []);
+    if has_key {
+        let _ = st.db().execute("DELETE FROM jimaku_cache", []);
+    }
     let synced = crate::subtitles::backfill_missing_library_subtitles(&app, st.inner(), true).await;
     Ok(synced)
 }

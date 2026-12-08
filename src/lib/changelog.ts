@@ -16,10 +16,39 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.3",
+    title: "Redesigned Kyomi Player, Unified Settings & Local Subtitle Folders",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Kyomi Player has a sleek new cinema-style look, all player settings now live inside Kyomi's main Settings with instant updates, and you can connect your own local Japanese subtitle folders.",
+    items: [
+      {
+        type: "new",
+        text: "Redesigned Kyomi Player with a cleaner cinema overlay, thumbnail previews on the seekbar, a quick Furigana toggle, and a docked transcript sidebar.",
+      },
+      {
+        type: "new",
+        text: "Added a Skip Opening and Skip Ending button (press Tab) with markers on the seekbar, plus an optional auto-skip toggle in Settings.",
+      },
+      {
+        type: "new",
+        text: "Moved all player settings into a new Kyomi Player tab in Settings so changes apply live while you watch, alongside a Quick Tweaks menu inside the player.",
+      },
+      {
+        type: "new",
+        text: "Added Local Subtitle Folder support (also available during first-time setup) so Kyomi checks inbuilt Japanese subtitles, files next to your video, and your own subtitle folder before downloading from Jimaku.",
+      },
+      {
+        type: "fix",
+        text: "Fixed an issue where some active player buttons turned solid purple and hid their icons.",
+      },
+    ],
+  },
+  {
     version: "1.0.2",
     title: "Faster Player, Smoother Playback & Auto-Updates",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Kyomi Player now opens much faster, plays smoothly without frame drops, reliably auto-loads Japanese subtitles for episodes with long names, and supports automatic in-app updates.",
     items: [

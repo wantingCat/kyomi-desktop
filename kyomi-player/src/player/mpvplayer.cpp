@@ -189,6 +189,15 @@ void MpvPlayer::initPropertyMap()
         }
     };
 
+    m_propertyMap["speed"] = [this] (mpv_event_property *prop)
+    {
+        if (prop->format == MPV_FORMAT_DOUBLE)
+        {
+            double speed = *reinterpret_cast<double *>(prop->data);
+            state()->setSpeed(speed);
+        }
+    };
+
     m_propertyMap["video-params/w"] = [this] (mpv_event_property *prop)
     {
         if (prop->format == MPV_FORMAT_INT64)
@@ -431,6 +440,7 @@ void MpvPlayer::initializeMpvCore()
     mpv_observe_property(handle(), 0, "track-list/count",    MPV_FORMAT_INT64);
     mpv_observe_property(handle(), 0, "volume-max",          MPV_FORMAT_INT64);
     mpv_observe_property(handle(), 0, "volume",              MPV_FORMAT_INT64);
+    mpv_observe_property(handle(), 0, "speed",               MPV_FORMAT_DOUBLE);
     mpv_observe_property(handle(), 0, "video-params/w",      MPV_FORMAT_INT64);
     mpv_observe_property(handle(), 0, "video-params/h",      MPV_FORMAT_INT64);
 

@@ -16,14 +16,19 @@
 
 #include "ipc/kyomibridge.h"
 
+#include <algorithm>
+#include <QColor>
 #include <QCoreApplication>
+#include <QFont>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QSet>
+#include <QSettings>
 
 #include "dict/dictionarycontroller.h"
+#include "setting/settings.h"
 
 namespace
 {
@@ -226,11 +231,20 @@ QString serializePosTags(const Term *term)
 
 KyomiBridge::KyomiBridge(
     DictionaryController *dictController,
+    Settings *settings,
     QObject *parent) :
     QObject(parent),
+    m_settings(settings),
     m_socket(new QLocalSocket(this)),
     m_reconnectTimer(new QTimer(this))
 {
+    {
+        QSettings qset;
+        qset.beginGroup(QStringLiteral("kyomi"));
+        m_skipOpedButton = qset.value(QStringLiteral("skipOpedButton"), true).toBool();
+        m_autoSkipOped = qset.value(QStringLiteral("autoSkipOped"), false).toBool();
+        qset.endGroup();
+    }
     connect(
         m_socket, &QLocalSocket::connected,
         this, &KyomiBridge::handleConnected
@@ -301,6 +315,36 @@ const QStringList &KyomiBridge::trackedForms() const noexcept
 int KyomiBridge::revision() const noexcept
 {
     return m_revision;
+}
+
+double KyomiBridge::opStart() const noexcept
+{
+    return m_opStart;
+}
+
+double KyomiBridge::opEnd() const noexcept
+{
+    return m_opEnd;
+}
+
+double KyomiBridge::edStart() const noexcept
+{
+    return m_edStart;
+}
+
+double KyomiBridge::edEnd() const noexcept
+{
+    return m_edEnd;
+}
+
+bool KyomiBridge::skipOpedButton() const noexcept
+{
+    return m_skipOpedButton;
+}
+
+bool KyomiBridge::autoSkipOped() const noexcept
+{
+    return m_autoSkipOped;
 }
 
 QString KyomiBridge::makeTermKey(
@@ -457,6 +501,207 @@ void KyomiBridge::requestNextEpisode()
     sendJsonMessage(msg);
 }
 
+void KyomiBridge::updatePlayerSetting(const QString &key, const QString &value)
+{
+    if (!connected() || key.isEmpty())
+    {
+        return;
+    }
+    QJsonObject msg;
+    msg.insert(QStringLiteral("event"), QStringLiteral("update_player_setting"));
+    msg.insert(QStringLiteral("key"), key);
+    msg.insert(QStringLiteral("value"), value);
+    sendJsonMessage(msg);
+}
+
+void KyomiBridge::openKyomiSettings(const QString &tab)
+{
+    if (!connected())
+    {
+        return;
+    }
+    QJsonObject msg;
+    msg.insert(QStringLiteral("event"), QStringLiteral("open_kyomi_settings"));
+    msg.insert(QStringLiteral("tab"), tab.isEmpty() ? QStringLiteral("player") : tab);
+    sendJsonMessage(msg);
+}
+
+void KyomiBridge::applyPlayerSettings(const QJsonObject &s)
+{
+    if (s.isEmpty())
+    {
+        return;
+    }
+
+    bool skipChanged = false;
+    if (s.contains(QStringLiteral("skipOpedButton")))
+    {
+        const bool v = s.value(QStringLiteral("skipOpedButton")).toBool(true);
+        if (m_skipOpedButton != v)
+        {
+            m_skipOpedButton = v;
+            skipChanged = true;
+        }
+    }
+    if (s.contains(QStringLiteral("autoSkipOped")))
+    {
+        const bool v = s.value(QStringLiteral("autoSkipOped")).toBool(false);
+        if (m_autoSkipOped != v)
+        {
+            m_autoSkipOped = v;
+            skipChanged = true;
+        }
+    }
+    if (skipChanged)
+    {
+        QSettings qset;
+        qset.beginGroup(QStringLiteral("kyomi"));
+        qset.setValue(QStringLiteral("skipOpedButton"), m_skipOpedButton);
+        qset.setValue(QStringLiteral("autoSkipOped"), m_autoSkipOped);
+        qset.endGroup();
+        emit skipSettingsChanged();
+    }
+
+    if (!m_settings)
+    {
+        return;
+    }
+
+    if (s.contains(QStringLiteral("subFont")))
+    {
+        const QString fam = s.value(QStringLiteral("subFont")).toString().trimmed();
+        QFont f = m_settings->interfaceSubtitleFont();
+        if (!fam.isEmpty())
+        {
+            f.setFamily(fam);
+        }
+        else
+        {
+            f.setFamily(QStringLiteral("Noto Sans JP"));
+        }
+        m_settings->setInterfaceSubtitleFont(f);
+    }
+    if (s.contains(QStringLiteral("subScale")))
+    {
+        m_settings->setInterfaceSubtitleScale(
+            std::clamp(s.value(QStringLiteral("subScale")).toDouble(0.05), 0.02, 0.12)
+        );
+    }
+    if (s.contains(QStringLiteral("subOffset")))
+    {
+        m_settings->setInterfaceSubtitleOffset(
+            std::clamp(s.value(QStringLiteral("subOffset")).toDouble(0.025), 0.0, 0.25)
+        );
+    }
+    if (s.contains(QStringLiteral("subStroke")))
+    {
+        m_settings->setInterfaceSubtitleStroke(
+            std::clamp(s.value(QStringLiteral("subStroke")).toDouble(11.0), 0.0, 25.0)
+        );
+    }
+    if (s.contains(QStringLiteral("subBgAlpha")))
+    {
+        const int alpha = std::clamp(s.value(QStringLiteral("subBgAlpha")).toInt(0), 0, 220);
+        m_settings->setInterfaceSubtitleBackground(QColor(11, 13, 20, alpha));
+    }
+    if (s.contains(QStringLiteral("furigana")))
+    {
+        m_settings->setSearchSubtitleFurigana(
+            s.value(QStringLiteral("furigana")).toBool(false)
+        );
+    }
+    if (s.contains(QStringLiteral("furiganaRatio")))
+    {
+        m_settings->setInterfaceSubtitleFuriganaRatio(
+            std::clamp(s.value(QStringLiteral("furiganaRatio")).toDouble(0.42), 0.25, 0.65)
+        );
+    }
+    if (s.contains(QStringLiteral("subAutoPause")))
+    {
+        m_settings->setBehaviorSubtitlePause(
+            s.value(QStringLiteral("subAutoPause")).toBool(false)
+        );
+    }
+    if (s.contains(QStringLiteral("subCursorShow")))
+    {
+        m_settings->setBehaviorSubtitleCursorShow(
+            s.value(QStringLiteral("subCursorShow")).toBool(false)
+        );
+    }
+    if (s.contains(QStringLiteral("lookupMethod")))
+    {
+        const QString m = s.value(QStringLiteral("lookupMethod")).toString();
+        m_settings->setSearchMethod(
+            m == QStringLiteral("modifier")
+                ? Setting::SearchMethodModifier
+                : Setting::SearchMethodHover
+        );
+    }
+    if (s.contains(QStringLiteral("lookupDelay")))
+    {
+        m_settings->setSearchDelay(
+            std::clamp(s.value(QStringLiteral("lookupDelay")).toInt(250), 0, 1000)
+        );
+    }
+    if (s.contains(QStringLiteral("pauseOnHover")))
+    {
+        m_settings->setSearchPauseOnHover(
+            s.value(QStringLiteral("pauseOnHover")).toBool(true)
+        );
+    }
+    if (s.contains(QStringLiteral("popupWidth")))
+    {
+        m_settings->setInterfacePopupWidth(
+            std::clamp(s.value(QStringLiteral("popupWidth")).toInt(440), 300, 700)
+        );
+    }
+    if (s.contains(QStringLiteral("popupHeight")))
+    {
+        m_settings->setInterfacePopupHeight(
+            std::clamp(s.value(QStringLiteral("popupHeight")).toInt(320), 220, 600)
+        );
+    }
+    if (s.contains(QStringLiteral("glossaryStyle")))
+    {
+        const QString gs = s.value(QStringLiteral("glossaryStyle")).toString();
+        if (gs == QStringLiteral("line"))
+        {
+            m_settings->setSearchGlossaryStyle(Setting::GlossaryStyleLineBreak);
+        }
+        else if (gs == QStringLiteral("pipe"))
+        {
+            m_settings->setSearchGlossaryStyle(Setting::GlossaryStylePipe);
+        }
+        else
+        {
+            m_settings->setSearchGlossaryStyle(Setting::GlossaryStyleBullet);
+        }
+    }
+    if (s.contains(QStringLiteral("previewThumbs")))
+    {
+        m_settings->setBehaviorOscPreviewThumbnails(
+            s.value(QStringLiteral("previewThumbs")).toBool(true)
+        );
+    }
+    if (s.contains(QStringLiteral("oscDuration")))
+    {
+        m_settings->setBehaviorOscDuration(
+            std::clamp(s.value(QStringLiteral("oscDuration")).toInt(2000), 750, 6000)
+        );
+    }
+    if (s.contains(QStringLiteral("autoFit")))
+    {
+        m_settings->setBehaviorAutoFit(
+            s.value(QStringLiteral("autoFit")).toBool(false)
+        );
+    }
+
+    // Always dock Transcript & Dictionary Search cleanly beside the video (never detached pop-out windows)
+    m_settings->setInterfaceSearchWindow(false);
+    m_settings->setInterfaceSubtitleListWindow(false);
+    m_settings->write();
+}
+
 void KyomiBridge::parseCliArguments(DictionaryController *dictController)
 {
     const QStringList args = QCoreApplication::arguments();
@@ -562,7 +807,18 @@ void KyomiBridge::processJsonLine(const QByteArray &line)
         m_hasNextEpisode = obj.value(
             QStringLiteral("hasNextEpisode")
         ).toBool(false);
+        // Reset previous episode's OP/ED skip windows until fresh skip_times arrive
+        m_opStart = -1.0;
+        m_opEnd = -1.0;
+        m_edStart = -1.0;
+        m_edEnd = -1.0;
+        emit skipTimesChanged();
         emit sessionChanged();
+
+        if (obj.contains(QStringLiteral("playerSettings")))
+        {
+            applyPlayerSettings(obj.value(QStringLiteral("playerSettings")).toObject());
+        }
 
         if (obj.value(QStringLiteral("activateWindow")).toBool(false))
         {
@@ -595,6 +851,18 @@ void KyomiBridge::processJsonLine(const QByteArray &line)
                 emit trackedFormsChanged();
             }
         }
+    }
+    else if (type == QStringLiteral("update_settings"))
+    {
+        applyPlayerSettings(obj.value(QStringLiteral("playerSettings")).toObject());
+    }
+    else if (type == QStringLiteral("skip_times"))
+    {
+        m_opStart = obj.value(QStringLiteral("opStart")).toDouble(-1.0);
+        m_opEnd = obj.value(QStringLiteral("opEnd")).toDouble(-1.0);
+        m_edStart = obj.value(QStringLiteral("edStart")).toDouble(-1.0);
+        m_edEnd = obj.value(QStringLiteral("edEnd")).toDouble(-1.0);
+        emit skipTimesChanged();
     }
     else if (type == QStringLiteral("word_status"))
     {

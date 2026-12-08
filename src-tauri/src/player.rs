@@ -2575,42 +2575,134 @@ async fn connect(p: &Pending) -> Option<Controller> {
     }
 }
 
+/// Extract frame-accurate OP/ED intervals from named Matroska chapters (`chapter-list` from mpv).
+fn extract_chapter_skip_times(chapters: &serde_json::Value, duration: f64) -> AniSkipTimes {
+    let Some(arr) = chapters.as_array() else {
+        return AniSkipTimes::default();
+    };
+    let mut skip = AniSkipTimes::default();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(start) = item.get("time").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let end = arr
+            .get(idx + 1)
+            .and_then(|next| next.get("time"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(duration);
+        let len = end - start;
+        if !(35.0..=180.0).contains(&len) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if title.is_empty() {
+            continue;
+        }
+        let is_op = title == "op"
+            || title == "opening"
+            || title == "intro"
+            || title.starts_with("op ")
+            || title.starts_with("op:")
+            || title.contains("opening")
+            || title == "オープニング";
+        let is_ed = title == "ed"
+            || title == "ending"
+            || title == "outro"
+            || title == "credits"
+            || title.starts_with("ed ")
+            || title.starts_with("ed:")
+            || title.contains("ending")
+            || title == "エンディング";
+
+        if is_op && skip.op_start.is_none() && start < duration * 0.5 {
+            skip.op_start = Some(start);
+            skip.op_end = Some(end);
+        } else if is_ed && skip.ed_start.is_none() && start > duration * 0.5 {
+            skip.ed_start = Some(start);
+            skip.ed_end = Some(end);
+        }
+    }
+    skip
+}
+
 async fn sync_aniskip_to_player(ctl: &mut Controller, st: &AppState, ep: &Ep) {
     if let Controller::Mpv(ref mut mpv) = ctl {
-        let mal_id: Option<i64> = st
-            .db_read()
-            .query_row(
-                "SELECT id_mal FROM media WHERE anilist_id = ?1",
-                [ep.anilist_id],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        let ep_num: Option<i64> = ep.ep_key.parse().ok();
+        // Wait (up to ~6s) until mpv has loaded *this* file and knows its duration.
+        let mut duration = 0.0;
+        for _ in 0..20 {
+            let path_ok = match mpv.prop("path").await {
+                Some(serde_json::Value::String(p)) => same_file(&p, &ep.path),
+                None => return, // player gone
+                _ => false,
+            };
+            let d = mpv.prop("duration").await.and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if path_ok && d > 0.0 {
+                duration = d;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if duration <= 0.0 {
+            return;
+        }
 
-        if let (Some(mid), Some(enum_val)) = (mal_id, ep_num) {
-            // Wait (up to ~6s) until mpv has loaded *this* file and knows its duration,
-            // so AniSkip results can be matched to this exact cut of the episode.
-            let mut duration = 0.0;
-            for _ in 0..20 {
-                let path_ok = match mpv.prop("path").await {
-                    Some(serde_json::Value::String(p)) => same_file(&p, &ep.path),
-                    None => return, // player gone
-                    _ => false,
-                };
-                let d = mpv.prop("duration").await.and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if path_ok && d > 0.0 {
-                    duration = d;
-                    break;
+        // Priority 1: Named Matroska chapters (instant, offline, frame-accurate)
+        let mut skip = mpv
+            .prop("chapter-list")
+            .await
+            .map(|ch| extract_chapter_skip_times(&ch, duration))
+            .unwrap_or_default();
+        let mut source = if skip.op_start.is_some() || skip.ed_start.is_some() {
+            "chapters"
+        } else {
+            ""
+        };
+
+        // Priority 2: Fill any missing OP or ED from duration-verified AniSkip
+        if skip.op_start.is_none() || skip.ed_start.is_none() {
+            let mal_id: Option<i64> = st
+                .db_read()
+                .query_row(
+                    "SELECT id_mal FROM media WHERE anilist_id = ?1",
+                    [ep.anilist_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let ep_num: Option<i64> = ep.ep_key.parse().ok();
+
+            if let (Some(mid), Some(enum_val)) = (mal_id, ep_num) {
+                if let Some(api_skip) = fetch_aniskip(&st.providers.http, mid, enum_val, duration).await {
+                    if skip.op_start.is_none() && api_skip.op_start.is_some() {
+                        skip.op_start = api_skip.op_start;
+                        skip.op_end = api_skip.op_end;
+                        source = if source.is_empty() { "aniskip" } else { "chapters+aniskip" };
+                    }
+                    if skip.ed_start.is_none() && api_skip.ed_start.is_some() {
+                        skip.ed_start = api_skip.ed_start;
+                        skip.ed_end = api_skip.ed_end;
+                        source = if source.is_empty() { "aniskip" } else { "chapters+aniskip" };
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            if duration <= 0.0 {
-                return;
-            }
-            if let Some(skip) = fetch_aniskip(&st.providers.http, mid, enum_val, duration).await {
-                let _ = mpv.send_skip_times(skip).await;
-            }
+        }
+
+        let op_pair = skip.op_start.zip(skip.op_end);
+        let ed_pair = skip.ed_start.zip(skip.ed_end);
+        // Push to kyomi-player over --kyomi-rpc (even empty clears previous episode's OP/ED pills!)
+        crate::player_bridge::push_skip_times_live(
+            st,
+            op_pair,
+            ed_pair,
+            if source.is_empty() { "none" } else { source },
+        );
+        if skip != AniSkipTimes::default() {
+            let _ = mpv.send_skip_times(skip).await;
         }
     }
 }

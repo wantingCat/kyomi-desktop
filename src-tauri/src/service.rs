@@ -77,6 +77,8 @@ pub struct AppState {
     pub next_episode_requested: AtomicBool,
     /// Active mpv IPC socket `(anilist_id, ep_key, ipc_addr)` so newly retimed sidecar subtitles can be hot-loaded.
     pub active_mpv_ipc: Mutex<Option<(i64, String, String)>>,
+    /// Active Kyomi RPC push channel for live settings updates & OP/ED skip timestamps to `kyomi-player`.
+    pub active_rpc_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Pre-warmed hidden `kyomi-player` spare process for <100ms instant episode launch while browsing.
     pub standby_player: Mutex<Option<StandbyPlayerEntry>>,
     pub window_hidden_to_tray: AtomicBool,
@@ -104,6 +106,7 @@ impl AppState {
             play_session: AtomicU64::new(0),
             next_episode_requested: AtomicBool::new(false),
             active_mpv_ipc: Mutex::new(None),
+            active_rpc_tx: Mutex::new(None),
             standby_player: Mutex::new(None),
             window_hidden_to_tray: AtomicBool::new(false),
             incomplete_qbit_paths: Mutex::new(HashSet::new()),
@@ -127,6 +130,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = next;
+    }
+
+    pub fn push_rpc_json(&self, val: &serde_json::Value) -> bool {
+        let Ok(line) = serde_json::to_string(val) else {
+            return false;
+        };
+        let guard = self
+            .active_rpc_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            return tx.send(format!("{line}\n")).is_ok();
+        }
+        false
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {

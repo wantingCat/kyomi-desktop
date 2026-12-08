@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 pub fn rpc_address(tag: &str) -> String {
@@ -74,6 +74,76 @@ pub fn build_session_init_json(
     build_session_init_json_opts(conn, anilist_id, ep_key, has_next_episode, false)
 }
 
+pub fn build_player_settings_json(conn: &rusqlite::Connection) -> Value {
+    let get = |k: &str, default_val: &str| -> String {
+        crate::db::get_setting(conn, &format!("pref.{k}"))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default_val.to_string())
+    };
+    let get_bool = |k: &str, default_val: bool| -> bool {
+        let s = get(k, if default_val { "1" } else { "0" });
+        s != "0" && !s.eq_ignore_ascii_case("false")
+    };
+    let get_f64 = |k: &str, default_val: f64| -> f64 {
+        get(k, &default_val.to_string())
+            .parse::<f64>()
+            .unwrap_or(default_val)
+    };
+    let get_i64 = |k: &str, default_val: i64| -> i64 {
+        get(k, &default_val.to_string())
+            .parse::<i64>()
+            .unwrap_or(default_val)
+    };
+
+    json!({
+        "subFont": get("player_sub_font", ""),
+        "subScale": get_f64("player_sub_scale", 0.05).clamp(0.02, 0.12),
+        "subOffset": get_f64("player_sub_offset", 0.025).clamp(0.0, 0.25),
+        "subStroke": get_f64("player_sub_stroke", 11.0).clamp(0.0, 25.0),
+        "subBgAlpha": get_i64("player_sub_bg_alpha", 0).clamp(0, 220),
+        "furigana": get_bool("player_furigana", false),
+        "furiganaRatio": get_f64("player_furigana_ratio", 0.42).clamp(0.25, 0.65),
+        "subAutoPause": get_bool("player_sub_auto_pause", false),
+        "subCursorShow": get_bool("player_sub_cursor_show", false),
+        "lookupMethod": get("player_lookup_method", "hover"),
+        "lookupDelay": get_i64("player_lookup_delay", 250).clamp(0, 1000),
+        "pauseOnHover": get_bool("player_pause_on_hover", true),
+        "popupWidth": get_i64("player_popup_width", 440).clamp(300, 700),
+        "popupHeight": get_i64("player_popup_height", 320).clamp(220, 600),
+        "glossaryStyle": get("player_glossary_style", "bullet"),
+        "skipOpedButton": get_bool("player_skip_oped_button", true),
+        "autoSkipOped": get_bool("player_auto_skip_oped", false),
+        "previewThumbs": get_bool("player_preview_thumbs", true),
+        "oscDuration": get_i64("player_osc_duration", 2000).clamp(750, 6000),
+        "autoFit": get_bool("player_auto_fit", false),
+    })
+}
+
+pub fn push_player_settings_live(st: &AppState) -> bool {
+    let settings = build_player_settings_json(&st.db_read());
+    st.push_rpc_json(&json!({
+        "type": "update_settings",
+        "playerSettings": settings,
+    }))
+}
+
+pub fn push_skip_times_live(
+    st: &AppState,
+    op: Option<(f64, f64)>,
+    ed: Option<(f64, f64)>,
+    source: &str,
+) -> bool {
+    st.push_rpc_json(&json!({
+        "type": "skip_times",
+        "opStart": op.map(|(s, _)| s).unwrap_or(-1.0),
+        "opEnd": op.map(|(_, e)| e).unwrap_or(-1.0),
+        "edStart": ed.map(|(s, _)| s).unwrap_or(-1.0),
+        "edEnd": ed.map(|(_, e)| e).unwrap_or(-1.0),
+        "source": source,
+    }))
+}
+
 pub fn build_session_init_json_opts(
     conn: &rusqlite::Connection,
     anilist_id: i64,
@@ -89,6 +159,7 @@ pub fn build_session_init_json_opts(
             |r| r.get(0),
         )
         .unwrap_or_default();
+    let player_settings = build_player_settings_json(conn);
     json!({
         "type": "session_init",
         "anilistId": anilist_id,
@@ -97,6 +168,7 @@ pub fn build_session_init_json_opts(
         "hasNextEpisode": has_next_episode,
         "activateWindow": activate_window,
         "trackedForms": tracked,
+        "playerSettings": player_settings,
     })
 }
 
@@ -303,8 +375,16 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (rx, mut tx) = tokio::io::split(stream);
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    {
+        let mut guard = st
+            .active_rpc_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(push_tx);
+    }
 
-    // 1. Send initial `session_init` greeting with tracked surface forms (and optional standby window activation)
+    // 1. Send initial `session_init` greeting with tracked surface forms & unified player settings
     let init_line = {
         let conn = st.db_read();
         let val = build_session_init_json_opts(&conn, anilist_id, &ep_key, has_next_ep, activate_window);
@@ -314,74 +394,130 @@ where
     tx.flush().await?;
 
     let mut lines = BufReader::new(rx).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
         if st.play_session.load(Ordering::SeqCst) != session {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        tokio::select! {
+            push = push_rx.recv() => {
+                match push {
+                    Some(payload) => {
+                        if tx.write_all(payload.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = tx.flush().await;
+                    }
+                    None => break,
+                }
+            }
+            incoming = lines.next_line() => {
+                let Ok(Some(line)) = incoming else {
+                    break;
+                };
+                if st.play_session.load(Ordering::SeqCst) != session {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
 
-        // Always read the latest active episode if autoplay/next-ep rolled over in the same window
-        let (cur_anilist_id, cur_ep_key) = st
-            .active_mpv_ipc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(aid, ek, _)| (*aid, ek.clone()))
-            .unwrap_or_else(|| (anilist_id, ep_key.clone()));
-
-        if msg.get("event").and_then(|v| v.as_str()) == Some("next_episode") {
-            st.next_episode_requested.store(true, Ordering::SeqCst);
-            // Wait briefly for `player::track` to load the next episode, then push updated session_init
-            let mut next_aid = cur_anilist_id;
-            let mut next_ek = cur_ep_key.clone();
-            for _ in 0..16 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if let Some((aid, ek, _)) = st
+                // Always read the latest active episode if autoplay/next-ep rolled over in the same window
+                let (cur_anilist_id, cur_ep_key) = st
                     .active_mpv_ipc
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                {
-                    if aid != cur_anilist_id || ek != cur_ep_key {
-                        next_aid = aid;
-                        next_ek = ek;
+                    .as_ref()
+                    .map(|(aid, ek, _)| (*aid, ek.clone()))
+                    .unwrap_or_else(|| (anilist_id, ep_key.clone()));
+
+                let event_name = msg.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                if event_name == "next_episode" {
+                    st.next_episode_requested.store(true, Ordering::SeqCst);
+                    let mut next_aid = cur_anilist_id;
+                    let mut next_ek = cur_ep_key.clone();
+                    for _ in 0..16 {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        if let Some((aid, ek, _)) = st
+                            .active_mpv_ipc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                        {
+                            if aid != cur_anilist_id || ek != cur_ep_key {
+                                next_aid = aid;
+                                next_ek = ek;
+                                break;
+                            }
+                        }
+                    }
+                    let init_reply = {
+                        let conn = st.db_read();
+                        let still_has_next = crate::player::has_next_episode_for(&conn, next_aid, &next_ek);
+                        build_session_init_json(&conn, next_aid, &next_ek, still_has_next)
+                    };
+                    let out = format!("{}\n", serde_json::to_string(&init_reply)?);
+                    let _ = tx.write_all(out.as_bytes()).await;
+                    let _ = tx.flush().await;
+                    continue;
+                }
+
+                if event_name == "update_player_setting" {
+                    let key = msg.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let val = msg.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    if key.starts_with("player_") && key.len() <= 48 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        let _ = crate::db::set_setting(&st.db(), &format!("pref.{key}"), val);
+                        crate::backup::mark_dirty();
+                        if let Some(ref app_h) = app {
+                            let _ = app_h.emit("prefs-changed", ());
+                        }
+                    }
+                    continue;
+                }
+
+                if event_name == "open_kyomi_settings" {
+                    let tab = msg.get("tab").and_then(|v| v.as_str()).unwrap_or("player");
+                    if let Some(ref app_h) = app {
+                        if let Some(win) = app_h.get_webview_window("main") {
+                            st.window_hidden_to_tray.store(false, Ordering::SeqCst);
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_h.emit("open-settings", tab.to_string());
+                    }
+                    continue;
+                }
+
+                let reply = {
+                    let conn = st.db();
+                    handle_rpc_message(&conn, cur_anilist_id, &cur_ep_key, &msg)
+                };
+
+                if let Some(ref app_h) = app {
+                    let _ = app_h.emit("immersion-changed", ());
+                }
+
+                if let Some(rep) = reply {
+                    let out = format!("{}\n", serde_json::to_string(&rep)?);
+                    if tx.write_all(out.as_bytes()).await.is_err() {
                         break;
                     }
+                    let _ = tx.flush().await;
                 }
             }
-            let init_reply = {
-                let conn = st.db_read();
-                let still_has_next = crate::player::has_next_episode_for(&conn, next_aid, &next_ek);
-                build_session_init_json(&conn, next_aid, &next_ek, still_has_next)
-            };
-            let out = format!("{}\n", serde_json::to_string(&init_reply)?);
-            let _ = tx.write_all(out.as_bytes()).await;
-            let _ = tx.flush().await;
-            continue;
         }
+    }
 
-        let reply = {
-            let conn = st.db();
-            handle_rpc_message(&conn, cur_anilist_id, &cur_ep_key, &msg)
-        };
-
-        if let Some(ref app_h) = app {
-            let _ = app_h.emit("immersion-changed", ());
-        }
-
-        if let Some(rep) = reply {
-            let out = format!("{}\n", serde_json::to_string(&rep)?);
-            if tx.write_all(out.as_bytes()).await.is_err() {
-                break;
-            }
-            let _ = tx.flush().await;
-        }
+    {
+        let mut guard = st
+            .active_rpc_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
     Ok(())
 }

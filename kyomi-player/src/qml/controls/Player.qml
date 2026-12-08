@@ -1,23 +1,30 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import Ripose.Memento
 
 MpvPlayer {
     id: root
 
     property bool showSubtitles: true
+    property bool pinnedOnTop: false
+    property bool autoSkippedOp: false
+    property bool autoSkippedEd: false
 
     readonly property bool oscVisible: controls.visible
     readonly property bool oscHovered:
         subtitleHover.hovered ||
         controlsHover.hovered ||
+        topBarHover.hovered ||
+        skipPillHover.hovered ||
+        nextPillHover.hovered ||
         controls.menuOpen
 
     readonly property bool pause: root.state.pause
-
     property point cursorPosition: Qt.point(0, 0)
 
     signal auxiliarySearchRequested(string text)
+    signal togglePinRequested()
 
     enum OscVisibility
     {
@@ -28,13 +35,57 @@ MpvPlayer {
 
     property int oscVisibility: Player.OscAuto
 
+    readonly property string activeSkipKind: {
+        const t = root.state.timePosition;
+        if (KyomiBridge.opStart >= 0 && KyomiBridge.opEnd > KyomiBridge.opStart + 5 &&
+            t >= KyomiBridge.opStart && t < KyomiBridge.opEnd - 1.0)
+        {
+            return "op";
+        }
+        if (KyomiBridge.edStart >= 0 && KyomiBridge.edEnd > KyomiBridge.edStart + 5 &&
+            t >= KyomiBridge.edStart && t < KyomiBridge.edEnd - 1.0)
+        {
+            return "ed";
+        }
+        return "";
+    }
+
+    readonly property bool showNextEpPill: {
+        if (!KyomiBridge.hasNextEpisode)
+        {
+            return false;
+        }
+        const d = root.state.duration;
+        const t = root.state.timePosition;
+        const nearEnd = d > 60 && t >= d - 90;
+        const inEd = root.activeSkipKind === "ed";
+        return controls.visible || nearEnd || inEd;
+    }
+
+    function skipActiveSegment() {
+        if (root.activeSkipKind === "op" && KyomiBridge.opEnd > 0)
+        {
+            root.autoSkippedOp = true;
+            root.controller.seek(KyomiBridge.opEnd);
+            root.controller.showText(qsTr("Skipped Opening"));
+        }
+        else if (root.activeSkipKind === "ed" && KyomiBridge.edEnd > 0)
+        {
+            root.autoSkippedEd = true;
+            root.controller.seek(KyomiBridge.edEnd);
+            root.controller.showText(qsTr("Skipped Ending"));
+        }
+    }
+
     function showOsc() {
         if (root.oscVisibility === Player.OscHidden)
         {
             return;
         }
         controlsFadeOut.stop();
+        topBarFadeOut.stop();
         controlsFadeIn.start();
+        topBarFadeIn.start();
     }
 
     function hideOsc(force) {
@@ -43,7 +94,9 @@ MpvPlayer {
             return;
         }
         controlsFadeIn.stop();
+        topBarFadeIn.stop();
         controlsFadeOut.start();
+        topBarFadeOut.start();
     }
 
     function openFileDialog() {
@@ -68,17 +121,8 @@ MpvPlayer {
         }
     }
 
-    function openOptions() {
-        if (!optionsWindowLoader.active)
-        {
-            optionsWindowLoader.active = true;
-        }
-        if (optionsWindowLoader.item)
-        {
-            optionsWindowLoader.item.show();
-            optionsWindowLoader.item.raise();
-            optionsWindowLoader.item.requestActivate();
-        }
+    function openSettingsInKyomi() {
+        KyomiBridge.openKyomiSettings("player");
     }
 
     function mouseMoved(x, y) {
@@ -87,9 +131,35 @@ MpvPlayer {
     }
 
     onFileLoaded: {
+        root.autoSkippedOp = false;
+        root.autoSkippedEd = false;
         if (MementoSettings.searchHideMpvSubs)
         {
             root.controller.setSubtitleVisibility(false);
+        }
+    }
+
+    Connections {
+        target: KyomiBridge
+        function onSkipTimesChanged() {
+            root.autoSkippedOp = false;
+            root.autoSkippedEd = false;
+        }
+    }
+
+    /* One-shot auto-skip when enabled in Kyomi Settings */
+    onActiveSkipKindChanged: {
+        if (!KyomiBridge.autoSkipOped || root.state.pause)
+        {
+            return;
+        }
+        if (root.activeSkipKind === "op" && !root.autoSkippedOp)
+        {
+            root.skipActiveSegment();
+        }
+        else if (root.activeSkipKind === "ed" && !root.autoSkippedEd)
+        {
+            root.skipActiveSegment();
         }
     }
 
@@ -105,18 +175,23 @@ MpvPlayer {
         case Player.OscAuto:
             interactiveTimer.restart();
             break;
-
         case Player.OscVisible:
             root.showOsc();
             break;
-
         case Player.OscHidden:
             root.hideOsc();
             break;
         }
     }
 
-    /* Core keyboard shortcuts preserved without traditional MenuBar */
+    /* Keyboard shortcuts */
+    Action {
+        id: skipOpEdAction
+        enabled: root.activeSkipKind !== ""
+        shortcut: "Tab"
+        onTriggered: root.skipActiveSegment()
+    }
+
     Action {
         id: cycleOscVisibilityAction
         shortcut: MementoSettings.keybinds.profile?.oscVisibility
@@ -146,62 +221,84 @@ MpvPlayer {
     }
 
     Action {
-        shortcut: MementoSettings.keybinds.profile?.subtitleAutoPause
-        onTriggered: MementoSettings.behaviorSubtitlePause = !MementoSettings.behaviorSubtitlePause
+        shortcut: "A"
+        onTriggered: {
+            const next = !MementoSettings.behaviorSubtitlePause;
+            MementoSettings.behaviorSubtitlePause = next;
+            KyomiBridge.updatePlayerSetting("player_sub_auto_pause", next ? "1" : "0");
+            root.controller.showText(next ? qsTr("Auto-Pause: ON") : qsTr("Auto-Pause: OFF"));
+        }
     }
 
     Action {
-        shortcut: MementoSettings.keybinds.profile?.subtitleShow
+        shortcut: "S"
         onTriggered: root.showSubtitles = !root.showSubtitles
     }
 
     Action {
         enabled: Features.mecab
-        shortcut: MementoSettings.keybinds.profile?.subtitleFurigana
-        onTriggered: MementoSettings.searchSubtitleFurigana = !MementoSettings.searchSubtitleFurigana
+        shortcut: "R"
+        onTriggered: {
+            const next = !MementoSettings.searchSubtitleFurigana;
+            MementoSettings.searchSubtitleFurigana = next;
+            KyomiBridge.updatePlayerSetting("player_furigana", next ? "1" : "0");
+            root.controller.showText(next ? qsTr("Furigana: ON") : qsTr("Furigana: OFF"));
+        }
     }
 
     Action {
-        enabled: MementoSettings.interfaceSubtitleScale < 1.0
+        shortcut: "T"
+        onTriggered: MementoSettings.windowSubtitleList = !MementoSettings.windowSubtitleList
+    }
+
+    Action {
+        shortcut: "Ctrl+F"
+        onTriggered: MementoSettings.windowSearch = !MementoSettings.windowSearch
+    }
+
+    Action {
+        enabled: MementoSettings.interfaceSubtitleScale < 0.12
         shortcut: MementoSettings.keybinds.profile?.subtitleIncreaseSize
-        onTriggered: MementoSettings.interfaceSubtitleScale =
-                     Math.min(MementoSettings.interfaceSubtitleScale + 0.005, 1.0)
+        onTriggered: {
+            const next = Math.min(Math.round((MementoSettings.interfaceSubtitleScale + 0.005) * 1000) / 1000, 0.12);
+            MementoSettings.interfaceSubtitleScale = next;
+            KyomiBridge.updatePlayerSetting("player_sub_scale", String(next));
+        }
     }
 
     Action {
-        enabled: MementoSettings.interfaceSubtitleScale > 0.001
+        enabled: MementoSettings.interfaceSubtitleScale > 0.02
         shortcut: MementoSettings.keybinds.profile?.subtitleDecreaseSize
-        onTriggered: MementoSettings.interfaceSubtitleScale =
-                     Math.max(MementoSettings.interfaceSubtitleScale - 0.005, 0.001)
+        onTriggered: {
+            const next = Math.max(Math.round((MementoSettings.interfaceSubtitleScale - 0.005) * 1000) / 1000, 0.02);
+            MementoSettings.interfaceSubtitleScale = next;
+            KyomiBridge.updatePlayerSetting("player_sub_scale", String(next));
+        }
     }
 
     Action {
-        enabled: MementoSettings.interfaceSubtitleOffset < 1.0
+        enabled: MementoSettings.interfaceSubtitleOffset < 0.25
         shortcut: MementoSettings.keybinds.profile?.subtitleMoveUp
-        onTriggered: MementoSettings.interfaceSubtitleOffset =
-                     Math.min(MementoSettings.interfaceSubtitleOffset + 0.005, 1.0)
+        onTriggered: {
+            const next = Math.min(Math.round((MementoSettings.interfaceSubtitleOffset + 0.005) * 1000) / 1000, 0.25);
+            MementoSettings.interfaceSubtitleOffset = next;
+            KyomiBridge.updatePlayerSetting("player_sub_offset", String(next));
+        }
     }
 
     Action {
         enabled: MementoSettings.interfaceSubtitleOffset > 0.0
         shortcut: MementoSettings.keybinds.profile?.subtitleMoveDown
-        onTriggered: MementoSettings.interfaceSubtitleOffset =
-                     Math.max(MementoSettings.interfaceSubtitleOffset - 0.005, 0.0)
-    }
-
-    Action {
-        shortcut: MementoSettings.keybinds.profile?.showSearch
-        onTriggered: MementoSettings.windowSearch = !MementoSettings.windowSearch
-    }
-
-    Action {
-        shortcut: MementoSettings.keybinds.profile?.showSubtitleList
-        onTriggered: MementoSettings.windowSubtitleList = !MementoSettings.windowSubtitleList
+        onTriggered: {
+            const next = Math.max(Math.round((MementoSettings.interfaceSubtitleOffset - 0.005) * 1000) / 1000, 0.0);
+            MementoSettings.interfaceSubtitleOffset = next;
+            KyomiBridge.updatePlayerSetting("player_sub_offset", String(next));
+        }
     }
 
     Action {
         shortcut: "Ctrl+,"
-        onTriggered: root.openOptions()
+        onTriggered: root.openSettingsInKyomi()
     }
 
     MouseArea {
@@ -251,9 +348,7 @@ MpvPlayer {
 
     HoverHandler {
         id: hoverHandler
-
         readonly property point position: hoverHandler.point.position
-
         onPositionChanged: root.cursorPosition = Qt.point(position.x, position.y)
     }
 
@@ -315,6 +410,215 @@ MpvPlayer {
         }
     }
 
+    /* Auto-hiding Top Cinema Vignette Overlay */
+    Item {
+        id: topBar
+        anchors {
+            left: parent.left
+            right: parent.right
+            top: parent.top
+        }
+        height: 92
+        visible: false
+        opacity: 0
+
+        OpacityAnimator on opacity {
+            id: topBarFadeIn
+            to: 1
+            duration: Math.max(MementoSettings.behaviorOscFadeDuration, 1)
+            running: false
+            onStarted: topBar.visible = true
+        }
+
+        OpacityAnimator on opacity {
+            id: topBarFadeOut
+            to: 0
+            duration: Math.max(MementoSettings.behaviorOscFadeDuration, 1)
+            running: false
+            onFinished: topBar.visible = false
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#D6070910" }
+                GradientStop { position: 0.58; color: "#66070910" }
+                GradientStop { position: 1.0; color: "#00070910" }
+            }
+        }
+
+        HoverHandler {
+            id: topBarHover
+        }
+
+        RowLayout {
+            anchors {
+                left: parent.left
+                right: parent.right
+                top: parent.top
+                leftMargin: 24
+                rightMargin: 22
+                topMargin: 16
+            }
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: KyomiBridge.showTitle.length > 0
+                        ? KyomiBridge.showTitle
+                        : (root.state.title || "Kyomi Player")
+                    color: "#FFFFFF"
+                    font.pixelSize: 19
+                    font.weight: Font.Bold
+                }
+
+                Label {
+                    visible: KyomiBridge.epKey.length > 0
+                    text: qsTr("Episode %1").arg(KyomiBridge.epKey)
+                    color: MementoPalette.accent
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+            }
+
+            /* Transcript Drawer Toggle */
+            Rectangle {
+                implicitHeight: 34
+                implicitWidth: transRow.implicitWidth + 22
+                radius: 9
+                color: MementoSettings.windowSubtitleList
+                    ? "#CC3B2E68"
+                    : (transHover.hovered ? "#CC1E2236" : "#9912141F")
+                border.width: 1
+                border.color: MementoSettings.windowSubtitleList ? MementoPalette.accent : "#384163"
+
+                Row {
+                    id: transRow
+                    anchors.centerIn: parent
+                    spacing: 7
+
+                    Image {
+                        width: 15
+                        height: 15
+                        sourceSize.width: 15
+                        sourceSize.height: 15
+                        anchors.verticalCenter: parent.verticalCenter
+                        source: Utils.toImageProvider(
+                            "list",
+                            MementoSettings.windowSubtitleList
+                                ? MementoPalette.highlightedText
+                                : MementoPalette.text
+                        )
+                    }
+
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Transcript")
+                        color: MementoSettings.windowSubtitleList ? "#FFFFFF" : MementoPalette.text
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                }
+
+                HoverHandler {
+                    id: transHover
+                    cursorShape: Qt.PointingHandCursor
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: MementoSettings.windowSubtitleList = !MementoSettings.windowSubtitleList
+                }
+            }
+
+            /* Manual Dictionary Search Toggle */
+            Rectangle {
+                implicitWidth: 34
+                implicitHeight: 34
+                radius: 9
+                color: MementoSettings.windowSearch
+                    ? "#CC3B2E68"
+                    : (topSearchHover.hovered ? "#CC1E2236" : "#9912141F")
+                border.width: 1
+                border.color: MementoSettings.windowSearch ? MementoPalette.accent : "#384163"
+
+                Image {
+                    anchors.centerIn: parent
+                    width: 16
+                    height: 16
+                    sourceSize.width: 16
+                    sourceSize.height: 16
+                    source: Utils.toImageProvider(
+                        "search",
+                        MementoSettings.windowSearch
+                            ? MementoPalette.highlightedText
+                            : MementoPalette.text
+                    )
+                }
+
+                ToolTip.visible: topSearchHover.hovered
+                ToolTip.text: qsTr("Dictionary Search (Ctrl+F)")
+
+                HoverHandler {
+                    id: topSearchHover
+                    cursorShape: Qt.PointingHandCursor
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: MementoSettings.windowSearch = !MementoSettings.windowSearch
+                }
+            }
+
+            /* Pin Window on Top Toggle */
+            Rectangle {
+                implicitWidth: 34
+                implicitHeight: 34
+                radius: 9
+                color: root.pinnedOnTop
+                    ? "#CC3B2E68"
+                    : (pinHover.hovered ? "#CC1E2236" : "#9912141F")
+                border.width: 1
+                border.color: root.pinnedOnTop ? MementoPalette.accent : "#384163"
+
+                Image {
+                    anchors.centerIn: parent
+                    width: 15
+                    height: 15
+                    sourceSize.width: 15
+                    sourceSize.height: 15
+                    source: Utils.toImageProvider(
+                        "window",
+                        root.pinnedOnTop
+                            ? MementoPalette.highlightedText
+                            : MementoPalette.text
+                    )
+                }
+
+                ToolTip.visible: pinHover.hovered
+                ToolTip.text: root.pinnedOnTop ? qsTr("Unpin Window") : qsTr("Keep Window on Top")
+
+                HoverHandler {
+                    id: pinHover
+                    cursorShape: Qt.PointingHandCursor
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.togglePinRequested()
+                }
+            }
+        }
+    }
+
     Item {
         id: itemCursorSubtitleShow
 
@@ -366,6 +670,7 @@ MpvPlayer {
         onVisibleChanged: updateSeconarySubtitleVisibility()
     }
 
+    /* Redesigned Tokyo Night Glass Yomitan Hover Popup */
     Popup {
         id: definitionPopup
 
@@ -381,15 +686,15 @@ MpvPlayer {
 
         x: {
             let idealPosition = cursorAtSearch.x - (width / 2);
-            idealPosition = Math.max(idealPosition, 8);
-            idealPosition = Math.min(idealPosition, root.width - width - 8);
+            idealPosition = Math.max(idealPosition, 12);
+            idealPosition = Math.min(idealPosition, root.width - width - 12);
             return idealPosition;
         }
         y: {
-            let idealPosition = subtitleText.y - height - 6;
-            if (idealPosition < 8)
+            let idealPosition = subtitleText.y - height - 10;
+            if (idealPosition < 12)
             {
-                idealPosition = subtitleText.y + subtitleText.height + 6;
+                idealPosition = subtitleText.y + subtitleText.height + 10;
             }
             return idealPosition;
         }
@@ -399,10 +704,10 @@ MpvPlayer {
         closePolicy: Popup.NoAutoClose
 
         background: Rectangle {
-            color: MementoPalette.window
-            border.color: MementoPalette.border
+            color: "#F212141F"
+            border.color: "#384163"
             border.width: 1
-            radius: 10
+            radius: 14
         }
 
         onShouldOpenChanged: definitionPopup.shouldOpen ? definitionPopup.open() : definitionPopup.close()
@@ -428,7 +733,7 @@ MpvPlayer {
 
         Item {
             anchors.fill: parent
-            anchors.margins: 1
+            anchors.margins: 2
 
             DefinitionPage {
                 id: definitionPage
@@ -495,7 +800,7 @@ MpvPlayer {
                 {
                     return;
                 }
-                else if (!root.state.pause)
+                else if (!root.state.pause && MementoSettings.searchPauseOnHover)
                 {
                     return;
                 }
@@ -514,7 +819,7 @@ MpvPlayer {
             {
                 return;
             }
-            else if (!root.state.pause)
+            if (!root.state.pause && MementoSettings.searchPauseOnHover)
             {
                 return;
             }
@@ -543,6 +848,7 @@ MpvPlayer {
         }
     }
 
+    /* Interactive Japanese Subtitles + Furigana */
     SubtitleText {
         id: subtitleText
 
@@ -561,7 +867,7 @@ MpvPlayer {
             bottom: root.bottom
 
             bottomMargin: {
-                let minValue = controls.visible ? controls.height + 8 : 0;
+                let minValue = controls.visible ? controls.height - 6 : 18;
                 let maxValue = root.height - subtitleText.height;
                 let margin = root.height * MementoSettings.interfaceSubtitleOffset;
                 margin = Math.max(margin, minValue);
@@ -569,6 +875,8 @@ MpvPlayer {
                 return margin;
             }
         }
+
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
         transformOrigin: Item.Bottom
         scale: subtitleText.width > root.width ? (root.width / subtitleText.width) : 1.0
@@ -642,7 +950,7 @@ MpvPlayer {
             onHoveredChanged: {
                 if (subtitleHover.hovered && MementoSettings.searchPauseOnHover)
                 {
-                    root.controller.pause()
+                    root.controller.pause();
                 }
             }
         }
@@ -678,6 +986,109 @@ MpvPlayer {
                 {
                     Qt.callLater(definitionPopup.search, subtitleText.hoverIndex);
                 }
+            }
+        }
+    }
+
+    /* Smart Bottom-Right Pills: Skip Opening / Ending [Tab] & Next Episode */
+    Column {
+        anchors {
+            right: parent.right
+            bottom: parent.bottom
+            rightMargin: 24
+            bottomMargin: controls.visible ? 104 : 26
+        }
+        spacing: 10
+
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+        /* Skip Opening / Ending Pill */
+        Rectangle {
+            id: skipOpEdPill
+            anchors.right: parent.right
+            visible: KyomiBridge.skipOpedButton && root.activeSkipKind !== ""
+            implicitHeight: 38
+            implicitWidth: skipRow.implicitWidth + 28
+            radius: 19
+            color: skipPillHover.hovered ? "#EA261F42" : "#D612141F"
+            border.width: 1.5
+            border.color: skipPillHover.hovered ? "#C4B5FD" : MementoPalette.accent
+
+            Row {
+                id: skipRow
+                anchors.centerIn: parent
+                spacing: 10
+
+                Label {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.activeSkipKind === "ed" ? qsTr("Skip Ending") : qsTr("Skip Opening")
+                    color: "#FFFFFF"
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: tabKeyLbl.implicitWidth + 12
+                    implicitHeight: 21
+                    radius: 6
+                    color: "#222638"
+                    border.width: 1
+                    border.color: "#4B5278"
+
+                    Label {
+                        id: tabKeyLbl
+                        anchors.centerIn: parent
+                        text: "Tab"
+                        color: "#C4B5FD"
+                        font.pixelSize: 10
+                        font.bold: true
+                    }
+                }
+            }
+
+            HoverHandler {
+                id: skipPillHover
+                cursorShape: Qt.PointingHandCursor
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.skipActiveSegment()
+            }
+        }
+
+        /* Next Episode Pill */
+        Rectangle {
+            id: nextEpPill
+            anchors.right: parent.right
+            visible: root.showNextEpPill
+            implicitHeight: 36
+            implicitWidth: nextEpLbl.implicitWidth + 26
+            radius: 18
+            color: nextPillHover.hovered ? "#EE4C3A85" : "#D63B2E68"
+            border.width: 1.5
+            border.color: MementoPalette.accent
+
+            Label {
+                id: nextEpLbl
+                anchors.centerIn: parent
+                text: qsTr("Next Episode ▸")
+                color: "#FFFFFF"
+                font.pixelSize: 13
+                font.weight: Font.DemiBold
+            }
+
+            HoverHandler {
+                id: nextPillHover
+                cursorShape: Qt.PointingHandCursor
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: KyomiBridge.requestNextEpisode()
             }
         }
     }
@@ -727,11 +1138,5 @@ MpvPlayer {
                 root.controller.loadSubtitle(file);
             }
         }
-    }
-
-    Loader {
-        id: optionsWindowLoader
-        active: false
-        source: Qt.resolvedUrl("../options/OptionsWindow.qml")
     }
 }

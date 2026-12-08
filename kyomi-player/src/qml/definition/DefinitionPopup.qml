@@ -26,10 +26,10 @@ Popup {
     padding: 0
 
     background: Rectangle {
-        color: MementoPalette.window
-        border.color: MementoPalette.border
+        color: "#F212141F"
+        border.color: "#384163"
         border.width: 1
-        radius: 10
+        radius: 14
     }
 
     function clearResults() {

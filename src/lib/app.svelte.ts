@@ -77,6 +77,75 @@ export interface MobileModalTarget {
   detail: MediaDetail;
 }
 
+export interface PlayerConfig {
+  subFont: string;
+  subScale: number;
+  subOffset: number;
+  subStroke: number;
+  subBgAlpha: number;
+  furigana: boolean;
+  furiganaRatio: number;
+  subAutoPause: boolean;
+  subCursorShow: boolean;
+  lookupMethod: "hover" | "modifier";
+  lookupDelay: number;
+  pauseOnHover: boolean;
+  popupWidth: number;
+  popupHeight: number;
+  glossaryStyle: "bullet" | "line" | "pipe";
+  skipOpedButton: boolean;
+  autoSkipOped: boolean;
+  previewThumbs: boolean;
+  oscDuration: number;
+  autoFit: boolean;
+}
+
+const DEFAULT_PLAYER_CONFIG: PlayerConfig = {
+  subFont: "",
+  subScale: 0.05,
+  subOffset: 0.025,
+  subStroke: 11.0,
+  subBgAlpha: 0,
+  furigana: false,
+  furiganaRatio: 0.42,
+  subAutoPause: false,
+  subCursorShow: false,
+  lookupMethod: "hover",
+  lookupDelay: 250,
+  pauseOnHover: true,
+  popupWidth: 440,
+  popupHeight: 320,
+  glossaryStyle: "bullet",
+  skipOpedButton: true,
+  autoSkipOped: false,
+  previewThumbs: true,
+  oscDuration: 2000,
+  autoFit: false,
+};
+
+const PLAYER_CONFIG_PREF_MAP: Record<keyof PlayerConfig, string> = {
+  subFont: "player_sub_font",
+  subScale: "player_sub_scale",
+  subOffset: "player_sub_offset",
+  subStroke: "player_sub_stroke",
+  subBgAlpha: "player_sub_bg_alpha",
+  furigana: "player_furigana",
+  furiganaRatio: "player_furigana_ratio",
+  subAutoPause: "player_sub_auto_pause",
+  subCursorShow: "player_sub_cursor_show",
+  lookupMethod: "player_lookup_method",
+  lookupDelay: "player_lookup_delay",
+  pauseOnHover: "player_pause_on_hover",
+  popupWidth: "player_popup_width",
+  popupHeight: "player_popup_height",
+  glossaryStyle: "player_glossary_style",
+  skipOpedButton: "player_skip_oped_button",
+  autoSkipOped: "player_auto_skip_oped",
+  previewThumbs: "player_preview_thumbs",
+  oscDuration: "player_osc_duration",
+  autoFit: "player_auto_fit",
+};
+
 class AppStore {
   libraries = $state<Library[]>([]);
   cards = $state<MediaCard[]>([]);
@@ -114,6 +183,8 @@ class AppStore {
   jimakuApiKey = $state("");
   jimakuAutoSync = $state(true);
   jimakuAutoRetime = $state(true);
+  localSubtitleFolders = $state<string[]>([]);
+  playerConfig = $state<PlayerConfig>({ ...DEFAULT_PLAYER_CONFIG });
 
   // Downloader preferences
   qbitUrl = $state("http://127.0.0.1:8080");
@@ -172,6 +243,9 @@ class AppStore {
     }
 
     await events.onLibraryChanged(() => this.scheduleRefresh());
+    await events.onPrefsChanged(() => {
+      void this.loadPrefs();
+    });
     await events.onScanProgress((p) => {
       this.scanning = p.phase !== "done";
       this.progress = p;
@@ -281,6 +355,44 @@ class AppStore {
       this.jimakuApiKey = prefs.jimaku_api_key ?? "";
       this.jimakuAutoSync = prefs.jimaku_auto_sync !== "0";
       this.jimakuAutoRetime = prefs.jimaku_auto_retime !== "0";
+      try {
+        const parsed = JSON.parse(prefs.local_subtitle_folders || "[]");
+        this.localSubtitleFolders = Array.isArray(parsed)
+          ? parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+      } catch {
+        this.localSubtitleFolders = [];
+      }
+
+      const pnum = (v: string | undefined, fallback: number) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : fallback;
+      };
+      this.playerConfig = {
+        subFont: prefs.player_sub_font ?? "",
+        subScale: pnum(prefs.player_sub_scale, DEFAULT_PLAYER_CONFIG.subScale),
+        subOffset: pnum(prefs.player_sub_offset, DEFAULT_PLAYER_CONFIG.subOffset),
+        subStroke: pnum(prefs.player_sub_stroke, DEFAULT_PLAYER_CONFIG.subStroke),
+        subBgAlpha: pnum(prefs.player_sub_bg_alpha, DEFAULT_PLAYER_CONFIG.subBgAlpha),
+        furigana: prefs.player_furigana === "1",
+        furiganaRatio: pnum(prefs.player_furigana_ratio, DEFAULT_PLAYER_CONFIG.furiganaRatio),
+        subAutoPause: prefs.player_sub_auto_pause === "1",
+        subCursorShow: prefs.player_sub_cursor_show === "1",
+        lookupMethod: prefs.player_lookup_method === "modifier" ? "modifier" : "hover",
+        lookupDelay: pnum(prefs.player_lookup_delay, DEFAULT_PLAYER_CONFIG.lookupDelay),
+        pauseOnHover: prefs.player_pause_on_hover !== "0",
+        popupWidth: pnum(prefs.player_popup_width, DEFAULT_PLAYER_CONFIG.popupWidth),
+        popupHeight: pnum(prefs.player_popup_height, DEFAULT_PLAYER_CONFIG.popupHeight),
+        glossaryStyle:
+          prefs.player_glossary_style === "line" || prefs.player_glossary_style === "pipe"
+            ? prefs.player_glossary_style
+            : "bullet",
+        skipOpedButton: prefs.player_skip_oped_button !== "0",
+        autoSkipOped: prefs.player_auto_skip_oped === "1",
+        previewThumbs: prefs.player_preview_thumbs !== "0",
+        oscDuration: pnum(prefs.player_osc_duration, DEFAULT_PLAYER_CONFIG.oscDuration),
+        autoFit: prefs.player_auto_fit === "1",
+      };
 
       this.qbitUrl = prefs.qbit_url || "http://127.0.0.1:8080";
       this.qbitAutoLaunch = prefs.qbit_auto_launch !== "0";
@@ -561,6 +673,40 @@ class AppStore {
   async setJimakuAutoRetime(on: boolean) {
     this.jimakuAutoRetime = on;
     await api.setPref("jimaku_auto_retime", on ? "1" : "0");
+  }
+
+  async addLocalSubtitleFolder(folderPath: string) {
+    const clean = folderPath.trim();
+    if (!clean) return false;
+    const norm = clean.toLowerCase();
+    if (this.localSubtitleFolders.some((p) => p.toLowerCase() === norm)) {
+      return false;
+    }
+    const next = [...this.localSubtitleFolders, clean];
+    this.localSubtitleFolders = next;
+    await api.setPref("local_subtitle_folders", JSON.stringify(next));
+    return true;
+  }
+
+  async removeLocalSubtitleFolder(folderPath: string) {
+    const next = this.localSubtitleFolders.filter((p) => p !== folderPath);
+    this.localSubtitleFolders = next;
+    await api.setPref("local_subtitle_folders", JSON.stringify(next));
+  }
+
+  async setPlayerConfig<K extends keyof PlayerConfig>(key: K, value: PlayerConfig[K]) {
+    this.playerConfig = { ...this.playerConfig, [key]: value };
+    const prefKey = PLAYER_CONFIG_PREF_MAP[key];
+    const encoded = typeof value === "boolean" ? (value ? "1" : "0") : String(value);
+    await api.setPref(prefKey, encoded);
+  }
+
+  async resetPlayerConfig() {
+    this.playerConfig = { ...DEFAULT_PLAYER_CONFIG };
+    for (const [k, prefKey] of Object.entries(PLAYER_CONFIG_PREF_MAP) as [keyof PlayerConfig, string][]) {
+      const v = DEFAULT_PLAYER_CONFIG[k];
+      await api.setPref(prefKey, typeof v === "boolean" ? (v ? "1" : "0") : String(v));
+    }
   }
 
   async setQbitUrl(url: string) {

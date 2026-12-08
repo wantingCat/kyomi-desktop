@@ -421,6 +421,16 @@ void MpvController::setVolume(int64_t value)
     }
 }
 
+void MpvController::setSpeed(double value)
+{
+    if (value < 0.25) value = 0.25;
+    if (value > 4.0) value = 4.0;
+    if (::mpv_set_property_async(handle(), 0, "speed", MPV_FORMAT_DOUBLE, &value) < 0)
+    {
+        qWarning("Could not set speed to %lf", value);
+    }
+}
+
 void MpvController::showText(const QString &text)
 {
     QByteArray utf8Text = text.toUtf8();

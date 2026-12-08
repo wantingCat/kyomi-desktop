@@ -460,6 +460,13 @@ export interface JimakuDownloadResult {
   loadedIntoMpv: boolean;
 }
 
+export interface LocalSubtitleFolderStats {
+  path: string;
+  exists: boolean;
+  titleCount: number;
+  fileCount: number;
+}
+
 // ---------------------------------------------------------------------------
 // Downloader (qBittorrent + RSS/Torznab + SeaDex) & Kyomi Mobile Sync Types
 // ---------------------------------------------------------------------------
@@ -1000,6 +1007,8 @@ export const api = {
     autoRetime: boolean;
     stripBilingual?: boolean;
   }) => invoke<JimakuDownloadResult>("jimaku_download", opts),
+  inspectLocalSubtitleFolder: (path: string) =>
+    invoke<LocalSubtitleFolderStats>("inspect_local_subtitle_folder", { path }),
   syncLibrarySubtitles: () => invoke<number>("sync_library_subtitles"),
 
   // Immersion & Shared Yomitan Dictionaries
@@ -1151,4 +1160,6 @@ export const events = {
     safeListen<QbitDownloadLive[]>("qbit-progress", cb),
   onMobileTransferProgress: (cb: (p: MobileTransferProgress) => void) =>
     safeListen<MobileTransferProgress>("mobile-transfer-progress", cb),
+  onPrefsChanged: (cb: () => void) => safeListen<void>("prefs-changed", cb),
+  onOpenSettings: (cb: (tab: string) => void) => safeListen<string>("open-settings", cb),
 };

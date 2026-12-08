@@ -12,14 +12,16 @@ QtObject {
      * @return The image provider path for that SVG and color.
      */
     function toImageProvider(name, color) {
-        const componentToHex = function(c) {
-            const hex = Math.round(c * 255).toString(16);
+        const c = (typeof color === "string") ? Qt.color(color) : color;
+        const componentToHex = function(v) {
+            const clamped = Math.max(0, Math.min(255, Math.round((v || 0) * 255)));
+            const hex = clamped.toString(16);
             return hex.length === 1 ? "0" + hex : hex;
         };
-        const colorString = componentToHex(color.a) +
-                          componentToHex(color.r) +
-                          componentToHex(color.g) +
-                          componentToHex(color.b);
+        const colorString = componentToHex(c.a) +
+                          componentToHex(c.r) +
+                          componentToHex(c.g) +
+                          componentToHex(c.b);
         const sourcePath = `:/images/${name}.svg`;
         return "image://colored-image/resource/" +
                `${encodeURIComponent(sourcePath)}/${colorString}`;

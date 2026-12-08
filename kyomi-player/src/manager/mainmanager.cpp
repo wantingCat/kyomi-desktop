@@ -66,14 +66,16 @@ void MainManager::handleObjectCreated()
 #if defined(Q_OS_WIN)
     if (auto *win = qobject_cast<QQuickWindow *>(qmlRoot))
     {
+        HWND hwnd = reinterpret_cast<HWND>(win->winId());
         const BOOL dark = TRUE;
         constexpr DWORD DWMWA_IMMERSIVE_DARK_MODE = 20;
-        DwmSetWindowAttribute(
-            reinterpret_cast<HWND>(win->winId()),
-            DWMWA_IMMERSIVE_DARK_MODE,
-            &dark,
-            sizeof(dark)
-        );
+        constexpr DWORD DWMWA_CAPTION_COLOR = 35;
+        constexpr DWORD DWMWA_TEXT_COLOR = 36;
+        DwmSetWindowAttribute(hwnd, DWMWA_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        const COLORREF captionColor = RGB(0x0B, 0x0D, 0x14);
+        const COLORREF textColor = RGB(0xEE, 0xF0, 0xF8);
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
+        DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
     }
 #endif
 

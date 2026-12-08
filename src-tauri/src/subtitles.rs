@@ -2332,6 +2332,231 @@ pub fn extract_mkv_subtitle_spans(mkv_path: &Path) -> Result<(Vec<Span>, String)
     }
 }
 
+/// True if an MKV `CodecID` represents a hoverable text subtitle format (`SRT`/`ASS`/`SSA`/`WebVTT`),
+/// explicitly excluding image/bitmap subtitle formats like Blu-ray `S_HDMV/PGS` or DVD `S_VOBSUB`.
+fn is_mkv_text_subtitle_codec(codec: &str) -> bool {
+    let up = codec.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    if up.contains("PGS")
+        || up.contains("VOBSUB")
+        || up.contains("DVBSUB")
+        || up.contains("TEXTST")
+        || up.contains("IMAGE")
+    {
+        return false;
+    }
+    up.starts_with("S_TEXT/")
+        || up == "S_ASS"
+        || up == "S_SSA"
+        || up == "S_UTF8"
+        || up == "S_WEBVTT"
+}
+
+/// True if an MKV subtitle track language/title identifies Japanese dialogue.
+fn is_japanese_track_lang(lang: &str, track_name: Option<&str>) -> bool {
+    let l = lang.trim().to_ascii_lowercase();
+    if l == "jpn" || l == "ja" || l.starts_with("ja-") || l.starts_with("jpn-") {
+        return true;
+    }
+    if (l.is_empty() || l == "und") && track_name.is_some() {
+        let name = track_name.unwrap_or("").to_ascii_lowercase();
+        if name.contains("japanese")
+            || name.contains("日本語")
+            || name.contains("[ja]")
+            || name.contains("(ja)")
+            || name.contains("[jpn]")
+            || name.contains("(jpn)")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fast (<1 ms) pure-Rust Matroska header scan that checks whether `video_path` already contains an
+/// inbuilt, hoverable Japanese text subtitle track (`S_TEXT/UTF8`, `S_TEXT/ASS`, `S_TEXT/SSA`, `S_TEXT/WEBVTT`).
+/// Strictly ignores bitmap tracks (`S_HDMV/PGS`, `S_VOBSUB`), forced tracks, and Signs & Songs tracks.
+pub fn has_embedded_ja_text_sub(video_path: &Path) -> bool {
+    let is_mkv = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mkv" | "mka" | "webm"))
+        .unwrap_or(false);
+    if !is_mkv {
+        return false;
+    }
+    let Ok(file) = open_shared_read(video_path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+    let mut reader = TrackedBufReader::new(file);
+
+    let Ok((ebml_id, _)) = read_ebml_vint(&mut reader, true) else {
+        return false;
+    };
+    if ebml_id != 0x1A45DFA3 {
+        return false;
+    }
+    let Ok((ebml_size, _)) = read_ebml_vint(&mut reader, false) else {
+        return false;
+    };
+    let ebml_end = reader.position().saturating_add(ebml_size).min(file_len);
+    if reader.skip_to(ebml_end).is_err() {
+        return false;
+    }
+
+    let Ok((seg_id, _)) = read_ebml_vint(&mut reader, true) else {
+        return false;
+    };
+    if seg_id != 0x18538067 {
+        return false;
+    }
+    if read_ebml_vint(&mut reader, false).is_err() {
+        return false;
+    }
+
+    let mut clusters_seen = 0usize;
+    while reader.position() < file_len {
+        let elem_pos = reader.position();
+        let Ok((id, _)) = read_ebml_vint(&mut reader, true) else {
+            break;
+        };
+        let Ok((size, _)) = read_ebml_vint(&mut reader, false) else {
+            break;
+        };
+        let data_start = reader.position();
+        let is_unknown_size = size == 0x00FF_FFFF_FFFF_FFFF || size == 0x7FFF_FFFF_FFFF_FFFF;
+        let elem_end = if is_unknown_size {
+            file_len
+        } else {
+            data_start.saturating_add(size).min(file_len)
+        };
+
+        match id {
+            // Tracks (0x1654AE6B)
+            0x1654AE6B => {
+                while reader.position() < elem_end {
+                    let entry_elem_pos = reader.position();
+                    let Ok((entry_id, _)) = read_ebml_vint(&mut reader, true) else {
+                        break;
+                    };
+                    let Ok((entry_sz, _)) = read_ebml_vint(&mut reader, false) else {
+                        break;
+                    };
+                    let entry_start = reader.position();
+                    let entry_end = entry_start.saturating_add(entry_sz).min(elem_end);
+                    if entry_id == 0xAE {
+                        let mut track_type = 0u64;
+                        let mut flag_forced = 0u64;
+                        let mut lang = String::from("und");
+                        let mut track_name: Option<String> = None;
+                        let mut codec = String::new();
+                        while reader.position() < entry_end {
+                            let t_elem_pos = reader.position();
+                            let Ok((tid, _)) = read_ebml_vint(&mut reader, true) else {
+                                break;
+                            };
+                            let Ok((tsz, _)) = read_ebml_vint(&mut reader, false) else {
+                                break;
+                            };
+                            let tstart = reader.position();
+                            let tend = tstart.saturating_add(tsz).min(entry_end);
+                            let avail = tend.saturating_sub(tstart);
+                            match tid {
+                                0x83 if avail == tsz && tsz <= 8 => {
+                                    track_type =
+                                        read_ebml_uint(&mut reader, tsz as usize).unwrap_or(0)
+                                }
+                                0x55AA if avail == tsz && tsz <= 8 => {
+                                    flag_forced =
+                                        read_ebml_uint(&mut reader, tsz as usize).unwrap_or(0)
+                                }
+                                0x86 if avail == tsz && tsz <= 64 => {
+                                    let mut b = vec![0u8; tsz as usize];
+                                    if reader.read_exact(&mut b).is_ok() {
+                                        codec = String::from_utf8_lossy(&b)
+                                            .trim_matches('\0')
+                                            .trim()
+                                            .to_string();
+                                    }
+                                }
+                                0x536E if avail == tsz && tsz <= 256 => {
+                                    let mut b = vec![0u8; tsz as usize];
+                                    if reader.read_exact(&mut b).is_ok() {
+                                        let s = String::from_utf8_lossy(&b)
+                                            .trim_matches('\0')
+                                            .trim()
+                                            .to_string();
+                                        if !s.is_empty() {
+                                            track_name = Some(s);
+                                        }
+                                    }
+                                }
+                                0x22B59C | 0x22B59D if avail == tsz && tsz <= 32 => {
+                                    let mut b = vec![0u8; tsz as usize];
+                                    if reader.read_exact(&mut b).is_ok() {
+                                        let s = String::from_utf8_lossy(&b)
+                                            .trim_matches('\0')
+                                            .trim()
+                                            .to_string();
+                                        if !s.is_empty() {
+                                            lang = s;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if tend <= t_elem_pos {
+                                break;
+                            }
+                            let _ = reader.skip_to(tend);
+                        }
+                        if track_type == 0x11
+                            && flag_forced == 0
+                            && !crate::player::is_signs_or_songs_title(track_name.as_deref())
+                            && is_mkv_text_subtitle_codec(&codec)
+                            && is_japanese_track_lang(&lang, track_name.as_deref())
+                        {
+                            return true;
+                        }
+                    }
+                    if entry_end <= entry_elem_pos {
+                        break;
+                    }
+                    let _ = reader.skip_to(entry_end);
+                }
+                return false;
+            }
+            0x1F43B675 => {
+                clusters_seen += 1;
+                if clusters_seen >= 4 {
+                    return false;
+                }
+                if elem_end <= elem_pos {
+                    break;
+                }
+                if reader.skip_to(elem_end).is_err() {
+                    break;
+                }
+            }
+            _ => {
+                if elem_end <= elem_pos {
+                    break;
+                }
+                if reader.skip_to(elem_end).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Extract reference subtitle spans from:
 /// 1. Embedded Matroska `.mkv` subtitle track (pure Rust, instant).
 /// 2. Sibling external subtitle file in the same directory (e.g. `.en.srt` / `.en.ass`).
@@ -3866,8 +4091,672 @@ pub fn discover_existing_ja_sidecar(video_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Hands-free Jimaku fetch + MKV EBML Alass retimer triggered when a `.mkv`/`.mp4` arrives in a library folder.
-/// Writes portable `.ja.srt`/`.ja.ass` sidecar next to the video and schedules exponential retry checks if airing.
+// ---------------------------------------------------------------------------
+// Local Subtitle Folders (Read-Only Archive Matcher + Auto-Retimer)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSubtitleFolderStats {
+    pub path: String,
+    pub exists: bool,
+    pub title_count: usize,
+    pub file_count: usize,
+}
+
+pub fn get_local_subtitle_folders(conn: &Connection) -> Vec<String> {
+    let raw = db::get_setting(conn, "pref.local_subtitle_folders")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn resolve_local_sub_catalog_root(folder: &Path) -> PathBuf {
+    let anime_child = folder.join("Anime");
+    if anime_child.is_dir() {
+        let direct_dirs = std::fs::read_dir(folder)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0);
+        if direct_dirs <= 3 {
+            return anime_child;
+        }
+    }
+    folder.to_path_buf()
+}
+
+fn is_text_sub_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "ass" | "ssa" | "vtt"))
+        .unwrap_or(false)
+}
+
+fn is_ignored_local_sub_path(path: &Path, show_root: &Path) -> bool {
+    let rel = path.strip_prefix(show_root).unwrap_or(path);
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if s.contains("extracted en")
+            || s == "en"
+            || s == "eng"
+            || s == "english"
+            || s.contains("eng sub")
+            || s.contains("english sub")
+            || s.contains("intermediary")
+        {
+            return true;
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let sl = stem.to_ascii_lowercase();
+        if (sl.starts_with("new") || sl.starts_with("ref"))
+            && sl.len() >= 4
+            && sl[3..].chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn inspect_local_subtitle_folder(path: &Path) -> LocalSubtitleFolderStats {
+    let path_str = path.to_string_lossy().to_string();
+    if !path.is_dir() {
+        return LocalSubtitleFolderStats {
+            path: path_str,
+            exists: false,
+            title_count: 0,
+            file_count: 0,
+        };
+    }
+    let root = resolve_local_sub_catalog_root(path);
+    let mut title_count = 0usize;
+    let mut file_count = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            if ep.is_dir() {
+                let mut has_sub = false;
+                for w in walkdir::WalkDir::new(&ep).max_depth(5).into_iter().flatten() {
+                    if w.file_type().is_file()
+                        && is_text_sub_ext(w.path())
+                        && !is_ignored_local_sub_path(w.path(), &ep)
+                    {
+                        file_count += 1;
+                        has_sub = true;
+                    }
+                }
+                if has_sub {
+                    title_count += 1;
+                }
+            } else if ep.is_file() && is_text_sub_ext(&ep) {
+                file_count += 1;
+            }
+        }
+    }
+    LocalSubtitleFolderStats {
+        path: path_str,
+        exists: true,
+        title_count,
+        file_count,
+    }
+}
+
+fn decode_subtitle_bytes_to_utf8(raw: &[u8]) -> Option<String> {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    let slice = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    std::str::from_utf8(slice).ok().map(|s| s.to_string())
+}
+
+fn bytes_have_japanese_kana(raw: &[u8], ext: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let sample = &raw[..raw.len().min(20_480)];
+    if let Some(txt) = decode_subtitle_bytes_to_utf8(sample) {
+        let mut kana = 0usize;
+        let mut kanji = 0usize;
+        let mut ascii_alpha = 0usize;
+        let is_ass = matches!(ext, "ass" | "ssa");
+        let mut saw_dialogue = false;
+        let mut body_kana = 0usize;
+        let mut body_kanji = 0usize;
+        let mut body_ascii = 0usize;
+
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text_part = if is_ass {
+                if !trimmed.starts_with("Dialogue:") {
+                    continue;
+                }
+                saw_dialogue = true;
+                match trimmed.splitn(10, ',').nth(9) {
+                    Some(t) => t,
+                    None => continue,
+                }
+            } else {
+                if trimmed.contains("-->") || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                trimmed
+            };
+
+            let mut in_brace = false;
+            for ch in text_part.chars() {
+                if ch == '{' {
+                    in_brace = true;
+                    continue;
+                }
+                if ch == '}' {
+                    in_brace = false;
+                    continue;
+                }
+                if in_brace {
+                    continue;
+                }
+                match ch {
+                    '\u{3040}'..='\u{30FF}' => body_kana += 1,
+                    '\u{4E00}'..='\u{9FFF}' => body_kanji += 1,
+                    'A'..='Z' | 'a'..='z' => body_ascii += 1,
+                    _ => {}
+                }
+            }
+        }
+        if saw_dialogue || !is_ass {
+            kana = body_kana;
+            kanji = body_kanji;
+            ascii_alpha = body_ascii;
+        } else {
+            for ch in txt.chars() {
+                match ch {
+                    '\u{3040}'..='\u{30FF}' => kana += 1,
+                    '\u{4E00}'..='\u{9FFF}' => kanji += 1,
+                    'A'..='Z' | 'a'..='z' => ascii_alpha += 1,
+                    _ => {}
+                }
+            }
+        }
+        return kana >= 12 || (kana >= 4 && (kana + kanji) >= 8 && kana * 3 >= ascii_alpha);
+    }
+
+    // Shift-JIS kana byte-pair fallback (Hiragana: 0x82 0x9F..0xF1, Katakana: 0x83 0x40..0x96)
+    let mut sjis_kana = 0usize;
+    let mut i = 0;
+    while i + 1 < sample.len() {
+        let b0 = sample[i];
+        let b1 = sample[i + 1];
+        if (b0 == 0x82 && (0x9F..=0xF1).contains(&b1))
+            || (b0 == 0x83 && (0x40..=0x96).contains(&b1))
+        {
+            sjis_kana += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    sjis_kana >= 12
+}
+
+fn file_has_japanese_kana(path: &Path) -> bool {
+    let Ok(mut f) = open_shared_read(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 20_480];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    buf.truncate(n);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("srt")
+        .to_ascii_lowercase();
+    bytes_have_japanese_kana(&buf, &ext)
+}
+
+fn extract_title_season_marker(s: &str) -> Option<u32> {
+    static RE_SEASON: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SEASON.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bseason\s*(\d{1,2})\b|\b(\d{1,2})(?:nd|rd|th)\s+season\b|\bs(\d{1,2})\b|\bpart\s*(\d{1,2})\b|\b(ii|iii|iv)\s*$)").unwrap()
+    });
+    let caps = re.captures(s)?;
+    for idx in 1..=4 {
+        if let Some(m) = caps.get(idx) {
+            if let Ok(n) = m.as_str().parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(m) = caps.get(5) {
+        return match m.as_str().to_ascii_lowercase().as_str() {
+            "ii" => Some(2),
+            "iii" => Some(3),
+            "iv" => Some(4),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn normalize_local_sub_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let mapped = match ch {
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' | '\u{3040}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' => ch,
+            '\u{FF10}'..='\u{FF19}' => char::from_u32(ch as u32 - 0xFF10 + '0' as u32).unwrap_or(' '),
+            '\u{FF21}'..='\u{FF3A}' => char::from_u32(ch as u32 - 0xFF21 + 'a' as u32).unwrap_or(' '),
+            '\u{FF41}'..='\u{FF5A}' => char::from_u32(ch as u32 - 0xFF41 + 'a' as u32).unwrap_or(' '),
+            _ => ' ',
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn strip_tv_year_suffix(s: &str) -> String {
+    static RE_TV: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TV.get_or_init(|| {
+        Regex::new(r"(?i)\s*(?:\((?:tv|ova|ona|movie|film|\d{4})\)|\b(?:tv)\b)\s*$").unwrap()
+    });
+    re.replace_all(s.trim(), "").trim().to_string()
+}
+
+fn score_local_sub_dir_match(dir_name: &str, media_titles: &[String]) -> i32 {
+    let dir_norm = normalize_local_sub_title(dir_name);
+    let dir_stripped = normalize_local_sub_title(&strip_tv_year_suffix(dir_name));
+    if dir_norm.is_empty() {
+        return 0;
+    }
+    let dir_season = extract_title_season_marker(dir_name);
+    let dir_tokens: HashSet<&str> = dir_stripped.split_whitespace().collect();
+
+    let mut best = 0i32;
+    for title in media_titles {
+        let t_norm = normalize_local_sub_title(title);
+        let t_stripped = normalize_local_sub_title(&strip_tv_year_suffix(title));
+        if t_norm.is_empty() {
+            continue;
+        }
+        let t_season = extract_title_season_marker(title);
+
+        // Season mismatch guard: S1 ("Bakuman") must never match S2 ("Bakuman 2nd Season")
+        let season_conflict = match (dir_season, t_season) {
+            (Some(ds), Some(ts)) => ds != ts,
+            (Some(ds), None) => ds >= 2,
+            (None, Some(ts)) => ts >= 2,
+            (None, None) => false,
+        };
+        if season_conflict {
+            continue;
+        }
+
+        if dir_norm == t_norm {
+            return 1000;
+        }
+        if !dir_stripped.is_empty() && dir_stripped == t_stripped {
+            best = best.max(970);
+            continue;
+        }
+
+        // Exact match after dropping spaces (handles "Fate/Zero" vs "FateZero", "3-gatsu" vs "3 gatsu")
+        let d_compact: String = dir_stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        let t_compact: String = t_stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        if d_compact.len() >= 4 && d_compact == t_compact {
+            best = best.max(950);
+            continue;
+        }
+
+        let t_tokens: HashSet<&str> = t_stripped.split_whitespace().collect();
+        if !dir_tokens.is_empty() && !t_tokens.is_empty() {
+            let inter = dir_tokens.intersection(&t_tokens).count();
+            let union = dir_tokens.union(&t_tokens).count();
+            if union > 0 {
+                let jaccard = (inter as f64) / (union as f64);
+                let sim = strsim::jaro_winkler(&dir_stripped, &t_stripped);
+                if jaccard >= 0.80 && sim >= 0.90 {
+                    let score = 800 + ((jaccard * 140.0) as i32);
+                    best = best.max(score);
+                } else if d_compact.len() >= 6 && t_compact.len() >= 6 && sim >= 0.94 {
+                    let score = 800 + (((sim - 0.90) * 1200.0) as i32).min(120);
+                    best = best.max(score);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn find_matching_show_dirs_in_local_folders(
+    folders: &[String],
+    media_titles: &[String],
+) -> Vec<PathBuf> {
+    let mut scored: Vec<(i32, PathBuf)> = Vec::new();
+    for raw in folders {
+        let folder = Path::new(raw);
+        if !folder.is_dir() {
+            continue;
+        }
+        let catalog_root = resolve_local_sub_catalog_root(folder);
+        let Ok(rd) = std::fs::read_dir(&catalog_root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            let score = score_local_sub_dir_match(&name, media_titles);
+            if score >= 820 {
+                scored.push((score, p));
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let Some(top) = scored.first().map(|(s, _)| *s) else {
+        return Vec::new();
+    };
+    scored
+        .into_iter()
+        .filter(|(s, _)| *s >= top - 40)
+        .take(3)
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn extract_local_sub_episode_num(file_name: &str) -> Option<i64> {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let low = stem.to_ascii_lowercase();
+    if low.contains("ncop")
+        || low.contains("nced")
+        || low.contains("creditless")
+        || low.contains("preview")
+        || low.contains("promo")
+    {
+        return None;
+    }
+    let (_, ep) = extract_sub_episode(stem);
+    if ep.is_some() {
+        return ep;
+    }
+    static RE_GENERIC_SUB: OnceLock<Regex> = OnceLock::new();
+    let re = RE_GENERIC_SUB.get_or_init(|| {
+        Regex::new(r"(?i)^(?:sub|ep|episode|old|new)?0*(\d{1,4})$").unwrap()
+    });
+    if let Some(caps) = re.captures(stem.trim()) {
+        if let Ok(n) = caps[1].parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    static RE_JP_EP: OnceLock<Regex> = OnceLock::new();
+    let re_jp = RE_JP_EP.get_or_init(|| Regex::new(r"第\s*0*(\d{1,4})\s*[話回]").unwrap());
+    if let Some(caps) = re_jp.captures(stem) {
+        if let Ok(n) = caps[1].parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn find_local_folder_episode_subtitle(
+    show_dirs: &[PathBuf],
+    ep_num: i64,
+    video_stem: &str,
+) -> Option<PathBuf> {
+    let v_norm = normalize_local_sub_title(video_stem);
+    let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
+    for show_dir in show_dirs {
+        for entry in walkdir::WalkDir::new(show_dir)
+            .max_depth(5)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if !is_text_sub_ext(p) || is_ignored_local_sub_path(p, show_dir) {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if extract_local_sub_episode_num(fname) != Some(ep_num) {
+                continue;
+            }
+            let mut score = 100i32;
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "srt" {
+                score += 20;
+            } else if ext == "ass" || ext == "ssa" {
+                score += 15;
+            }
+            if is_likely_bilingual_or_chinese_filename(fname) {
+                score -= 60;
+            }
+            let f_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let f_low = f_stem.to_ascii_lowercase();
+            if f_low.starts_with("sub") && f_low[3..].chars().all(|c| c.is_ascii_digit()) {
+                score -= 10;
+            }
+            if !v_norm.is_empty() && normalize_local_sub_title(f_stem) == v_norm {
+                score += 80;
+            }
+            candidates.push((score, p.to_path_buf()));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, cand) in candidates {
+        if file_has_japanese_kana(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn load_media_match_titles(conn: &Connection, anilist_id: i64) -> Vec<String> {
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT title_romaji, title_english, title_native, synonyms FROM media WHERE anilist_id = ?1",
+            [anilist_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let mut titles = Vec::new();
+    if let Some((rom, eng, nat, syn)) = row {
+        for opt in [rom, eng, nat] {
+            if let Some(t) = opt {
+                let t = t.trim().to_string();
+                if !t.is_empty() {
+                    titles.push(t);
+                }
+            }
+        }
+        if let Some(s) = syn {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(&s) {
+                for t in arr {
+                    let t = t.trim().to_string();
+                    if !t.is_empty() {
+                        titles.push(t);
+                    }
+                }
+            }
+        }
+    }
+    titles
+}
+
+/// Strictly read-only lookup against user-configured Local Subtitle Folders:
+/// matches anime title + episode number, verifies Japanese text, copies as a portable
+/// `<VideoStem>.ja.<ext>` sidecar next to `video_path`, and auto-retimes against the MKV.
+pub fn try_sync_episode_from_local_folders(
+    st: &std::sync::Arc<AppState>,
+    anilist_id: i64,
+    ep_key: &str,
+    ep_num: i64,
+    video_path: &Path,
+) -> Option<PathBuf> {
+    let (folders, titles, auto_retime) = {
+        let conn = st.db_read();
+        let folders = get_local_subtitle_folders(&conn);
+        if folders.is_empty() {
+            return None;
+        }
+        let titles = load_media_match_titles(&conn, anilist_id);
+        let retime = db::get_setting(&conn, "pref.jimaku_auto_retime")
+            .ok()
+            .flatten()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        (folders, titles, retime)
+    };
+    if titles.is_empty() {
+        return None;
+    }
+
+    let show_dirs = find_matching_show_dirs_in_local_folders(&folders, &titles);
+    if show_dirs.is_empty() {
+        return None;
+    }
+    let video_stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let matched_sub = find_local_folder_episode_subtitle(&show_dirs, ep_num, video_stem)?;
+    let raw_bytes = read_bytes_shared(&matched_sub).ok()?;
+    let ext = matched_sub
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("srt")
+        .to_ascii_lowercase();
+    let matched_stem = matched_sub
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cc = detect_cc_tag(matched_stem);
+    let out_path = build_target_sub_path(video_path, "ja", cc, &ext);
+
+    // Normalize UTF-16 -> UTF-8 when writing portable sidecar so mpv/retimer always read cleanly
+    let final_bytes: Vec<u8> = if let Some(decoded) = decode_subtitle_bytes_to_utf8(&raw_bytes) {
+        let (cleaned, _) = strip_bilingual_chinese_lines(&decoded, &ext);
+        cleaned.into_bytes()
+    } else {
+        raw_bytes
+    };
+
+    let safe_ep: String = ep_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let orig_dir = sub_originals_dir(&st.data_dir, anilist_id);
+    let _ = std::fs::create_dir_all(&orig_dir);
+    let orig_backup = orig_dir.join(format!("ep{safe_ep}.local.{ext}"));
+    let _ = std::fs::write(&orig_backup, &final_bytes);
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&out_path, &final_bytes).is_err() {
+        return None;
+    }
+
+    let mut retimed = false;
+    let mut offset_ms: Option<i64> = None;
+    if auto_retime {
+        let source_for_align = if orig_backup.is_file() {
+            &orig_backup
+        } else {
+            &out_path
+        };
+        if let Ok(report) = retime_subtitle_file(source_for_align, video_path, &out_path) {
+            if report.offset_ms.abs() <= 80 && report.segments <= 1 {
+                // Already synced — restore untouched original bytes
+                let _ = std::fs::write(&out_path, &final_bytes);
+            } else {
+                retimed = true;
+                offset_ms = Some(report.offset_ms);
+            }
+        }
+    }
+
+    let out_str = out_path.to_string_lossy().to_string();
+    {
+        let conn = st.db();
+        let _ = upsert_linked_subtitle(
+            &conn,
+            anilist_id,
+            ep_key,
+            &out_str,
+            "ja",
+            cc,
+            "local_folder",
+            retimed,
+            offset_ms,
+        );
+        let _ = conn.execute(
+            "DELETE FROM jimaku_retry_queue WHERE anilist_id = ?1 AND ep_key = ?2",
+            params![anilist_id, ep_key],
+        );
+    }
+    Some(out_path)
+}
+
+/// 4-step hands-free Japanese subtitle cascade triggered when a `.mkv`/`.mp4` arrives in a library folder:
+/// 1. Inbuilt hoverable Japanese text subtitle track inside the `.mkv`
+/// 2. Existing `.ja` sidecar next to the video
+/// 3. User-configured Local Subtitle Folders (read-only copy + auto-retime)
+/// 4. Jimaku API fallback + airing retry queue
 pub async fn auto_sync_episode_jimaku(
     app: &tauri::AppHandle,
     st: &std::sync::Arc<AppState>,
@@ -3887,7 +4776,21 @@ pub async fn auto_sync_episode_jimaku(
         return false;
     }
 
-    // 1. If a `.ja.srt` / `.ja.ass` sidecar already sits next to the video, link it immediately!
+    // Step 1: Inbuilt hoverable Japanese text subtitle track inside the MKV — leave file clean!
+    let vp_check = vpath.to_path_buf();
+    let has_inbuilt = tokio::task::spawn_blocking(move || has_embedded_ja_text_sub(&vp_check))
+        .await
+        .unwrap_or(false);
+    if has_inbuilt {
+        let conn = st.db();
+        let _ = conn.execute(
+            "DELETE FROM jimaku_retry_queue WHERE anilist_id = ?1 AND ep_key = ?2",
+            params![anilist_id, ep_key],
+        );
+        return true;
+    }
+
+    // Step 2: Existing `.ja.srt` / `.ja.ass` sidecar already sitting next to the video
     if let Some(existing_sidecar) = discover_existing_ja_sidecar(vpath) {
         let p_str = existing_sidecar.to_string_lossy().to_string();
         let cc = detect_cc_tag(&p_str);
@@ -3900,11 +4803,50 @@ pub async fn auto_sync_episode_jimaku(
         return true;
     }
 
-    let (auto_sync_on, has_key, is_releasing_or_recent) = {
+    {
         let conn = st.db_read();
         if has_saved_subtitle(&conn, anilist_id, ep_key) {
             return true;
         }
+    }
+
+    // Step 3: Local Subtitle Folders (read-only copy + auto-retime)
+    let st_local = st.clone();
+    let ep_key_owned = ep_key.to_string();
+    let vp_local = vpath.to_path_buf();
+    let local_synced = tokio::task::spawn_blocking(move || {
+        try_sync_episode_from_local_folders(&st_local, anilist_id, &ep_key_owned, ep_num, &vp_local)
+    })
+    .await
+    .ok()
+    .flatten();
+    if local_synced.is_some() {
+        let title: String = st
+            .db_read()
+            .query_row(
+                "SELECT COALESCE(title_english, title_romaji, 'Anime') FROM media WHERE anilist_id = ?1",
+                [anilist_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "Anime".into());
+        let _ = tauri::Emitter::emit(
+            app,
+            "airing-notification",
+            serde_json::json!({
+                "anilistId": anilist_id,
+                "title": title,
+                "episode": ep_key,
+                "kind": "local_sub",
+                "message": format!("Japanese subtitle matched from local folder: {title} · Ep {ep_key}")
+            }),
+        );
+        let _ = tauri::Emitter::emit(app, "library-changed", ());
+        return true;
+    }
+
+    // Step 4: Jimaku API fallback
+    let (auto_sync_on, has_key, is_releasing_or_recent) = {
+        let conn = st.db_read();
         let auto_on = db::get_setting(&conn, "pref.jimaku_auto_sync")
             .ok()
             .flatten()
@@ -4077,12 +5019,19 @@ pub async fn backfill_missing_library_subtitles(
         return 0;
     }
 
-    // Pass 1: Link any `.ja.srt`/`.ja.ass` sidecars already sitting next to video files on disk
+    // Pass 1: Skip episodes with inbuilt MKV Japanese text subs, and link existing `.ja` sidecars on disk
     let mut synced_total = 0usize;
-    let mut still_missing: Vec<(i64, String, String)> = Vec::new();
+    let mut after_pass1: Vec<(i64, String, String)> = Vec::new();
     for (aid, ep_key, vpath) in candidates {
         let vp = Path::new(&vpath);
         if !vp.is_file() {
+            continue;
+        }
+        let vp_check = vp.to_path_buf();
+        let has_inbuilt = tokio::task::spawn_blocking(move || has_embedded_ja_text_sub(&vp_check))
+            .await
+            .unwrap_or(false);
+        if has_inbuilt {
             continue;
         }
         if let Some(existing_sc) = discover_existing_ja_sidecar(vp) {
@@ -4092,17 +5041,81 @@ pub async fn backfill_missing_library_subtitles(
             let _ = upsert_linked_subtitle(&conn, aid, &ep_key, &p_str, "ja", cc, "sidecar", false, None);
             synced_total += 1;
         } else {
-            still_missing.push((aid, ep_key, vpath));
+            after_pass1.push((aid, ep_key, vpath));
         }
     }
 
     if synced_total > 0 {
         let _ = tauri::Emitter::emit(app, "library-changed", ());
     }
-    if still_missing.is_empty() {
+    if after_pass1.is_empty() {
         return synced_total;
     }
 
+    // Pass 2: Resolve remaining episodes from user-configured Local Subtitle Folders (read-only + auto-retime)
+    let has_local_folders = !get_local_subtitle_folders(&st.db_read()).is_empty();
+    let mut still_missing: Vec<(i64, String, String)> = Vec::new();
+    if has_local_folders {
+        let total_local = after_pass1.len();
+        let mut local_synced_here = 0usize;
+        for (idx, (aid, ep_key, vpath)) in after_pass1.into_iter().enumerate() {
+            let Ok(ep_num) = ep_key.parse::<i64>() else {
+                still_missing.push((aid, ep_key, vpath));
+                continue;
+            };
+            if ep_num <= 0 {
+                still_missing.push((aid, ep_key, vpath));
+                continue;
+            }
+            if idx % 10 == 0 {
+                let _ = tauri::Emitter::emit(
+                    app,
+                    "scan-progress",
+                    crate::scan::ScanProgress {
+                        phase: "subtitles".into(),
+                        current: idx + 1,
+                        total: total_local,
+                        message: "Checking local subtitle folders…".into(),
+                    },
+                );
+            }
+            let st_local = st.clone();
+            let ek_clone = ep_key.clone();
+            let vp_clone = PathBuf::from(&vpath);
+            let ok = tokio::task::spawn_blocking(move || {
+                try_sync_episode_from_local_folders(&st_local, aid, &ek_clone, ep_num, &vp_clone)
+                    .is_some()
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                synced_total += 1;
+                local_synced_here += 1;
+            } else {
+                still_missing.push((aid, ep_key, vpath));
+            }
+        }
+        if local_synced_here > 0 {
+            let _ = tauri::Emitter::emit(app, "library-changed", ());
+        }
+        if still_missing.is_empty() {
+            let _ = tauri::Emitter::emit(
+                app,
+                "scan-progress",
+                crate::scan::ScanProgress {
+                    phase: "done".into(),
+                    current: total_local,
+                    total: total_local,
+                    message: "Local subtitle sync complete".into(),
+                },
+            );
+            return synced_total;
+        }
+    } else {
+        still_missing = after_pass1;
+    }
+
+    // Pass 3: Jimaku API fallback for anything still missing
     let (auto_sync_on, has_key) = {
         let conn = st.db_read();
         let auto_on = db::get_setting(&conn, "pref.jimaku_auto_sync")
@@ -4115,6 +5128,18 @@ pub async fn backfill_missing_library_subtitles(
     };
 
     if (!auto_sync_on && !force_manual) || !has_key {
+        if has_local_folders {
+            let _ = tauri::Emitter::emit(
+                app,
+                "scan-progress",
+                crate::scan::ScanProgress {
+                    phase: "done".into(),
+                    current: 1,
+                    total: 1,
+                    message: "Local subtitle sync complete".into(),
+                },
+            );
+        }
         return synced_total;
     }
 
@@ -4894,5 +5919,148 @@ mod tests {
         let (untouched, cnt) = strip_bilingual_chinese_lines(pure_ja, "srt");
         assert_eq!(cnt, 0);
         assert_eq!(untouched, pure_ja);
+    }
+
+    fn ebml_vint_size(n: usize) -> Vec<u8> {
+        if n < 0x7F {
+            vec![0x80 | (n as u8)]
+        } else {
+            vec![0x40 | ((n >> 8) as u8), (n & 0xFF) as u8]
+        }
+    }
+
+    fn ebml_elem(id_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id_bytes);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_synthetic_mkv(tracks: &[(&str, &str, Option<&str>, bool)]) -> Vec<u8> {
+        let mut tracks_payload = Vec::new();
+        for (i, (codec, lang, name, forced)) in tracks.iter().enumerate() {
+            let mut te = Vec::new();
+            te.extend_from_slice(&ebml_elem(&[0xD7], &[(i + 1) as u8])); // TrackNumber
+            te.extend_from_slice(&ebml_elem(&[0x83], &[0x11])); // TrackType = subtitle
+            if *forced {
+                te.extend_from_slice(&ebml_elem(&[0x55, 0xAA], &[1]));
+            }
+            te.extend_from_slice(&ebml_elem(&[0x86], codec.as_bytes()));
+            te.extend_from_slice(&ebml_elem(&[0x22, 0xB5, 0x9C], lang.as_bytes()));
+            if let Some(n) = name {
+                te.extend_from_slice(&ebml_elem(&[0x53, 0x6E], n.as_bytes()));
+            }
+            tracks_payload.extend_from_slice(&ebml_elem(&[0xAE], &te));
+        }
+        let tracks_elem = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload);
+        let seg_elem = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &tracks_elem);
+        let ebml_hdr = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        let mut file = Vec::new();
+        file.extend_from_slice(&ebml_hdr);
+        file.extend_from_slice(&seg_elem);
+        file
+    }
+
+    #[test]
+    fn embedded_ja_text_sub_detector_accepts_text_and_rejects_bitmap_pgs() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kyomi_mkv_ja_detect_{}",
+            crate::db::random_hex_token(6)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mkv_ja_ass = tmp_dir.join("ja_ass.mkv");
+        std::fs::write(
+            &mkv_ja_ass,
+            build_synthetic_mkv(&[("S_TEXT/ASS", "jpn", Some("Japanese"), false)]),
+        )
+        .unwrap();
+        assert!(has_embedded_ja_text_sub(&mkv_ja_ass));
+
+        let mkv_ja_srt = tmp_dir.join("ja_srt.mkv");
+        std::fs::write(
+            &mkv_ja_srt,
+            build_synthetic_mkv(&[("S_TEXT/UTF8", "ja-JP", None, false)]),
+        )
+        .unwrap();
+        assert!(has_embedded_ja_text_sub(&mkv_ja_srt));
+
+        // Bitmap Blu-ray PGS Japanese subs cannot be hovered with Yomitan -> MUST return false!
+        let mkv_pgs = tmp_dir.join("ja_pgs.mkv");
+        std::fs::write(
+            &mkv_pgs,
+            build_synthetic_mkv(&[("S_HDMV/PGS", "jpn", Some("Japanese PGS"), false)]),
+        )
+        .unwrap();
+        assert!(!has_embedded_ja_text_sub(&mkv_pgs));
+
+        // Signs & Songs or English-only tracks -> MUST return false!
+        let mkv_signs_and_eng = tmp_dir.join("signs_eng.mkv");
+        std::fs::write(
+            &mkv_signs_and_eng,
+            build_synthetic_mkv(&[
+                ("S_TEXT/ASS", "jpn", Some("Signs & Songs"), false),
+                ("S_TEXT/ASS", "eng", Some("English"), false),
+            ]),
+        )
+        .unwrap();
+        assert!(!has_embedded_ja_text_sub(&mkv_signs_and_eng));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn local_subtitle_folder_matches_titles_guards_seasons_and_verifies_japanese() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kyomi_local_subs_{}",
+            crate::db::random_hex_token(6)
+        ));
+        let show1 = tmp_dir.join("Devilman - Crybaby");
+        let bakuman_s1 = tmp_dir.join("Bakuman");
+        let bakuman_s2 = tmp_dir.join("Bakuman 2nd Season");
+        std::fs::create_dir_all(show1.join("Subs").join("Extracted EN subs")).unwrap();
+        std::fs::create_dir_all(&bakuman_s1).unwrap();
+        std::fs::create_dir_all(&bakuman_s2).unwrap();
+
+        let en_srt = "1\n00:00:01,000 --> 00:00:03,000\nHello world this is English only.\n";
+        let ja_srt = "1\n00:00:01,000 --> 00:00:03,000\nこの場所の景色を忘れないようにしよう。\n\n2\n00:00:04,000 --> 00:00:06,000\n明日もまたここで会おうね。\n";
+        std::fs::write(
+            show1.join("Subs").join("Extracted EN subs").join("ep03.srt"),
+            en_srt,
+        )
+        .unwrap();
+        std::fs::write(show1.join("Devilman Crybaby - 03.srt"), ja_srt).unwrap();
+        std::fs::write(bakuman_s1.join("sub001.srt"), ja_srt).unwrap();
+        std::fs::write(bakuman_s2.join("sub001.srt"), ja_srt).unwrap();
+
+        let folders = vec![tmp_dir.to_string_lossy().to_string()];
+
+        // Colon -> " - " punctuation rule matches cleanly
+        let matched = find_matching_show_dirs_in_local_folders(
+            &folders,
+            &["DEVILMAN crybaby".into(), "Devilman: Crybaby".into()],
+        );
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0], show1);
+
+        let ep3 = find_local_folder_episode_subtitle(&matched, 3, "Devilman - 03");
+        assert_eq!(ep3.unwrap(), show1.join("Devilman Crybaby - 03.srt"));
+
+        // Season guard: Bakuman S1 must NOT match Bakuman 2nd Season, and vice versa
+        let m_s1 = find_matching_show_dirs_in_local_folders(&folders, &["Bakuman.".into()]);
+        assert_eq!(m_s1, vec![bakuman_s1]);
+        let m_s2 = find_matching_show_dirs_in_local_folders(
+            &folders,
+            &["Bakuman. 2nd Season".into()],
+        );
+        assert_eq!(m_s2, vec![bakuman_s2]);
+
+        let stats = inspect_local_subtitle_folder(&tmp_dir);
+        assert!(stats.exists);
+        assert_eq!(stats.title_count, 3);
+        assert_eq!(stats.file_count, 3); // Extracted EN subs ignored!
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

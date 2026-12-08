@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { api, events, type DictionaryInfo } from "$lib/api";
+  import { api, events, type DictionaryInfo, type LocalSubtitleFolderStats } from "$lib/api";
   import { app } from "$lib/app.svelte";
   import {
     AUDIO_LANG_OPTIONS,
@@ -20,6 +20,8 @@
   let jimakuKeyInput = $state(app.jimakuApiKey);
   let jimakuSaved = $state(false);
   let syncingLibrarySubs = $state(false);
+  let folderStats = $state<Record<string, LocalSubtitleFolderStats>>({});
+  let addingSubFolder = $state(false);
   let dictionaries = $state<DictionaryInfo[]>([]);
   let dictBusy = $state(false);
   let dictStatusMsg = $state<string | null>(null);
@@ -28,6 +30,57 @@
   $effect(() => {
     jimakuKeyInput = app.jimakuApiKey;
   });
+
+  $effect(() => {
+    const folders = app.localSubtitleFolders;
+    for (const f of folders) {
+      if (!folderStats[f]) {
+        api
+          .inspectLocalSubtitleFolder(f)
+          .then((st) => {
+            folderStats = { ...folderStats, [f]: st };
+          })
+          .catch(() => {});
+      }
+    }
+  });
+
+  async function addLocalSubFolder() {
+    if (addingSubFolder) return;
+    addingSubFolder = true;
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose a local Japanese subtitle folder",
+      });
+      if (typeof picked !== "string" || !picked) return;
+      const added = await app.addLocalSubtitleFolder(picked);
+      if (added) {
+        const st = await api.inspectLocalSubtitleFolder(picked).catch(() => null);
+        if (st) folderStats = { ...folderStats, [picked]: st };
+        app.toast(
+          st && st.titleCount > 0
+            ? `Added local subtitle folder (${st.titleCount} shows · ${st.fileCount.toLocaleString()} files) — syncing missing episodes in background…`
+            : "Added local subtitle folder — checking library episodes in background…",
+          "info",
+          5500,
+        );
+      } else {
+        app.toast("That subtitle folder is already added.", "info", 3000);
+      }
+    } finally {
+      addingSubFolder = false;
+    }
+  }
+
+  async function removeLocalSubFolder(path: string) {
+    await app.removeLocalSubtitleFolder(path);
+    const next = { ...folderStats };
+    delete next[path];
+    folderStats = next;
+    app.toast("Removed local subtitle folder.", "info", 3000);
+  }
 
   const currentTrackPreset = $derived(
     matchingPresetId(app.playback.audioLang, app.playback.subLang, app.playback.subFallback),
@@ -93,7 +146,7 @@
       app.toast(
         count > 0
           ? `Synced & retimed ${count} Japanese .ja sidecar(s) across your library!`
-          : "All library episodes with available Jimaku subtitles are already synced.",
+          : "All library episodes with available Japanese subtitles are already synced.",
         "info",
         5500,
       );
@@ -165,6 +218,72 @@
     }
   }
 </script>
+
+<section class="block" id="set-local-subs">
+  <h2 class="section-title">Local Subtitle Folders <Ja text="ローカル字幕" class="ja-sub" /></h2>
+  <div class="card settings-card">
+    <div class="opt-head">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <h3>Offline Japanese Subtitle Archive (Read-Only)</h3>
+        <button class="btn btn-primary btn-sm" onclick={addLocalSubFolder} disabled={addingSubFolder} id="btn-add-local-sub-folder">
+          <Icon name="folder-plus" size={14} /> Add Subtitle Folder
+        </button>
+      </div>
+      <p class="faint">
+        Point Kyomi at your own Japanese subtitle pack (one folder per anime). Kyomi never edits your archive — it copies matching episodes as portable <code>.ja</code> sidecars next to your videos and auto-retimes them to fit your release.
+      </p>
+    </div>
+
+    <div class="cascade-strip" aria-label="Japanese subtitle priority order">
+      <span class="cascade-step"><strong>1</strong> Inbuilt MKV JP</span>
+      <span class="cascade-arrow">→</span>
+      <span class="cascade-step"><strong>2</strong> Sidecar next to file</span>
+      <span class="cascade-arrow">→</span>
+      <span class="cascade-step active"><strong>3</strong> Local Folder</span>
+      <span class="cascade-arrow">→</span>
+      <span class="cascade-step"><strong>4</strong> Jimaku</span>
+    </div>
+
+    {#if app.localSubtitleFolders.length > 0}
+      <div class="local-folders">
+        {#each app.localSubtitleFolders as folder (folder)}
+          {@const st = folderStats[folder]}
+          <div class="local-folder-row" class:offline={st && !st.exists}>
+            <Icon name="folder" size={16} />
+            <div class="local-folder-meta">
+              <span class="local-folder-path" title={folder}>{folder}</span>
+              <small class="faint">
+                {#if !st}
+                  Inspecting folder…
+                {:else if !st.exists}
+                  Folder not found on disk
+                {:else}
+                  {st.titleCount.toLocaleString()} shows · {st.fileCount.toLocaleString()} subtitle files
+                {/if}
+              </small>
+            </div>
+            <button
+              class="btn btn-ghost btn-sm btn-icon"
+              onclick={() => removeLocalSubFolder(folder)}
+              title="Remove local subtitle folder"
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        {/each}
+      </div>
+      <div class="local-folder-actions">
+        <button class="btn btn-sm" onclick={syncAllLibrarySubs} disabled={syncingLibrarySubs} id="sync-local-subs-now">
+          {#if syncingLibrarySubs}<span class="spinner"></span> Syncing…{:else}<Icon name="refresh" size={13} /> Sync Library Now{/if}
+        </button>
+      </div>
+    {:else}
+      <p class="faint" style="margin: 12px 0 0; font-size: 12.5px;">
+        No local subtitle folders added yet. Optional — if skipped, Kyomi checks embedded MKV tracks, sidecars next to videos, and Jimaku.
+      </p>
+    {/if}
+  </div>
+</section>
 
 <section class="block" id="set-jimaku">
   <h2 class="section-title">Jimaku Portable Sidecar Pipeline <Ja text={JA.settings.subtitles} class="ja-sub" /></h2>
@@ -378,6 +497,54 @@
   }
   .opt-head h3 { font-size: 16.5px; margin: 0; }
   .opt-head p { margin: 4px 0 0; font-size: 13px; line-height: 1.5; }
+  .cascade-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 14px;
+    padding: 9px 12px;
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .cascade-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .cascade-step strong { color: var(--neon-violet); }
+  .cascade-step.active {
+    background: color-mix(in srgb, var(--neon-violet) 18%, transparent);
+    color: var(--text);
+    border: 1px solid color-mix(in srgb, var(--neon-violet) 45%, transparent);
+  }
+  .cascade-arrow { color: var(--text-3, #7e84a3); font-weight: 700; }
+  .local-folders { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+  .local-folder-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .local-folder-row.offline { border-color: color-mix(in srgb, var(--warn, #fbbf24) 45%, transparent); }
+  .local-folder-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .local-folder-path {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .local-folder-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
   .field { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
   .field label { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
   .field.disabled { opacity: 0.45; pointer-events: none; }

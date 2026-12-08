@@ -26,7 +26,7 @@
 
   const STEPS: { id: StepId; label: string; ja: string; optional?: boolean }[] = [
     { id: 1, label: "Library", ja: "フォルダ" },
-    { id: 2, label: "Jimaku Subs", ja: "日本語字幕", optional: true },
+    { id: 2, label: "JP Subtitles", ja: "日本語字幕", optional: true },
     { id: 3, label: "Yomitan Dicts", ja: "辞書", optional: true },
     { id: 4, label: "qBittorrent", ja: "ダウンロード", optional: true },
     { id: 5, label: "AniList & Finish", ja: "完了", optional: true },
@@ -34,9 +34,10 @@
 
   let step = $state<StepId>(1);
 
-  // Step 2: Jimaku
+  // Step 2: Local Subtitle Folders & Jimaku
   let jimakuKeyDraft = $state(app.jimakuApiKey);
   let savingJimaku = $state(false);
+  let addingSubFolder = $state(false);
 
   // Step 3: Yomitan Dictionaries
   let dictionaries = $state<DictionaryInfo[]>([]);
@@ -130,6 +131,25 @@
     }
     await app.refresh();
     await app.scan(lib.id);
+  }
+
+  async function pickLocalSubFolder() {
+    if (addingSubFolder) return;
+    addingSubFolder = true;
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "Choose your local Japanese subtitle folder",
+      });
+      if (typeof picked !== "string" || !picked) return;
+      const added = await app.addLocalSubtitleFolder(picked);
+      if (added) {
+        app.toast("Added local Japanese subtitle folder!", "info", 3500);
+      }
+    } finally {
+      addingSubFolder = false;
+    }
   }
 
   async function saveJimakuAndContinue() {
@@ -336,7 +356,7 @@
       {#each STEPS as s (s.id)}
         {@const done =
           (s.id === 1 && app.libraries.length > 0) ||
-          (s.id === 2 && !!app.jimakuApiKey) ||
+          (s.id === 2 && (!!app.jimakuApiKey || app.localSubtitleFolders.length > 0)) ||
           (s.id === 3 && dictionaries.length > 0) ||
           (s.id === 4 && (!!qbit?.reachable || app.indexers.length > 0)) ||
           (s.id === 5 && !!anilist?.connected)}
@@ -401,7 +421,7 @@
           <div class="step-foot">
             <span></span>
             <button class="btn btn-primary" onclick={() => (step = 2)}>
-              Continue to Jimaku Subtitles <Icon name="chevron-right" size={15} />
+              Continue to Japanese Subtitles <Icon name="chevron-right" size={15} />
             </button>
           </div>
         {/if}
@@ -412,14 +432,39 @@
             <span class="badge badge-accent">Step 2 of 5</span>
             <span class="badge">Optional · Recommended</span>
           </div>
-          <h1>Automatic Japanese Subtitles <span class="hl">(Jimaku.cc)</span></h1>
+          <h1>Automatic Japanese Subtitles <span class="hl">(Local + Jimaku)</span></h1>
           <p class="muted">
-            Add your free personal <strong>Jimaku.cc</strong> API key so Kyomi automatically fetches Japanese subtitles for your library and retimes portable <code>.ja.srt</code> / <code>.ja.ass</code> sidecars right next to your video files.
+            Kyomi checks for hoverable Japanese subtitles in order: <strong>inbuilt MKV tracks</strong> → <strong>next to your video</strong> → <strong>your local subtitle folder</strong> → <strong>Jimaku.cc</strong>, and automatically retimes sidecars to match your videos.
           </p>
         </div>
 
+        <div class="inner-box" style="margin-bottom: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <div>
+              <span class="wiz-label" style="margin-bottom: 2px;">Local Subtitle Folder (Optional · Checked Before Jimaku)</span>
+              <small class="faint">Have your own Japanese subtitle pack? Kyomi reads it without modifying any files.</small>
+            </div>
+            <button type="button" class="btn btn-sm" onclick={pickLocalSubFolder} disabled={addingSubFolder}>
+              <Icon name="folder-plus" size={14} /> Add Folder
+            </button>
+          </div>
+          {#if app.localSubtitleFolders.length > 0}
+            <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 10px;">
+              {#each app.localSubtitleFolders as folder (folder)}
+                <div style="display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 10px; background: rgba(255,255,255,0.04); border: 1px solid var(--line);">
+                  <Icon name="folder" size={14} />
+                  <span style="flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title={folder}>{folder}</span>
+                  <button type="button" class="btn btn-ghost btn-sm btn-icon" onclick={() => app.removeLocalSubtitleFolder(folder)} aria-label="Remove folder">
+                    <Icon name="x" size={13} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
         <div class="inner-box">
-          <label class="wiz-label" for="wiz-jimaku-key">Jimaku.cc API Key</label>
+          <label class="wiz-label" for="wiz-jimaku-key">Jimaku.cc API Key (Optional Fallback)</label>
           <div class="inline-input-row">
             <input
               id="wiz-jimaku-key"
