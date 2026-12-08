@@ -78,7 +78,7 @@
       <div class="row">
         <div class="row-text">
           <strong>Mark as watched at <span class="pct">{threshold}%</span></strong>
-          <small>Counts an episode as watched once playback passes this point.</small>
+          <small>Counts an episode as watched and shows the Next Episode button once playback passes this point.</small>
         </div>
         <input
           class="slider"

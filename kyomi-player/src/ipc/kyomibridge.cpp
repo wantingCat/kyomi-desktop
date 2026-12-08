@@ -243,6 +243,11 @@ KyomiBridge::KyomiBridge(
         qset.beginGroup(QStringLiteral("kyomi"));
         m_skipOpedButton = qset.value(QStringLiteral("skipOpedButton"), true).toBool();
         m_autoSkipOped = qset.value(QStringLiteral("autoSkipOped"), false).toBool();
+        m_watchedThreshold = std::clamp(
+            qset.value(QStringLiteral("watchedThreshold"), 0.85).toDouble(),
+            0.5,
+            1.0
+        );
         qset.endGroup();
     }
     connect(
@@ -345,6 +350,11 @@ bool KyomiBridge::skipOpedButton() const noexcept
 bool KyomiBridge::autoSkipOped() const noexcept
 {
     return m_autoSkipOped;
+}
+
+double KyomiBridge::watchedThreshold() const noexcept
+{
+    return m_watchedThreshold;
 }
 
 QString KyomiBridge::makeTermKey(
@@ -560,6 +570,24 @@ void KyomiBridge::applyPlayerSettings(const QJsonObject &s)
         qset.setValue(QStringLiteral("autoSkipOped"), m_autoSkipOped);
         qset.endGroup();
         emit skipSettingsChanged();
+    }
+
+    if (s.contains(QStringLiteral("watchedThreshold")))
+    {
+        const double v = std::clamp(
+            s.value(QStringLiteral("watchedThreshold")).toDouble(0.85),
+            0.5,
+            1.0
+        );
+        if (!qFuzzyCompare(m_watchedThreshold, v))
+        {
+            m_watchedThreshold = v;
+            QSettings qset;
+            qset.beginGroup(QStringLiteral("kyomi"));
+            qset.setValue(QStringLiteral("watchedThreshold"), m_watchedThreshold);
+            qset.endGroup();
+            emit watchedThresholdChanged();
+        }
     }
 
     if (!m_settings)

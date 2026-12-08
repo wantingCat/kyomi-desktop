@@ -117,6 +117,7 @@ pub fn build_player_settings_json(conn: &rusqlite::Connection) -> Value {
         "previewThumbs": get_bool("player_preview_thumbs", true),
         "oscDuration": get_i64("player_osc_duration", 2000).clamp(750, 6000),
         "autoFit": get_bool("player_auto_fit", false),
+        "watchedThreshold": (get_f64("watched_threshold", 85.0) / 100.0).clamp(0.5, 1.0),
     })
 }
 
@@ -683,6 +684,7 @@ mod tests {
         assert_eq!(init_json["type"], "session_init");
         assert_eq!(init_json["anilistId"], 154587);
         assert_eq!(init_json["hasNextEpisode"], true);
+        assert!((init_json["playerSettings"]["watchedThreshold"].as_f64().unwrap() - 0.85).abs() < 1e-6);
 
         // 2. Send two hovered `word_lookup` events -> lookupCount goes 1 -> 2
         let lookup1 = json!({

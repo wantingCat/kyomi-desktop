@@ -16,10 +16,23 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.4",
+    title: "Smarter Next Episode Button Timing",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "The Next Episode button now stays out of the way until you reach your watched point near the end of an episode.",
+    items: [
+      {
+        type: "improvement",
+        text: "Removed the always-on Next Episode button so it only appears once an episode reaches your Mark as Watched point (85% by default) in Settings.",
+      },
+    ],
+  },
+  {
     version: "1.0.3",
     title: "Redesigned Kyomi Player, Unified Settings & Local Subtitle Folders",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Kyomi Player has a sleek new cinema-style look, all player settings now live inside Kyomi's main Settings with instant updates, and you can connect your own local Japanese subtitle folders.",
     items: [

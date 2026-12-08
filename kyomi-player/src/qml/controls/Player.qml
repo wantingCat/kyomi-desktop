@@ -57,9 +57,7 @@ MpvPlayer {
         }
         const d = root.state.duration;
         const t = root.state.timePosition;
-        const nearEnd = d > 60 && t >= d - 90;
-        const inEd = root.activeSkipKind === "ed";
-        return controls.visible || nearEnd || inEd;
+        return d > 0 && (t / d) >= KyomiBridge.watchedThreshold;
     }
 
     function skipActiveSegment() {

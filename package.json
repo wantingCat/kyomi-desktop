@@ -1,6 +1,6 @@
 {
   "name": "kyomi",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Kyomi Desktop (興味) — Local-first Japanese anime immersion suite",
   "type": "module",
   "scripts": {

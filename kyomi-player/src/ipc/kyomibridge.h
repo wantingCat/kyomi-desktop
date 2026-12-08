@@ -53,6 +53,7 @@ class KyomiBridge : public QObject
     Q_PROPERTY(double edEnd READ edEnd NOTIFY skipTimesChanged)
     Q_PROPERTY(bool skipOpedButton READ skipOpedButton NOTIFY skipSettingsChanged)
     Q_PROPERTY(bool autoSkipOped READ autoSkipOped NOTIFY skipSettingsChanged)
+    Q_PROPERTY(double watchedThreshold READ watchedThreshold NOTIFY watchedThresholdChanged)
 
 public:
     explicit KyomiBridge(
@@ -76,6 +77,7 @@ public:
     [[nodiscard]] double edEnd() const noexcept;
     [[nodiscard]] bool skipOpedButton() const noexcept;
     [[nodiscard]] bool autoSkipOped() const noexcept;
+    [[nodiscard]] double watchedThreshold() const noexcept;
 
     /**
      * @brief Get the Kyomi status ("learning", "known", "ignored", or "")
@@ -131,6 +133,7 @@ signals:
     void wordStatusesChanged();
     void skipTimesChanged();
     void skipSettingsChanged();
+    void watchedThresholdChanged();
 
 private slots:
     void tryConnectRpc();
@@ -173,6 +176,7 @@ private:
     double m_edEnd{-1.0};
     bool m_skipOpedButton{true};
     bool m_autoSkipOped{false};
+    double m_watchedThreshold{0.85};
 
     QHash<QString, WordEntryState> m_wordStates;
     int m_revision{0};

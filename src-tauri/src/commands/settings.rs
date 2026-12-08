@@ -49,7 +49,7 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         } else {
             player::warm_standby_delayed(app.clone(), st.inner().clone(), 400);
         }
-    } else if clean_key.starts_with("player_") {
+    } else if clean_key.starts_with("player_") || clean_key == "watched_threshold" {
         crate::player_bridge::push_player_settings_live(&st);
     }
     if clean_key == "smart_download_priority" {
