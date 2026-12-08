@@ -40,6 +40,15 @@ namespace MeCabUtils
 [[nodiscard]]
 std::unique_ptr<MeCab::Tagger> makeTagger();
 
+/**
+ * @brief Get a process-wide shared MeCab::Tagger instance so IPAdic is only
+ * mapped once across FuriganaParser and MeCabQueryGenerator.
+ *
+ * @return A shared pointer to the tagger, or nullptr on failure.
+ */
+[[nodiscard]]
+std::shared_ptr<MeCab::Tagger> sharedTagger();
+
 } // namespace MeCabUtils
 
 #endif // MEMENTO_MECAB_SUPPORT

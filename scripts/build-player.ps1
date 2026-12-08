@@ -7,7 +7,8 @@
 #>
 param(
     [string]$MsysRoot = 'C:\msys64',
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$UseMsysMpv
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,9 @@ $RepoRoot  = Split-Path -Parent $PSScriptRoot
 $PlayerSrc = Join-Path $RepoRoot 'kyomi-player'
 $BuildDir  = Join-Path $PlayerSrc 'build'
 $StageDir  = Join-Path $RepoRoot 'src-tauri\bin\kyomi-player'
+$StaticMpvCache = Join-Path $BuildDir 'mpv-static'
+$StaticMpvUrl   = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261208/mpv-dev-x86_64-20261208-git-afd386480c.7z'
+$StaticMpvSha256 = 'd538b2fa4cb23cccbc8cacba2971c6d44ce3b04087503a72ea9eaf3a8fec256d'
 
 $UcrtBin   = Join-Path $MsysRoot 'ucrt64\bin'
 $QtTools   = Join-Path $MsysRoot 'ucrt64\share\qt6\bin'
@@ -73,10 +77,42 @@ if (Test-Path $StageDir) {
     Remove-Item -Recurse -Force $StageDir
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-Set-Content -Path (Join-Path $StageDir 'placeholder.txt') -Value 'Bundled kyomi-player staging directory placeholder for tauri-build resource globbing.' -Encoding UTF8
+[System.IO.File]::WriteAllText(
+    (Join-Path $StageDir 'placeholder.txt'),
+    "Bundled kyomi-player staging directory placeholder for tauri-build resource globbing.`n",
+    [System.Text.UTF8Encoding]::new($false)
+)
 
 $StagedExe = Join-Path $StageDir 'kyomi-player.exe'
 Copy-Item -Force $BuiltExe $StagedExe
+
+$StaticMpvDll = Join-Path $StaticMpvCache 'libmpv-2.dll'
+$UsingStaticMpv = $false
+if (-not $UseMsysMpv) {
+    if (-not (Test-Path $StaticMpvDll)) {
+        try {
+            Write-Host "==> Downloading self-contained static libmpv-2.dll (replaces ~148 MSYS2 FFmpeg DLLs)..."
+            New-Item -ItemType Directory -Force -Path $StaticMpvCache | Out-Null
+            $ArchivePath = Join-Path $StaticMpvCache 'mpv-dev.7z'
+            Invoke-WebRequest -Uri $StaticMpvUrl -OutFile $ArchivePath -UseBasicParsing
+            $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
+            if ($ActualHash -ne $StaticMpvSha256) {
+                Remove-Item -Force $ArchivePath -ErrorAction SilentlyContinue
+                throw "SHA256 mismatch for static libmpv archive (expected $StaticMpvSha256, got $ActualHash)"
+            }
+            & tar -xf $ArchivePath -C $StaticMpvCache libmpv-2.dll
+            Remove-Item -Force $ArchivePath -ErrorAction SilentlyContinue
+        }
+        catch {
+            Write-Warning "Could not fetch static libmpv-2.dll ($($_.Exception.Message)); falling back to MSYS2 libmpv."
+        }
+    }
+    if (Test-Path $StaticMpvDll) {
+        Copy-Item -Force $StaticMpvDll (Join-Path $StageDir 'libmpv-2.dll')
+        $UsingStaticMpv = $true
+        Write-Host "    Using self-contained static libmpv-2.dll"
+    }
+}
 
 $TransCandidates = @(
     (Join-Path $BuildDir 'src\translations'),
@@ -93,16 +129,14 @@ if (Test-Path $DicDir) {
 }
 
 Write-Host "==> Bundling MinGW / libmpv / MeCab / SQLite / libzip runtime DLLs..."
+# Put $StageDir first so mingw-bundledlls.py inspects our static libmpv-2.dll (0 MSYS2 deps)
+# instead of pulling in ~148 dynamic MSYS2 FFmpeg/encoder/media DLLs.
+$env:MINGW_BUNDLEDLLS_SEARCH_PATH = "$StageDir;$UcrtBin"
 $BundleScript = Join-Path $PlayerSrc 'windows\mingw-bundledlls.py'
 & (Join-Path $UcrtBin 'python3.exe') $BundleScript --copy $StagedExe
 if ($LASTEXITCODE -ne 0) {
     throw "mingw-bundledlls.py failed with exit code $LASTEXITCODE"
 }
-
-Get-ChildItem -Path $UcrtBin -Filter 'libssl-*.dll' -ErrorAction SilentlyContinue |
-    ForEach-Object { Copy-Item -Force $_.FullName $StageDir }
-Get-ChildItem -Path $UcrtBin -Filter 'libcrypto-*.dll' -ErrorAction SilentlyContinue |
-    ForEach-Object { Copy-Item -Force $_.FullName $StageDir }
 
 Write-Host "==> Running windeployqt for Qt6 QML & QuickControls2 modules..."
 $WinDeployQt = @(
@@ -117,9 +151,97 @@ if (-not $WinDeployQt) {
 }
 
 $QmlSrcDir = Join-Path $PlayerSrc 'src\qml'
-& $WinDeployQt --qmldir $QmlSrcDir $StagedExe
+# Put $StageDir first on PATH so MSYS2 windeployqt inspects our static libmpv-2.dll
+# instead of $UcrtBin\libmpv-2.dll.
+$SavedPath = $env:PATH
+$env:PATH = "$StageDir;$SavedPath"
+try {
+    & $WinDeployQt --no-opengl-sw --no-system-d3d-compiler --qmldir $QmlSrcDir $StagedExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "windeployqt failed with exit code $LASTEXITCODE"
+    }
+}
+finally {
+    $env:PATH = $SavedPath
+}
+
+Write-Host "==> Pruning unused Qt styles, debug QML tooling, and unreachable root DLLs..."
+$PrunePaths = @(
+    'Qt6QuickControls2Imagine.dll',
+    'Qt6QuickControls2ImagineStyleImpl.dll',
+    'Qt6QuickControls2Material.dll',
+    'Qt6QuickControls2MaterialStyleImpl.dll',
+    'Qt6QuickControls2Universal.dll',
+    'Qt6QuickControls2UniversalStyleImpl.dll',
+    'Qt6QuickControls2Windows.dll',
+    'Qt6QuickControls2WindowsStyleImpl.dll',
+    'Qt6QuickNativeStyle.dll',
+    'qmltooling',
+    'generic',
+    'networkinformation\qglib.dll',
+    'qml\QtQuick\Controls\Imagine',
+    'qml\QtQuick\Controls\Material',
+    'qml\QtQuick\Controls\Universal',
+    'qml\QtQuick\Controls\Windows',
+    'qml\QtQuick\Controls\Native',
+    'qml\QtQuick\NativeStyle'
+)
+foreach ($rel in $PrunePaths) {
+    $target = Join-Path $StageDir $rel
+    if (Test-Path $target) {
+        Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+    }
+}
+
+# Remove any root DLL that is unreachable from kyomi-player.exe or any kept Qt plugin DLL.
+# This strips all ~135 orphaned MSYS2 FFmpeg/encoder/media DLLs that MSYS2 windeployqt may
+# copy when scanning PATH, while guaranteeing every actually-imported DLL (like Qt6OpenGL.dll) stays.
+$PrunePy = @'
+import os, subprocess, sys
+stage_dir = os.path.abspath(sys.argv[1])
+objdump = sys.argv[2]
+root_dlls = {f.lower(): os.path.join(stage_dir, f) for f in os.listdir(stage_dir) if f.lower().endswith('.dll')}
+roots = [os.path.join(stage_dir, 'kyomi-player.exe')]
+for dirpath, _, filenames in os.walk(stage_dir):
+    if os.path.abspath(dirpath) == stage_dir:
+        continue
+    for fn in filenames:
+        if fn.lower().endswith('.dll'):
+            roots.append(os.path.join(dirpath, fn))
+
+visited = set()
+queue = list(roots)
+reachable = set()
+while queue:
+    cur = queue.pop()
+    key = os.path.abspath(cur).lower()
+    if key in visited:
+        continue
+    visited.add(key)
+    try:
+        out = subprocess.check_output([objdump, '-p', cur], stderr=subprocess.DEVNULL).decode('utf-8', 'replace')
+    except Exception:
+        continue
+    for line in out.splitlines():
+        if line.startswith('\tDLL Name: '):
+            dep = line.split('DLL Name: ', 1)[1].strip().lower()
+            if dep in root_dlls and dep not in reachable:
+                reachable.add(dep)
+                queue.append(root_dlls[dep])
+
+removed = 0
+for name_l, path in root_dlls.items():
+    if name_l not in reachable:
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+print(f"    Reachable root DLLs: {len(reachable)}, pruned unreachable: {removed}")
+'@
+$PrunePy | & (Join-Path $UcrtBin 'python3.exe') - $StageDir (Join-Path $UcrtBin 'objdump.exe')
 if ($LASTEXITCODE -ne 0) {
-    throw "windeployqt failed with exit code $LASTEXITCODE"
+    throw "DLL reachability prune failed with exit code $LASTEXITCODE"
 }
 
 foreach ($reqDll in @('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libmpv-2.dll')) {
@@ -135,10 +257,35 @@ foreach ($reqDll in @('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libmpv-2.dll')) 
     }
 }
 
-Write-Host "==> Smoke-testing staged kyomi-player.exe --version..."
-$VersionOut = & $StagedExe --version
-if ($LASTEXITCODE -ne 0) {
-    throw "kyomi-player.exe --version exited with code $LASTEXITCODE"
+Write-Host "==> Smoke-testing staged kyomi-player.exe (--version & --warmup)..."
+$psiVer = [System.Diagnostics.ProcessStartInfo]::new($StagedExe, '--version')
+$psiVer.UseShellExecute = $false
+$psiVer.RedirectStandardOutput = $true
+$pVer = [System.Diagnostics.Process]::Start($psiVer)
+$VersionOut = $pVer.StandardOutput.ReadToEnd().Trim()
+if (-not $pVer.WaitForExit(15000)) {
+    $pVer.Kill()
+    throw "kyomi-player.exe --version timed out (possible missing DLL)"
+}
+if ($pVer.ExitCode -ne 0) {
+    throw "kyomi-player.exe --version exited with code $($pVer.ExitCode)"
+}
+if (-not $VersionOut) {
+    throw "kyomi-player.exe --version produced empty output"
 }
 Write-Host "    $VersionOut"
-Write-Host "==> kyomi-player staged cleanly at $StageDir"
+
+$psiWarm = [System.Diagnostics.ProcessStartInfo]::new($StagedExe, '--warmup')
+$psiWarm.UseShellExecute = $false
+$pWarm = [System.Diagnostics.Process]::Start($psiWarm)
+if (-not $pWarm.WaitForExit(20000)) {
+    $pWarm.Kill()
+    throw "kyomi-player.exe --warmup timed out (possible missing DLL)"
+}
+if ($pWarm.ExitCode -ne 0) {
+    throw "kyomi-player.exe --warmup exited with code $($pWarm.ExitCode)"
+}
+$StagedDlls = Get-ChildItem $StageDir -Filter '*.dll'
+$StagedAll  = Get-ChildItem $StageDir -Recurse -File
+Write-Host ("==> kyomi-player staged cleanly at {0} ({1} root DLLs, {2} total files, {3:N1} MB, staticMpv={4})" -f `
+    $StageDir, $StagedDlls.Count, $StagedAll.Count, (($StagedAll | Measure-Object Length -Sum).Sum / 1MB), $UsingStaticMpv)

@@ -25,6 +25,7 @@
 #include <QVariantList>
 
 #ifdef MEMENTO_MECAB_SUPPORT
+#include <memory>
 #include <mecab.h>
 #endif // MEMENTO_MECAB_SUPPORT
 
@@ -126,7 +127,7 @@ private:
     /* The settings object to track for changes */
     Settings *m_settings{nullptr};
 
-    /* The object used for interacting with MeCab */
-    std::unique_ptr<MeCab::Tagger> m_tagger{nullptr};
+    /* Shared process-wide MeCab tagger (lazily initialized on first subtitle cue) */
+    std::shared_ptr<MeCab::Tagger> m_tagger;
 #endif // MEMENTO_MECAB_SUPPORT
 };

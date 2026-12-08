@@ -20,12 +20,15 @@
 
 #pragma once
 
+#include <QMetaObject>
 #include <QObject>
 #include <QQuickRhiItem>
 
 #include <memory>
 
 #include <mpv/render.h>
+
+class QQuickWindow;
 
 /**
  * @brief Renders mpv directly into Qt's D3D11 texture on the render thread.
@@ -109,6 +112,11 @@ private:
 
     /* Borrowed Qt D3D11 device used to detect device changes. */
     void *m_device{nullptr};
+
+    /* Window whose swapchain present timing is reported back to libmpv. */
+    QQuickWindow *m_window{nullptr};
+    QMetaObject::Connection m_frameSwappedConn;
+    bool m_needsSwapReport{false};
 
     /* Stops retries and repeated diagnostics after a rendering failure. */
     bool m_failed{false};

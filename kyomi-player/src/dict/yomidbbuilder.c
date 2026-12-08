@@ -2096,6 +2096,7 @@ int yomi_prepare_db(const char *db_file, sqlite3 **db)
         ret = YOMI_ERR_DB;
         goto cleanup;
     }
+    sqlite3_busy_timeout(db_loc, 5000);
 
     /* Make sure the database is setup */
     if ((prepare_code = prepare_db(db_loc)))

@@ -33,31 +33,56 @@
 
 AudioPlayer::AudioPlayer(QObject *parent) : QObject(parent)
 {
-    m_mpv = ::mpv_create();
-    if (!m_mpv)
-    {
-        qCritical("AudioPlayer: Could not create mpv context");
-        QCoreApplication::exit(-1);
-    }
-
-    ::mpv_set_option_string(m_mpv, "config",         "no");
-    ::mpv_set_option_string(m_mpv, "terminal",       "no");
-    ::mpv_set_option_string(m_mpv, "force-window",   "no");
-    ::mpv_set_option_string(m_mpv, "input-terminal", "no");
-    ::mpv_set_option_string(m_mpv, "cover-art-auto", "no");
-    ::mpv_set_option_string(m_mpv, "vid",            "no");
-
-    if (::mpv_initialize(m_mpv) < 0)
-    {
-        qCritical("AudioPlayer: Failed to initialize mpv context");
-        QCoreApplication::exit(-1);
-    }
+    /* Defer mpv creation until dictionary audio is actually played. */
 }
 
 AudioPlayer::~AudioPlayer()
 {
-    ::mpv_terminate_destroy(m_mpv);
+    if (m_mpv != nullptr)
+    {
+        ::mpv_terminate_destroy(m_mpv);
+        m_mpv = nullptr;
+    }
     clearFiles();
+}
+
+bool AudioPlayer::ensureMpv()
+{
+    QMutexLocker lock{&m_mpvMutex};
+    if (m_mpv != nullptr)
+    {
+        return true;
+    }
+
+    mpv_handle *mpv = ::mpv_create();
+    if (!mpv)
+    {
+        qWarning("AudioPlayer: Could not create mpv context");
+        return false;
+    }
+
+    ::mpv_set_option_string(mpv, "config",                 "no");
+    ::mpv_set_option_string(mpv, "terminal",               "no");
+    ::mpv_set_option_string(mpv, "force-window",           "no");
+    ::mpv_set_option_string(mpv, "input-terminal",         "no");
+    ::mpv_set_option_string(mpv, "input-default-bindings", "no");
+    ::mpv_set_option_string(mpv, "cover-art-auto",         "no");
+    ::mpv_set_option_string(mpv, "vid",                    "no");
+    ::mpv_set_option_string(mpv, "osc",                    "no");
+    ::mpv_set_option_string(mpv, "ytdl",                   "no");
+    ::mpv_set_option_string(mpv, "load-scripts",           "no");
+    ::mpv_set_option_string(mpv, "load-stats-overlay",     "no");
+    ::mpv_set_option_string(mpv, "load-osd-console",       "no");
+
+    if (::mpv_initialize(mpv) < 0)
+    {
+        qWarning("AudioPlayer: Failed to initialize mpv context");
+        ::mpv_terminate_destroy(mpv);
+        return false;
+    }
+
+    m_mpv = mpv;
+    return true;
 }
 
 void AudioPlayer::clearFiles()
@@ -78,11 +103,6 @@ QCoro::QmlTask AudioPlayer::play(QString url, QString hash)
 QCoro::Task<bool> AudioPlayer::playAsync(QString url, QString hash)
 {
     constexpr qsizetype MAX_CACHE_SIZE{10};
-
-    if (m_mpv == nullptr)
-    {
-        co_return false;
-    }
 
     {
         /* Check if the file exists */
@@ -143,7 +163,7 @@ QCoro::Task<bool> AudioPlayer::playAsync(QString url, QString hash)
 
 bool AudioPlayer::playFile(const QTemporaryFile *file)
 {
-    if (file == nullptr)
+    if (file == nullptr || !ensureMpv())
     {
         return false;
     }

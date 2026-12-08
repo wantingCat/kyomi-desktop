@@ -49,18 +49,45 @@ DatabaseManager::DatabaseManager(
         return;
     }
 
-    if (yomi_prepare_db(m_dbPath, nullptr) ||
+    bool needsPrepare = true;
+    if (QFile::exists(dbPath) &&
         sqlite3_open_v2(
             m_dbPath,
             &m_db,
             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
             nullptr
-        ) != SQLITE_OK)
+        ) == SQLITE_OK)
+    {
+        sqlite3_busy_timeout(m_db, 5000);
+        sqlite3_stmt *verStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "PRAGMA user_version;", -1, &verStmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(verStmt) == SQLITE_ROW &&
+            sqlite3_column_int(verStmt, 0) == YOMI_DB_VERSION)
+        {
+            needsPrepare = false;
+        }
+        sqlite3_finalize(verStmt);
+        if (needsPrepare)
+        {
+            sqlite3_close_v2(m_db);
+            m_db = nullptr;
+        }
+    }
+
+    if (needsPrepare &&
+        (yomi_prepare_db(m_dbPath, nullptr) ||
+         sqlite3_open_v2(
+             m_dbPath,
+             &m_db,
+             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+             nullptr
+         ) != SQLITE_OK))
     {
         m_db = nullptr;
         qCritical("Could not open dictionary database");
         return;
     }
+    sqlite3_busy_timeout(m_db, 5000);
 
     m_moraSkipChar = {
         "ぁ",
@@ -89,7 +116,11 @@ DatabaseManager::~DatabaseManager()
     QWriteLocker lock{&m_dbLock};
     clearTagCache();
     clearDictionaryCache();
-    sqlite3_close_v2(m_db);
+    if (m_db != nullptr)
+    {
+        sqlite3_close_v2(m_db);
+        m_db = nullptr;
+    }
 }
 
 /* End Constructor/Destructor */
@@ -151,6 +182,11 @@ int DatabaseManager::initCache()
     /* Empty the cache */
     clearTagCache();
     clearDictionaryCache();
+
+    if (m_db == nullptr)
+    {
+        return -1;
+    }
 
     /* Build dictionary cache */
     if (sqlite3_prepare_v2(m_db, QUERY_DICTIONARY, -1, &stmt, nullptr) != SQLITE_OK)

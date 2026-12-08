@@ -82,6 +82,12 @@ public:
     QQuickRhiItemRenderer *createRenderer() override;
 
     /**
+     * @brief Initializes the mpv core once QML construction completes, before
+     * the render thread creates the platform render context.
+     */
+    void componentComplete() override;
+
+    /**
      * @brief Gets the state object tracked by this mpv context.
      *
      * @return The state tracking this MpvPlayer. Nullptr if no state is set.
@@ -174,6 +180,11 @@ private slots:
 
 private:
     /**
+     * @brief Initializes mpv options and mpv_initialize() on the GUI thread.
+     */
+    void initializeMpvCore();
+
+    /**
      * @brief Initializes the property map with all the mpv event handlers.
      */
     void initPropertyMap();
@@ -188,7 +199,10 @@ private:
     /* Keeps the core alive until both the player and renderer release it. */
     std::shared_ptr<mpv_handle> m_mpv;
 
-    /* Prevents renderer recreation from initializing the mpv core twice. */
+    /* Tracks whether mpv_initialize() has already been called. */
+    bool m_coreInitialized{false};
+
+    /* Prevents renderer recreation from emitting initialized() twice. */
     bool m_initialized{false};
 
     /* Maps mpv properties to the appropriate event handling function */

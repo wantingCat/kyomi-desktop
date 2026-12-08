@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import Ripose.Memento
 
 MpvPlayer {
@@ -47,14 +46,39 @@ MpvPlayer {
         controlsFadeOut.start();
     }
 
+    function openFileDialog() {
+        if (!dialogsLoader.active)
+        {
+            dialogsLoader.active = true;
+        }
+        if (dialogsLoader.item)
+        {
+            dialogsLoader.item.openVideo();
+        }
+    }
+
     function openSubtitleDialog() {
-        loadSubtitleDialog.open();
+        if (!dialogsLoader.active)
+        {
+            dialogsLoader.active = true;
+        }
+        if (dialogsLoader.item)
+        {
+            dialogsLoader.item.openSubtitle();
+        }
     }
 
     function openOptions() {
-        optionsWindow.show();
-        optionsWindow.raise();
-        optionsWindow.requestActivate();
+        if (!optionsWindowLoader.active)
+        {
+            optionsWindowLoader.active = true;
+        }
+        if (optionsWindowLoader.item)
+        {
+            optionsWindowLoader.item.show();
+            optionsWindowLoader.item.raise();
+            optionsWindowLoader.item.requestActivate();
+        }
     }
 
     function mouseMoved(x, y) {
@@ -118,7 +142,7 @@ MpvPlayer {
 
     Action {
         shortcut: MementoSettings.keybinds.profile?.openFile
-        onTriggered: loadFileDialog.open()
+        onTriggered: root.openFileDialog()
     }
 
     Action {
@@ -689,30 +713,25 @@ MpvPlayer {
         }
     }
 
-    FileDialog {
-        id: loadFileDialog
-        currentFolder: Utils.getFileOpenDirectory(MementoSettings.behaviorFileOpenDirectory)
-        fileMode: FileDialog.OpenFiles
-        nameFilters: [
-            qsTr("Video Files (%1)").arg("*.webm *.mkv *.vob *.ogv *.ogg *.avi *.mov *.qt *.mp4 *.m4p *.m4v *.mpg *.mp2 *.mpeg *.mpe *.mpv"),
-            qsTr("All Files (*.*)")
-        ]
-        onAccepted: root.controller.loadFile(selectedFiles)
+    Loader {
+        id: dialogsLoader
+        active: false
+        source: Qt.resolvedUrl("PlayerDialogs.qml")
+
+        Connections {
+            target: dialogsLoader.item
+            function onFilesSelected(files) {
+                root.controller.loadFile(files);
+            }
+            function onSubtitleSelected(file) {
+                root.controller.loadSubtitle(file);
+            }
+        }
     }
 
-    FileDialog {
-        id: loadSubtitleDialog
-        currentFolder: Utils.getFileOpenDirectory(MementoSettings.behaviorFileOpenDirectory)
-        fileMode: FileDialog.OpenFile
-        nameFilters: [
-            qsTr("Subtitle Files (%1)").arg("*.ass *.idx *.lrc *.mks *.pgs *.rt *.scc *.smi *.srt *.ssa *.sub *.sup *.utf-8 *.utf *.utf8 *.vtt"),
-            qsTr("All Files (*.*)")
-        ]
-        title: qsTr("Select Subtitle File")
-        onAccepted: root.controller.loadSubtitle(selectedFile)
-    }
-
-    OptionsWindow {
-        id: optionsWindow
+    Loader {
+        id: optionsWindowLoader
+        active: false
+        source: Qt.resolvedUrl("../options/OptionsWindow.qml")
     }
 }

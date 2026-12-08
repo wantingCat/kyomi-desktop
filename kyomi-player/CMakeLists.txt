@@ -160,12 +160,14 @@ set(
 	GuiPrivate
 	LinguistTools
 	Network
-	OpenGL
 	Qml
 	Quick
 	QuickControls2
 	Svg
 )
+if(NOT WIN32)
+	list(APPEND MEMENTO_QT_COMPONENTS OpenGL)
+endif()
 if(APPLE)
 	list(APPEND MEMENTO_QT_COMPONENTS ShaderTools)
 endif()

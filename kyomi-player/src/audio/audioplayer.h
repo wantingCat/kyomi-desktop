@@ -75,6 +75,13 @@ public:
 
 private:
     /**
+     * Lazily creates and initializes the audio-only mpv instance on first use.
+     * @return true if m_mpv is ready, false on error.
+     */
+    [[nodiscard]]
+    bool ensureMpv();
+
+    /**
      * Plays a file in mpv.
      * @param file The file for mpv to play.
      * @return true if it was played, false on error.
@@ -85,8 +92,9 @@ private:
     /* The network access manager used for fetching audio files */
     QNetworkAccessManager m_manager{this};
 
-    /* The mpv context. Used for playing audio */
+    /* The mpv context. Lazily created on first pronunciation playback. */
     mpv_handle *m_mpv{nullptr};
+    QMutex m_mpvMutex;
 
     /* Mutex that prevents the file cache from being modified concurrently */
     QMutex m_fileMutex;

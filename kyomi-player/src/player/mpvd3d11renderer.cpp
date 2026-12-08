@@ -23,6 +23,7 @@
 #include <utility>
 
 #include <QDebug>
+#include <QQuickWindow>
 #include <QThread>
 #include <rhi/qrhi_platform.h>
 #include <rhi/qrhi.h>
@@ -41,6 +42,12 @@ MpvD3D11Renderer::MpvD3D11Renderer(std::shared_ptr<mpv_handle> mpv) :
 
 MpvD3D11Renderer::~MpvD3D11Renderer()
 {
+    if (m_frameSwappedConn)
+    {
+        QObject::disconnect(m_frameSwappedConn);
+        m_frameSwappedConn = {};
+    }
+    m_window = nullptr;
     destroyRenderContext();
 }
 
@@ -82,6 +89,7 @@ void MpvD3D11Renderer::createRenderContext()
 void MpvD3D11Renderer::destroyRenderContext()
 {
     Q_ASSERT(QThread::currentThread() == thread());
+    m_needsSwapReport = false;
     if (m_renderContext == nullptr)
     {
         return;
@@ -119,9 +127,35 @@ void MpvD3D11Renderer::initialize([[maybe_unused]] QRhiCommandBuffer *cb)
     }
 }
 
-void MpvD3D11Renderer::synchronize([[maybe_unused]] QQuickRhiItem *item)
+void MpvD3D11Renderer::synchronize(QQuickRhiItem *item)
 {
-
+    QQuickWindow *win = item ? item->window() : nullptr;
+    if (m_window != win)
+    {
+        if (m_frameSwappedConn)
+        {
+            QObject::disconnect(m_frameSwappedConn);
+            m_frameSwappedConn = {};
+        }
+        m_window = win;
+        if (m_window)
+        {
+            m_frameSwappedConn = QObject::connect(
+                m_window,
+                &QQuickWindow::frameSwapped,
+                this,
+                [this]()
+                {
+                    if (m_renderContext && m_needsSwapReport)
+                    {
+                        m_needsSwapReport = false;
+                        ::mpv_render_context_report_swap(m_renderContext);
+                    }
+                },
+                Qt::DirectConnection
+            );
+        }
+    }
 }
 
 void MpvD3D11Renderer::render(QRhiCommandBuffer *cb)
@@ -162,6 +196,7 @@ void MpvD3D11Renderer::render(QRhiCommandBuffer *cb)
             }
             if (m_renderContext)
             {
+                ::mpv_render_context_update(m_renderContext);
                 const auto texture = colorTexture()->nativeTexture();
                 mpv_d3d11_fbo fbo{
                     reinterpret_cast<void *>(texture.object)
@@ -185,6 +220,10 @@ void MpvD3D11Renderer::render(QRhiCommandBuffer *cb)
                         ::mpv_error_string(error)
                     );
                     m_failed = true;
+                }
+                else
+                {
+                    m_needsSwapReport = true;
                 }
             }
 

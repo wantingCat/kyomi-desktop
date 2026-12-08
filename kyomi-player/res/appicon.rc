@@ -2,5 +2,6 @@
 #define APPICON_RC
 
 MAINICON ICON "memento.ico"
+1 24 "kyomi-player.manifest"
 
 #endif // APPICON_RC

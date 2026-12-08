@@ -51,6 +51,7 @@ qt_add_qml_module(
         qml/controls/ManualSearchPage.qml
         qml/controls/Player.qml
         qml/controls/PlayerControls.qml
+        qml/controls/PlayerDialogs.qml
         qml/controls/PlayerSlider.qml
         qml/controls/PlayerThumbnail.qml
         qml/controls/SearchableText.qml
@@ -77,7 +78,6 @@ qt_add_qml_module(
         qml/definition/TermEntry.qml
         qml/definition/TermGlossary.qml
         qml/definition/TermPitch.qml
-        qml/dialogs/UpdateDialog.qml
         qml/Main.qml
         qml/objects/CursorTimer.qml
         qml/objects/FullscreenController.qml
@@ -92,7 +92,6 @@ qt_add_qml_module(
         qml/options/SearchPage.qml
         qml/util/MementoPalette.qml
         qml/util/Utils.qml
-        qml/windows/AboutWindow.qml
 )
 target_compile_features(memento PRIVATE cxx_std_20)
 target_include_directories(memento PRIVATE ${MEMENTO_INCLUDE_DIRS})

@@ -38,10 +38,14 @@
 #include <QDir>
 #include <QLocale>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStyleHints>
 #include <QTranslator>
+#include <QUrl>
+
+#include <mpv/client.h>
 
 #ifdef MEMENTO_SYSTEM_QCORO
 #include <QCoroQml>
@@ -106,6 +110,20 @@ static inline bool showVersionMessage(int argc, char **argv)
     {
         if (std::strcmp(argv[i], "-v") == 0 ||
             std::strcmp(argv[i], "--version") == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]]
+static inline bool isWarmupMode(int argc, char **argv)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--warmup") == 0 ||
+            std::strcmp(argv[i], "--kyomi-warmup") == 0)
         {
             return true;
         }
@@ -239,12 +257,6 @@ static void registerQmlTypes(Context &context)
         MEMENTO_URI, 1, 0, "MpvController",
         "MpvController cannot be created directly from QML. "
             "Create an MpvPlayer instead."
-    );
-    qmlRegisterType<MpvAudioClipArgs>(
-        MEMENTO_URI, 1, 0, "mpvAudioClipArgs"
-    );
-    qmlRegisterType<MpvVideoClipArgs>(
-        MEMENTO_URI, 1, 0, "mpvVideoClipArgs"
     );
 
     /* Setting Types */
@@ -506,7 +518,35 @@ int main(int argc, char *argv[])
             "Kyomi options:\n"
             "  --kyomi-rpc=<pipe|sock>     Connect to Kyomi Desktop Immersion RPC\n"
             "  --kyomi-dict-dir=<dir>      Auto-import shared Yomitan .zip archives\n"
+            "  --warmup                    Prime OS/AV DLL caches and exit immediately\n"
             "  --version, -v               Print version and exit\n"
+        );
+        return 0;
+    }
+
+    if (isWarmupMode(argc, argv))
+    {
+        /* Prime static-import DLLs, QPA platform plugin, and QML style plugin
+         * in Windows' page cache and Defender scan cache, then exit with 0 idle RAM. */
+        (void)::mpv_client_api_version();
+        QCoreApplication::setOrganizationName("kyomi");
+        QCoreApplication::setOrganizationDomain("kyomi.local");
+        QCoreApplication::setApplicationName("kyomi-player");
+        QGuiApplication app(argc, argv);
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+        if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
+        {
+            QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
+        }
+#endif
+        QQmlEngine engine;
+#if defined(Q_OS_WIN)
+        engine.addImportPath(QCoreApplication::applicationDirPath() + "/qml");
+#endif
+        QQmlComponent probe(&engine);
+        probe.setData(
+            "import QtQuick\nimport QtQuick.Controls\nItem {}\n",
+            QUrl(QStringLiteral("kyomi-warmup.qml"))
         );
         return 0;
     }

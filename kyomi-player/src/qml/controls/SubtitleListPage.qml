@@ -6,7 +6,7 @@ import Ripose.Memento
 Page {
     id: root
 
-    required property MpvPlayer player
+    property MpvPlayer player: null
 
     property color backgroundColor: MementoSettings.interfaceSubtitleListBackgroundColor
     property color textColor: MementoSettings.interfaceSubtitleListTextColor

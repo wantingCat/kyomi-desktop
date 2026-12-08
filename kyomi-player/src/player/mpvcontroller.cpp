@@ -30,7 +30,49 @@
 #include <QTemporaryFile>
 
 #include "player/mpvplayer.h"
-#include "util/directoryutils.h"
+
+namespace
+{
+
+QString normalizeWinLongPath(const QString &input)
+{
+#if defined(Q_OS_WIN)
+    if (input.size() >= 240 &&
+        !input.startsWith(QLatin1String("\\\\?\\")) &&
+        !input.startsWith(QLatin1String("\\\\")) &&
+        !input.contains(QLatin1String("://")) &&
+        input.size() >= 3 &&
+        input[1] == QLatin1Char(':') &&
+        (input[2] == QLatin1Char('\\') || input[2] == QLatin1Char('/')))
+    {
+        QString native = input;
+        native.replace(QLatin1Char('/'), QLatin1Char('\\'));
+        return QStringLiteral("\\\\?\\") + native;
+    }
+#endif
+    return input;
+}
+
+bool isGlobalOnlyOption(const QString &optName)
+{
+    static const QSet<QString> globalOpts{
+        QStringLiteral("input-ipc-server"),
+        QStringLiteral("log-file"),
+        QStringLiteral("msg-level"),
+        QStringLiteral("config-dir"),
+        QStringLiteral("input-conf"),
+        QStringLiteral("force-window"),
+        QStringLiteral("profile"),
+        QStringLiteral("hwdec"),
+        QStringLiteral("keep-open"),
+        QStringLiteral("idle"),
+        QStringLiteral("fs"),
+        QStringLiteral("fullscreen"),
+    };
+    return globalOpts.contains(optName);
+}
+
+} // namespace
 
 MpvController::MpvController(MpvPlayer *parent) : QObject(parent)
 {
@@ -93,7 +135,7 @@ bool MpvController::loadFile(
         return loadSubtitle(file);
     }
 
-    QByteArray path = file.toUtf8();
+    QByteArray path = normalizeWinLongPath(file).toUtf8();
     QByteArray opts = options.join(',').toUtf8();
     char *argOpts = opts.isEmpty() ? nullptr : opts.data();
 
@@ -174,7 +216,7 @@ bool MpvController::loadSubtitle(const QString &file)
         return false;
     }
 
-    QByteArray path = file.toUtf8();
+    QByteArray path = normalizeWinLongPath(file).toUtf8();
     const char *args[]{
         "sub-add",
         path,
@@ -205,6 +247,21 @@ void MpvController::seek(double time)
     if (::mpv_command_async(handle(), 0, args) < 0)
     {
         qWarning("Seeking failed");
+    }
+}
+
+void MpvController::seekKeyframe(double time)
+{
+    QByteArray timestr = QString::number(time).toUtf8();
+    const char *args[]{
+        "seek",
+        timestr,
+        "absolute+keyframes",
+        NULL
+    };
+    if (::mpv_command_async(handle(), 0, args) < 0)
+    {
+        qWarning("Keyframe seeking failed");
     }
 }
 
@@ -708,82 +765,6 @@ QImage MpvController::screenshotRaw(bool subtitles)
     return image;
 }
 
-QString MpvController::tempAudioClip(const MpvAudioClipArgs &args)
-{
-    int64_t aid = player()->state()->aid();
-    if (aid == -1)
-    {
-        return {};
-    }
-
-    QByteArray argString = QString("start=%1,end=%2,aid=%3")
-        .arg(args.start, 0, 'f', 3)
-        .arg(args.end, 0, 'f', 3)
-        .arg(aid)
-        .toUtf8();
-
-    QList<QPair<QByteArray, QByteArray>> options = {
-        {"vid", "no"},
-        {"aid", "yes"},
-        {"sid", "no"},
-        {"secondary-sid", "no"},
-    };
-    if (args.normalize)
-    {
-        QByteArray audioFilter;
-        audioFilter = "loudnorm=I=";
-        audioFilter += QByteArray::number(args.db, 'f', 1);
-        options.emplaceBack("af", std::move(audioFilter));
-    }
-
-    return encodeFile(argString, options, args.extension);
-}
-
-QString MpvController::tempVideoClip(const MpvVideoClipArgs &args)
-{
-    constexpr const char *FILE_EXTENSION = ".mp4";
-
-    QByteArray input = player()->state()->path().toUtf8();
-    QByteArray argString = QString("ovc=libx264,oac=aac,start=%1,end=%2")
-        .arg(args.start, 0, 'f', 3)
-        .arg(args.end, 0, 'f', 3)
-        .toUtf8();
-    if (args.audio)
-    {
-        int64_t aid = player()->state()->aid();
-        if (aid == -1)
-        {
-            return {};
-        }
-        argString += QString(",aid=%1").arg(aid).toUtf8();
-    }
-    if (args.subtitles)
-    {
-        int64_t sid = player()->state()->sid();
-        if (sid == -1)
-        {
-            return {};
-        }
-        argString += QString(",sid=%1").arg(sid).toUtf8();
-    }
-
-    QList<QPair<QByteArray, QByteArray>> options = {
-        {"vid", "yes"},
-        {"aid", args.audio ? "yes" : "no"},
-        {"sid", args.subtitles ? "yes" : "no"},
-        {"secondary-sid", "no"},
-    };
-    if (args.normalize)
-    {
-        options.emplaceBack(
-            "af",
-            QString("loudnorm=I=%1").arg(args.db, 'f', 1).toUtf8()
-        );
-    }
-
-    return encodeFile(argString, options, FILE_EXTENSION);
-}
-
 /* End Public Functions */
 /* Begin Private Functions */
 
@@ -832,8 +813,22 @@ qsizetype MpvController::buildArgsTree(
         return -1;
     }
 
+    bool afterDoubleDash = false;
     while (i < args.size())
     {
+        if (!afterDoubleDash && args[i] == "--")
+        {
+            afterDoubleDash = true;
+            ++i;
+            continue;
+        }
+        if (afterDoubleDash)
+        {
+            parent.files.emplaceBack(args[i]);
+            ++i;
+            continue;
+        }
+
         if (args[i] == "--}")
         {
             return i;
@@ -857,7 +852,21 @@ qsizetype MpvController::buildArgsTree(
         }
         else if (args[i].startsWith("--"))
         {
-            parent.options.emplaceBack(quoteArg(args[i].mid(2)));
+            QString opt = args[i].mid(2);
+            const qsizetype eqIdx = opt.indexOf(QLatin1Char('='));
+            const QString optName = eqIdx >= 0 ? opt.first(eqIdx) : opt;
+            if (!isGlobalOnlyOption(optName))
+            {
+                if (eqIdx >= 0 &&
+                    (optName == QLatin1String("sub-file") ||
+                     optName == QLatin1String("sub-files") ||
+                     optName == QLatin1String("sub-files-append")))
+                {
+                    const QString val = normalizeWinLongPath(opt.mid(eqIdx + 1));
+                    opt = optName + QLatin1Char('=') + val;
+                }
+                parent.options.emplaceBack(quoteArg(opt));
+            }
         }
         else
         {
@@ -960,114 +969,6 @@ bool MpvController::sendMouseKey(const QByteArray &key, bool pressed)
         return false;
     }
     return true;
-}
-
-QString MpvController::encodeFile(
-    const QByteArray &argString,
-    const QList<QPair<QByteArray, QByteArray>> &options,
-    const QString &fileExtension)
-{
-    /* Create a valid temporary file name */
-    QTemporaryFile file;
-    if (!file.open())
-    {
-        return {};
-    }
-    QByteArray filename = (file.fileName() + fileExtension).toUtf8();
-    file.close();
-
-    QByteArray input = player()->state()->path().toUtf8();
-    const char *argOpts = argString.isEmpty() ? NULL : argString.data();
-
-    bool isApi23 = mpv_client_api_version() >= MPV_MAKE_VERSION(2, 3);
-    const char *args[] = {
-        "loadfile",
-        input,
-        "replace",
-        isApi23 ? "0"     : argOpts,
-        isApi23 ? argOpts : NULL,
-        NULL
-    };
-
-    char *script_opts = NULL;
-    mpv_event *event = NULL;
-    mpv_handle *enc_h = mpv_create();
-    if (enc_h == NULL)
-    {
-        qWarning("Error creating encoder handle");
-        filename = "";
-        goto cleanup;
-    }
-
-    for (const auto &[k, v] : options)
-    {
-        ::mpv_set_option_string(enc_h, k, v);
-    }
-    ::mpv_set_option_string(enc_h, "cover-art-auto", "no");
-    ::mpv_set_option_string(enc_h, "keep-open", "no");
-    ::mpv_set_option_string(enc_h, "ytdl", "yes");
-    ::mpv_set_option_string(enc_h, "config", "no");
-    ::mpv_set_option_string(enc_h, "o", filename);
-
-    /* This guarantees the correct version of youtube-dl is used. */
-    script_opts = ::mpv_get_property_string(handle(), "script-opts");
-    if (script_opts && QByteArray(script_opts).contains("ytdl_hook-ytdl_path="))
-    {
-        ::mpv_set_option_string(enc_h, "script-opts", script_opts);
-    }
-#if MEMENTO_BUNDLE
-    else
-    {
-        QByteArray ytdlPath = "ytdl_hook-ytdl_path=";
-        char *config_dir = ::mpv_get_property_string(handle(), "config-dir");
-        if (config_dir)
-        {
-            ytdlPath += config_dir;
-            ytdlPath += '/';
-        }
-        else
-        {
-            ytdlPath += DirectoryUtils::getConfigDir().toUtf8();
-        }
-        ::mpv_free(config_dir);
-        ytdlPath += "youtube-dl";
-        ::mpv_set_option_string(enc_h, "script-opts", ytdlPath);
-    }
-#endif // MEMENTO_BUNDLE
-    ::mpv_free(script_opts);
-
-    if (::mpv_initialize(enc_h) < 0)
-    {
-        qWarning("Could not initialize encoder");
-        filename = "";
-        goto cleanup;
-    }
-
-    if (::mpv_command(enc_h, args) < 0)
-    {
-        qWarning("Could not encode file");
-        filename = "";
-        goto cleanup;
-    }
-
-    do
-    {
-        event = ::mpv_wait_event(enc_h, 100);
-        if (event->event_id == MPV_EVENT_NONE ||
-            event->event_id == MPV_EVENT_QUEUE_OVERFLOW)
-        {
-            qWarning()
-                << QString("mpv returned a bad event: %1").arg(event->event_id);
-            filename = "";
-            goto cleanup;
-        }
-    }
-    while (event->event_id != MPV_EVENT_END_FILE);
-
-cleanup:
-    ::mpv_destroy(enc_h);
-
-    return filename;
 }
 
 const mpv_node *MpvController::mapValue(const mpv_node &node, const char *key)

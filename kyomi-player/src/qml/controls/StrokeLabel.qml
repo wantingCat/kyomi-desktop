@@ -60,10 +60,8 @@ Item {
                 Shape {
                     id: strokeShape
                     anchors.centerIn: parent
+                    preferredRendererType: Shape.CurveRenderer
                     antialiasing: true
-                    layer.enabled: true
-                    layer.samples: 8
-                    layer.smooth: true
 
                     ShapePath {
                         strokeWidth: root.strokeSize
@@ -86,10 +84,8 @@ Item {
                 Shape {
                     id: textShape
                     anchors.centerIn: strokeShape
+                    preferredRendererType: Shape.CurveRenderer
                     antialiasing: true
-                    layer.enabled: true
-                    layer.samples: 8
-                    layer.smooth: true
 
                     ShapePath {
                         strokeWidth: 0

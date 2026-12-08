@@ -16,10 +16,35 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.2",
+    title: "Faster & Lighter Kyomi Player, Zero-Stutter Playback, Long-Path Japanese Subs & In-App Auto-Updates",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Major overhaul of the bundled Kyomi Player: 68% fewer DLLs via static libmpv, 2.5×–3.5× faster launch with lazy UI and 0-RAM cache warmup, silky-smooth D3D11/furigana rendering, Windows long-path subtitle auto-loading, and signed in-app auto-updates.",
+    items: [
+      {
+        type: "improvement",
+        text: "Slimmer & Much Faster Kyomi Player: replaced ~148 MSYS2 FFmpeg/encoder DLLs with a single static libmpv-2.dll (188 → 61 DLLs, −70 MB), lazy-loaded Player Options, File Dialogs, Manual Search, Transcript, AudioPlayer, and shared MeCab IPAdic, and added a 0-RAM background DLL warmup (--warmup) with automatic retry on launch hiccups.",
+      },
+      {
+        type: "fix",
+        text: "Zero-Stutter Playback & GPU-Accelerated Furigana: switched subtitle/furigana text rendering from 8× MSAA offscreen FBOs to Qt 6 GPU CurveRenderer, wired frame-accurate D3D11 swap pacing, migrated default mpv.conf off heavy profile=high-quality, and lazy-loaded seekbar hover thumbnails.",
+      },
+      {
+        type: "fix",
+        text: "Windows Long-Path Japanese Subtitles: added a PerMonitorV2 + longPathAware Win32 manifest, automatic \\\\?\\ extended-path normalization, fuzzy sidecar discovery, and fixed CLI --/--sub-file parsing so deeply nested Japanese .srt/.ass tracks always auto-load and appear in the player subtitle picker.",
+      },
+      {
+        type: "new",
+        text: "Signed In-App Auto-Updates: GitHub Releases now sign the Windows installer and publish latest.json so Kyomi Desktop automatically notifies and updates in-place.",
+      },
+    ],
+  },
+  {
     version: "1.0.1",
     title: "Multi-Season Batch Downloads, Per-Episode Progress & Smooth Upgrades",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Accurate live download tracking and franchise mapping for multi-season batch packs, per-episode progress indicators, and cleaner Windows installer upgrades.",
     items: [

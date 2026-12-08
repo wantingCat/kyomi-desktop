@@ -34,68 +34,6 @@
 class MpvPlayer;
 
 /**
- * @brief Arguments for tempAudioClip.
- */
-struct MpvAudioClipArgs
-{
-    Q_GADGET
-    Q_PROPERTY(double start MEMBER start)
-    Q_PROPERTY(double end MEMBER end)
-    Q_PROPERTY(bool normalize MEMBER normalize)
-    Q_PROPERTY(double db MEMBER db)
-    Q_PROPERTY(QString extension MEMBER extension)
-
-public:
-    /* The start time of the clip */
-    double start = 0.0;
-
-    /* The end time of the clip */
-    double end = 0.0;
-
-    /* True to normalize audio, false otherwise */
-    bool normalize = false;
-
-    /* The decibels to normalize to */
-    double db = -20.0;
-
-    /* The file extension to write to */
-    QString extension = ".aac";
-};
-
-/**
- * @brief Arguments for tempVideoClip.
- */
-struct MpvVideoClipArgs
-{
-    Q_GADGET
-    Q_PROPERTY(double start MEMBER start)
-    Q_PROPERTY(double end MEMBER end)
-    Q_PROPERTY(bool audio MEMBER audio)
-    Q_PROPERTY(bool subtitles MEMBER subtitles)
-    Q_PROPERTY(bool normalize MEMBER normalize)
-    Q_PROPERTY(double db MEMBER db)
-
-public:
-    /* The start time of the clip */
-    double start = 0.0;
-
-    /* The end time of the clip */
-    double end = 0.0;
-
-    /* True to include audio in the clip, false otherwise */
-    bool audio = true;
-
-    /* True to include subtitles, false otherwise */
-    bool subtitles = true;
-
-    /* True to normalize audio, false otherwise */
-    bool normalize = false;
-
-    /* The decibels to normalize to */
-    double db = -20.0;
-};
-
-/**
  * @brief Issue commands to an mpv instance.
  */
 class MpvController : public QObject
@@ -170,6 +108,13 @@ public:
      * @param time The time in seconds.
      */
     Q_INVOKABLE void seek(double time);
+
+    /**
+     * @brief Fast keyframe-only seek (used by preview thumbnails to avoid decode stalls).
+     *
+     * @param time The time in seconds.
+     */
+    Q_INVOKABLE void seekKeyframe(double time);
 
     /**
      * @brief Pauses playback.
@@ -351,25 +296,6 @@ public:
     [[nodiscard]]
     QImage screenshotRaw(bool subtitles);
 
-    /**
-     * @brief Create an audio clip given a start and end time in the temporary
-     * directory.
-     *
-     * @param args The arguments to use to make the audio clip.
-     * @return Path to the file.
-     */
-    [[nodiscard]]
-    Q_INVOKABLE QString tempAudioClip(const MpvAudioClipArgs &args);
-
-    /**
-     * @brief Create an H264 video clip in the temporary directory.
-     *
-     * @param args The arguments that specify how the video should be cut.
-     * @return Path to the file.
-     */
-    [[nodiscard]]
-    Q_INVOKABLE QString tempVideoClip(const MpvVideoClipArgs &args);
-
 signals:
     /**
      * @brief Emitted when the player being controlled changes.
@@ -479,20 +405,6 @@ private:
      * @return true if the command was queued, false otherwise.
      */
     bool sendMouseKey(const QByteArray &key, bool pressed);
-
-    /**
-     * @brief Create an mpv instance for encoding.
-     *
-     * @param argString The argument string to pass during loadfile.
-     * @param options The options to start the mpv handle with.
-     * @param fileExtension The file extension of the output file.
-     * @return The path to the file, empty string on failure.
-     */
-    [[nodiscard]]
-    QString encodeFile(
-        const QByteArray &argString,
-        const QList<QPair<QByteArray, QByteArray>> &options,
-        const QString &fileExtension);
 
     /**
      * @brief Get a node value from an mpv_node map.

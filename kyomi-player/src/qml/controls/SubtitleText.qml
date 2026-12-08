@@ -23,6 +23,25 @@ Item {
 
     readonly property int margin: Math.ceil(root.strokeSize / 2.0)
 
+    readonly property var sortedTrackedForms: {
+        const src = KyomiBridge.trackedForms;
+        if (!src || src.length === 0)
+        {
+            return [];
+        }
+        let sorted = [];
+        for (let i = 0; i < src.length; ++i)
+        {
+            const f = src[i];
+            if (f && f.length > 0)
+            {
+                sorted.push(f);
+            }
+        }
+        sorted.sort(function(a, b) { return b.length - a.length; });
+        return sorted;
+    }
+
     signal clicked()
     signal doubleClicked()
     signal middleClicked()
@@ -88,25 +107,11 @@ Item {
      * KyomiBridge.trackedForms so tracked vocabulary gets a subtle #A78BFA
      * underline while watching.
      */
-    function findTrackedRanges(lineText, trackedForms) {
-        if (!lineText || !trackedForms || trackedForms.length === 0)
+    function findTrackedRanges(lineText, sorted) {
+        if (!lineText || !sorted || sorted.length === 0)
         {
             return [];
         }
-        let sorted = [];
-        for (let i = 0; i < trackedForms.length; ++i)
-        {
-            const f = trackedForms[i];
-            if (f && f.length > 0)
-            {
-                sorted.push(f);
-            }
-        }
-        if (sorted.length === 0)
-        {
-            return [];
-        }
-        sorted.sort(function(a, b) { return b.length - a.length; });
 
         let ranges = [];
         let pos = 0;
@@ -265,10 +270,8 @@ Item {
                                 id: furiganaStrokeShape
                                 anchors.horizontalCenter: parent.horizontalCenter
                                 anchors.bottom: parent.bottom
+                                preferredRendererType: Shape.CurveRenderer
                                 antialiasing: true
-                                layer.enabled: true
-                                layer.samples: 8
-                                layer.smooth: true
 
                                 ShapePath {
                                     strokeWidth: root.strokeSize
@@ -290,10 +293,8 @@ Item {
                             Shape {
                                 id: textFuriganaShape
                                 anchors.centerIn: furiganaStrokeShape
+                                preferredRendererType: Shape.CurveRenderer
                                 antialiasing: true
-                                layer.enabled: true
-                                layer.samples: 8
-                                layer.smooth: true
 
                                 ShapePath {
                                     strokeWidth: 0
@@ -316,10 +317,8 @@ Item {
                     id: strokeShape
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.bottom
+                    preferredRendererType: Shape.CurveRenderer
                     antialiasing: true
-                    layer.enabled: true
-                    layer.samples: 8
-                    layer.smooth: true
 
                     ShapePath {
                         strokeWidth: root.strokeSize
@@ -375,7 +374,7 @@ Item {
 
                 /* Subtle Tokyo Night #A78BFA underline beneath tracked vocabulary */
                 Repeater {
-                    model: root.findTrackedRanges(delegateRect.text, KyomiBridge.trackedForms)
+                    model: root.findTrackedRanges(delegateRect.text, root.sortedTrackedForms)
                     delegate: Rectangle {
                         required property var modelData
                         anchors.bottom: textShape.bottom
@@ -407,10 +406,8 @@ Item {
                 Shape {
                     id: textShape
                     anchors.centerIn: strokeShape
+                    preferredRendererType: Shape.CurveRenderer
                     antialiasing: true
-                    layer.enabled: true
-                    layer.samples: 8
-                    layer.smooth: true
 
                     ShapePath {
                         strokeWidth: 0

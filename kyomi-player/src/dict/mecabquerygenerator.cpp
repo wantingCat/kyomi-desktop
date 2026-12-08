@@ -22,6 +22,7 @@
 
 #include <QDebug>
 #include <QDir>
+#include <QFile>
 #include <QtGlobal>
 
 #include "util/utils.h"
@@ -30,11 +31,21 @@
 
 MeCabQueryGenerator::MeCabQueryGenerator()
 {
-    m_tagger = MeCabUtils::makeTagger();
-    if (m_tagger == nullptr)
-    {
-        qWarning("Could not create MeCab::Tagger: %s", MeCab::getTaggerError());
-    }
+    /* Defer loading IPAdic until the first dictionary lookup so startup stays fast. */
+    const QString dicrc = DirectoryUtils::getMecabDictionary() + QStringLiteral("ipadic/dicrc");
+    m_available = QFile::exists(dicrc);
+}
+
+std::shared_ptr<MeCab::Tagger> MeCabQueryGenerator::ensureTagger() const
+{
+    std::call_once(m_initOnce, [this]() {
+        m_tagger = MeCabUtils::sharedTagger();
+        if (m_tagger == nullptr)
+        {
+            qWarning("Could not create MeCab::Tagger: %s", MeCab::getTaggerError());
+        }
+    });
+    return m_tagger;
 }
 
 /* End Constructor */
@@ -48,10 +59,16 @@ std::vector<SearchQuery> MeCabQueryGenerator::generateQueries(
         return {};
     }
 
+    auto tagger = ensureTagger();
+    if (!tagger)
+    {
+        return {};
+    }
+
     std::unique_ptr<MeCab::Lattice> lattice(MeCab::createLattice());
     QByteArray textArr = text.toUtf8();
     lattice->set_sentence(textArr);
-    if (!m_tagger->parse(lattice.get()))
+    if (!tagger->parse(lattice.get()))
     {
         qWarning("Cannot access MeCab: %s", MeCab::getLastError());
         return {};

@@ -23,6 +23,7 @@
 #include "dict/querygenerator.h"
 
 #include <memory>
+#include <mutex>
 
 #include <mecab.h>
 
@@ -44,7 +45,7 @@ public:
     [[nodiscard]]
     inline bool valid() const override
     {
-        return m_tagger != nullptr;
+        return m_available;
     }
 
     /**
@@ -105,6 +106,13 @@ private:
     [[nodiscard]]
     static inline QString extractCleanSurface(const MeCab::Node *node);
 
-    /* The object used for interacting with MeCab */
-    std::unique_ptr<MeCab::Tagger> m_tagger{nullptr};
+    [[nodiscard]]
+    std::shared_ptr<MeCab::Tagger> ensureTagger() const;
+
+    /* Whether the IPAdic dictionary is present on disk */
+    bool m_available{true};
+
+    /* Lazily fetched shared MeCab tagger */
+    mutable std::once_flag m_initOnce;
+    mutable std::shared_ptr<MeCab::Tagger> m_tagger;
 };

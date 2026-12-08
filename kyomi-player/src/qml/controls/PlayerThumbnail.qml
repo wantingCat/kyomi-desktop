@@ -11,6 +11,7 @@ Rectangle {
     property real position: 0
 
     property bool active: false
+    property string loadedPath: ""
 
     /**
      * Get if the given path is a remote URL.
@@ -23,6 +24,18 @@ Rectangle {
             && !path.startsWith("file://")
     }
 
+    function ensureLoaded() {
+        if (!root.visible || !thumbnail.initialized || !root.path || root.isRemoteUrl(root.path))
+        {
+            return;
+        }
+        if (root.loadedPath !== root.path)
+        {
+            root.loadedPath = root.path;
+            root.active = thumbnail.controller.loadFile(root.path);
+        }
+    }
+
     width: thumbnail.implicitWidth + root.margin * 2
     height: thumbnail.implicitHeight + root.margin * 2
     color: MementoPalette.window
@@ -30,35 +43,57 @@ Rectangle {
     border.width: 1
     radius: 10
 
+    Timer {
+        id: seekDebounceTimer
+        interval: 65
+        repeat: false
+        onTriggered: {
+            if (root.visible && root.active)
+            {
+                thumbnail.controller.seekKeyframe(root.position);
+            }
+        }
+    }
+
     onActiveChanged: {
         if (!root.active)
         {
+            root.loadedPath = "";
             thumbnail.controller.stop();
         }
     }
 
     onPathChanged: {
-        if (thumbnail.initialized && !root.isRemoteUrl(root.path))
-        {
-            root.active = thumbnail.controller.loadFile(root.path);
-        }
-        else
+        if (root.loadedPath !== root.path)
         {
             root.active = false;
+            root.loadedPath = "";
+            if (root.visible)
+            {
+                root.ensureLoaded();
+            }
         }
     }
 
     onPositionChanged: {
         if (root.visible && root.active)
         {
-            thumbnail.controller.seek(root.position);
+            seekDebounceTimer.restart();
         }
     }
 
     onVisibleChanged: {
-        if (root.visible && root.active)
+        if (root.visible)
         {
-            thumbnail.controller.seek(root.position);
+            root.ensureLoaded();
+            if (root.active)
+            {
+                seekDebounceTimer.restart();
+            }
+        }
+        else
+        {
+            seekDebounceTimer.stop();
         }
     }
 
@@ -73,9 +108,9 @@ Rectangle {
 
         onInitialized: {
             thumbnail.initialized = true;
-            if (!root.isRemoteUrl(root.path))
+            if (root.visible)
             {
-                root.active = thumbnail.controller.loadFile(root.path);
+                root.ensureLoaded();
             }
         }
 
@@ -83,6 +118,10 @@ Rectangle {
             const scale = Math.min(root.maxWidth / width, root.maxHeight / height, 1.0);
             thumbnail.implicitWidth = width * scale;
             thumbnail.implicitHeight = height * scale;
+            if (root.visible)
+            {
+                thumbnail.controller.seekKeyframe(root.position);
+            }
         }
     }
 }

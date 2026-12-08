@@ -1674,11 +1674,42 @@ fn file_uri(path: &str) -> String {
 
 fn same_file(reported: &str, expected: &str) -> bool {
     let norm = |s: &str| {
-        let s = s.strip_prefix("file:///").or_else(|| s.strip_prefix("file://")).unwrap_or(s);
+        let s = s
+            .strip_prefix("file:///")
+            .or_else(|| s.strip_prefix("file://"))
+            .unwrap_or(s);
+        let s = s
+            .strip_prefix(r"\\?\")
+            .or_else(|| s.strip_prefix("//?/"))
+            .unwrap_or(s);
         percent_decode(s).replace('\\', "/").to_lowercase()
     };
     let (a, b) = (norm(reported), norm(expected));
     a == b || a.ends_with(&b) || b.ends_with(&a)
+}
+
+/// On Windows, prefix extended-length (`\\?\`) onto local paths approaching or exceeding
+/// Win32 `MAX_PATH` (260 UTF-16 code units) so libmpv's `--sub-file`, `sub-add`, and `loadfile`
+/// reliably open deeply nested multi-season anime & subtitle paths even when `LongPathsEnabled` is 0.
+pub fn win_long_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if path.encode_utf16().count() >= 240
+            && !path.starts_with(r"\\?\")
+            && !path.starts_with(r"\\")
+            && !path.contains("://")
+        {
+            let b = path.as_bytes();
+            if b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+            {
+                return format!(r"\\?\{}", path.replace('/', r"\"));
+            }
+        }
+    }
+    path.to_string()
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1807,12 +1838,45 @@ impl Controller {
                     }
                     _ => {}
                 }
-                let ok = m.call(serde_json::json!(["loadfile", path, "replace"])).await.is_some();
+                let _ = m.call(serde_json::json!(["set_property", "sub-auto", "fuzzy"])).await;
+                let load_path = win_long_path(path);
+                let ok = m.call(serde_json::json!(["loadfile", load_path, "replace"])).await.is_some();
                 if ok && !extra_subs.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    // Wait until libmpv has finished opening `path` and populated `track-list`
+                    // before issuing `sub-add`, instead of relying on a fixed sleep that races on large MKVs.
+                    for _ in 0..50 {
+                        let path_ready = match m.prop("path").await {
+                            Some(serde_json::Value::String(ref cur)) => same_file(cur, path),
+                            _ => false,
+                        };
+                        let tracks_ready = m
+                            .prop("track-list/count")
+                            .await
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            > 0;
+                        if path_ready && tracks_ready {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
                     for (idx, sub_path) in extra_subs.iter().enumerate() {
                         let flag = if idx == 0 { "select" } else { "auto" };
-                        let _ = m.call(serde_json::json!(["sub-add", sub_path, flag])).await;
+                        let safe_sub = win_long_path(sub_path);
+                        for attempt in 0..5 {
+                            let resp = m.call(serde_json::json!(["sub-add", safe_sub, flag])).await;
+                            let succeeded = resp
+                                .as_ref()
+                                .and_then(|v| v.get("error"))
+                                .and_then(|e| e.as_str())
+                                == Some("success");
+                            if succeeded {
+                                break;
+                            }
+                            if attempt < 4 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
+                        }
                     }
                 }
                 let _ = m.call(serde_json::json!(["set_property", "pause", false])).await;
@@ -2066,9 +2130,16 @@ pub fn shutdown_standby(st: &AppState) {
     }
 }
 
-/// Pre-warm one hidden `kyomi-player` spare process in the background after `delay_ms` so clicking Play opens in <100ms!
-pub fn warm_standby_delayed(app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
+/// Lightweight 0-RAM background DLL/Defender cache warmup for `kyomi-player`.
+/// Runs `kyomi-player --warmup` (which primes OS page cache + Defender scan cache for
+/// Qt6/libmpv DLLs without creating a window, D3D11 device, or SQLite lock, then exits immediately).
+/// Rate-limited to at most once every 30 minutes so tray restores after long idle stay fast
+/// with zero lingering RAM or GPU overhead.
+pub fn warm_standby_delayed(_app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
     static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_WARMUP_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const MIN_INTERVAL_SECS: u64 = 30 * 60;
+
     tauri::async_runtime::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2079,22 +2150,22 @@ pub fn warm_standby_delayed(app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
         if !is_prewarm_enabled(&st.db_read()) {
             return;
         }
-        {
-            let mut guard = st.standby_player.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut existing) = *guard {
-                if matches!(existing.child.try_wait(), Ok(None)) {
-                    return;
-                }
-                *guard = None;
-            }
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = LAST_WARMUP_SECS.load(Ordering::SeqCst);
+        if prev > 0 && now_secs.saturating_sub(prev) < MIN_INTERVAL_SECS {
+            return;
         }
         if WARMING.swap(true, Ordering::SeqCst) {
             return;
         }
 
-        let res: Result<()> = async {
+        let _ = tokio::task::spawn_blocking(move || {
             let Some(exe) = detect(Kind::Kyomi) else {
-                return Ok(());
+                return;
             };
             let is_kyomi_fork = exe
                 .file_name()
@@ -2102,96 +2173,236 @@ pub fn warm_standby_delayed(app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
                 .map(|n| n.to_ascii_lowercase().contains("kyomi-player"))
                 .unwrap_or(false);
             if !is_kyomi_fork {
-                return Ok(());
+                return;
             }
 
-            let tag = format!("sb-{}", token());
-            let ipc_addr = ipc_address(&tag);
-            let rpc_addr = crate::player_bridge::rpc_address(&tag);
-            let dict_dir = crate::dictionary::player_dicts_dir(&st.data_dir);
-            let _ = std::fs::create_dir_all(&dict_dir);
-
-            let (activate_tx, activate_rx) = tokio::sync::oneshot::channel();
-            crate::player_bridge::spawn_standby_rpc_server(
-                Some(app.clone()),
-                st.clone(),
-                rpc_addr.clone(),
-                activate_rx,
-            );
-
             let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("--kyomi-standby")
-                .arg("--idle=yes")
-                .arg("--keep-open=yes")
-                .arg("--force-window=yes")
-                .arg(format!("--input-ipc-server={ipc_addr}"))
-                .arg(format!("--kyomi-rpc={rpc_addr}"))
-                .arg(format!("--kyomi-dict-dir={}", dict_dir.display()))
-                .args([
-                    "--osd-font=sans-serif",
-                    "--osd-font-size=28",
-                    "--osd-color=#F4F2FF",
-                    "--osd-border-color=#0B0D14",
-                    "--osd-border-size=2.4",
-                    "--osd-shadow-offset=1.5",
-                    "--osd-shadow-color=#0B0D14",
-                    "--osd-bar-align-y=0.92",
-                    "--osd-bar-h=3.2",
-                    "--osd-bar-w=65",
-                    "--sub-font=sans-serif",
-                    "--sub-color=#F4F2FF",
-                    "--sub-border-color=#0B0D14",
-                    "--sub-border-size=2.5",
-                    "--sub-shadow-offset=1.2",
-                    "--sub-shadow-color=#0B0D14",
-                ])
+            cmd.arg("--warmup")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-
-            let mut child = cmd.spawn()?;
             #[cfg(windows)]
-            win::attach_child_to_kill_on_close_job(&child);
-
-            let mut ready = false;
-            for _ in 0..80 {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                if !matches!(child.try_wait(), Ok(None)) {
-                    break;
-                }
-                if Mpv::connect(&ipc_addr).await.is_ok() {
-                    ready = true;
-                    break;
-                }
-            }
-
-            if !ready
-                || st.window_hidden_to_tray.load(Ordering::SeqCst)
-                || !is_prewarm_enabled(&st.db_read())
             {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(());
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let mut guard = st.standby_player.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(crate::service::StandbyPlayerEntry {
-                    child,
-                    ipc_addr,
-                    activate_tx,
-                });
-            } else {
+            if let Ok(mut child) = cmd.spawn() {
+                #[cfg(windows)]
+                win::attach_child_to_kill_on_close_job(&child);
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            LAST_WARMUP_SECS.store(now_secs, Ordering::SeqCst);
+                            return;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(_) => break,
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            Ok(())
-        }
+        })
         .await;
 
-        let _ = res;
         WARMING.store(false, Ordering::SeqCst);
     });
+}
+
+#[derive(Clone)]
+struct LaunchSpec {
+    exe: PathBuf,
+    start: f64,
+    track_prefs: EffectiveTrackPrefs,
+    linked_subs: Vec<String>,
+    has_next_ep: bool,
+}
+
+fn spawn_player_process(
+    app: &AppHandle,
+    st: &Arc<AppState>,
+    p: &Prefs,
+    ep: &Ep,
+    spec: &LaunchSpec,
+    session: u64,
+) -> Result<(Pending, std::process::Child)> {
+    let tag = token();
+    let mut cmd = std::process::Command::new(&spec.exe);
+
+    let audio_args: Option<String> = spec.track_prefs.audio.as_deref().and_then(|a| {
+        let list = expand_lang_list(a);
+        if list.is_empty() { None } else { Some(list.join(",")) }
+    });
+
+    enum SubArg {
+        Off,
+        Langs(String),
+        Default,
+    }
+
+    let sub_arg = match spec.track_prefs.sub.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if s == "off" || s == "none" => SubArg::Off,
+        Some(s) if !s.is_empty() && s != "any" && s != "default" => {
+            let mut list = expand_lang_list(&s);
+            if let Some(fb) = spec.track_prefs.sub_fallback.as_deref() {
+                let fb_clean = fb.trim().to_ascii_lowercase();
+                if fb_clean != "off" && fb_clean != "none" && fb_clean != "any" && fb_clean != s {
+                    for lang in expand_lang_list(&fb_clean) {
+                        if !list.contains(&lang) {
+                            list.push(lang);
+                        }
+                    }
+                }
+            }
+            if list.is_empty() {
+                SubArg::Default
+            } else {
+                SubArg::Langs(list.join(","))
+            }
+        }
+        _ => SubArg::Default,
+    };
+
+    let pending = match p.kind {
+        Kind::Kyomi | Kind::Mpv => {
+            let addr = ipc_address(&tag);
+            cmd.arg(format!("--input-ipc-server={addr}"));
+            if p.kind == Kind::Mpv {
+                cmd.arg("--force-window=yes");
+            }
+            if p.kind == Kind::Kyomi {
+                let rpc_addr = crate::player_bridge::rpc_address(&tag);
+                let dict_dir = crate::dictionary::player_dicts_dir(&st.data_dir);
+                let _ = std::fs::create_dir_all(&dict_dir);
+                let is_kyomi_fork = spec
+                    .exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase().contains("kyomi-player"))
+                    .unwrap_or(false);
+                if is_kyomi_fork {
+                    crate::player_bridge::spawn_rpc_server(
+                        Some(app.clone()),
+                        st.clone(),
+                        rpc_addr.clone(),
+                        session,
+                        ep.anilist_id,
+                        ep.ep_key.clone(),
+                        spec.has_next_ep,
+                    );
+                    cmd.arg(format!("--kyomi-rpc={rpc_addr}"));
+                    cmd.arg(format!("--kyomi-dict-dir={}", dict_dir.display()));
+                }
+            }
+            if p.autoplay {
+                cmd.arg("--keep-open=yes");
+            }
+            if spec.start > 0.0 {
+                cmd.arg(format!("--start=+{:.0}", spec.start));
+            }
+            if let Some(ref a) = audio_args {
+                cmd.arg(format!("--alang={a}"));
+            }
+            match &sub_arg {
+                SubArg::Off => {
+                    cmd.arg("--sid=no");
+                }
+                SubArg::Langs(s) => {
+                    cmd.arg(format!("--slang={s}"));
+                    cmd.arg("--subs-with-matching-audio=yes");
+                }
+                SubArg::Default => {}
+            }
+
+            if p.kind == Kind::Mpv {
+                if let Ok(script_path) = ensure_kura_mpv_script(&st.data_dir) {
+                    cmd.arg(format!("--script={}", script_path.display()));
+                }
+            }
+            cmd.arg("--sub-auto=fuzzy");
+            for sub_path in &spec.linked_subs {
+                cmd.arg(format!("--sub-file={}", win_long_path(sub_path)));
+            }
+            cmd.args([
+                "--osd-font=sans-serif",
+                "--osd-font-size=28",
+                "--osd-color=#F4F2FF",
+                "--osd-border-color=#0B0D14",
+                "--osd-border-size=2.4",
+                "--osd-shadow-offset=1.5",
+                "--osd-shadow-color=#0B0D14",
+                "--osd-bar-align-y=0.92",
+                "--osd-bar-h=3.2",
+                "--osd-bar-w=65",
+                "--sub-font=sans-serif",
+                "--sub-color=#F4F2FF",
+                "--sub-border-color=#0B0D14",
+                "--sub-border-size=2.5",
+                "--sub-shadow-offset=1.2",
+                "--sub-shadow-color=#0B0D14",
+            ]);
+
+            cmd.arg("--").arg(win_long_path(&ep.path));
+            Pending::Mpv(addr)
+        }
+        Kind::Vlc => {
+            let port = free_port();
+            let password = tag.clone();
+            cmd.args(["--no-one-instance", "--extraintf=http", "--http-host=127.0.0.1"])
+                .arg(format!("--http-port={port}"))
+                .arg(format!("--http-password={password}"));
+            if spec.start > 0.0 {
+                cmd.arg(format!("--start-time={:.0}", spec.start));
+            }
+            if let Some(ref a) = audio_args {
+                cmd.arg(format!("--audio-language={a}"));
+            }
+            match &sub_arg {
+                SubArg::Off => {
+                    cmd.args(["--no-sub-autodetect-file", "--sub-track=99999"]);
+                }
+                SubArg::Langs(s) => {
+                    cmd.arg(format!("--sub-language={s}"));
+                }
+                SubArg::Default => {}
+            }
+            if let Some(sub_path) = spec.linked_subs.first() {
+                cmd.arg(format!("--sub-file={sub_path}"));
+            }
+            cmd.arg("--").arg(&ep.path);
+            Pending::Vlc { base: format!("http://127.0.0.1:{port}"), password }
+        }
+        Kind::Mpc => {
+            let safe_arg = sanitize_mpc_media_arg(&ep.path)
+                .ok_or_else(|| anyhow!("Invalid media path for MPC: {}", ep.path))?;
+            cmd.arg(&safe_arg);
+            for sub_path in &spec.linked_subs {
+                if let Some(safe_sub) = sanitize_mpc_media_arg(sub_path) {
+                    cmd.arg("/sub").arg(safe_sub);
+                }
+            }
+            if spec.start > 0.0 {
+                cmd.arg("/start").arg(((spec.start * 1000.0) as i64).to_string());
+            }
+            Pending::Mpc { base: format!("http://127.0.0.1:{}", p.mpc_port), exe: spec.exe.clone() }
+        }
+        Kind::System => unreachable!(),
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Couldn't start {}: {e}", spec.exe.display()))?;
+    #[cfg(windows)]
+    if p.kind == Kind::Kyomi {
+        win::attach_child_to_kill_on_close_job(&child);
+    }
+    Ok((pending, child))
 }
 
 /// Start playing an episode with the configured player. Returns immediately; tracking runs in the background.
@@ -2210,7 +2421,7 @@ pub fn play_with_extra_subs(
     extra_subs: Vec<String>,
 ) -> Result<()> {
     let (p, start, track_prefs, mut linked_subs, has_next_ep) = {
-        let conn = st.db();
+        let conn = st.db_read();
         let p = prefs(&conn);
         let start = if p.resume { resume_point(saved_progress(&conn, ep.anilist_id, &ep.ep_key), p.threshold) } else { 0.0 };
         let track_prefs = effective_track_prefs(&conn, ep.anilist_id);
@@ -2282,6 +2493,7 @@ pub fn play_with_extra_subs(
                             Pending::Mpv(sb.ipc_addr),
                             sb.child,
                             session,
+                            None,
                         )
                         .await;
                         return;
@@ -2306,172 +2518,16 @@ pub fn play_with_extra_subs(
         start
     );
 
-    let tag = token();
-    let mut cmd = std::process::Command::new(&exe);
-
-    let audio_args: Option<String> = track_prefs.audio.as_deref().and_then(|a| {
-        let list = expand_lang_list(a);
-        if list.is_empty() { None } else { Some(list.join(",")) }
-    });
-
-    enum SubArg {
-        Off,
-        Langs(String),
-        Default,
-    }
-
-    let sub_arg = match track_prefs.sub.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-        Some(s) if s == "off" || s == "none" => SubArg::Off,
-        Some(s) if !s.is_empty() && s != "any" && s != "default" => {
-            let mut list = expand_lang_list(&s);
-            if let Some(fb) = track_prefs.sub_fallback.as_deref() {
-                let fb_clean = fb.trim().to_ascii_lowercase();
-                if fb_clean != "off" && fb_clean != "none" && fb_clean != "any" && fb_clean != s {
-                    for lang in expand_lang_list(&fb_clean) {
-                        if !list.contains(&lang) {
-                            list.push(lang);
-                        }
-                    }
-                }
-            }
-            if list.is_empty() {
-                SubArg::Default
-            } else {
-                SubArg::Langs(list.join(","))
-            }
-        }
-        _ => SubArg::Default,
+    let spec = LaunchSpec {
+        exe,
+        start,
+        track_prefs,
+        linked_subs,
+        has_next_ep,
     };
-
-    let pending = match p.kind {
-        Kind::Kyomi | Kind::Mpv => {
-            let addr = ipc_address(&tag);
-            cmd.arg(format!("--input-ipc-server={addr}")).arg("--force-window=yes");
-            if p.kind == Kind::Kyomi {
-                let rpc_addr = crate::player_bridge::rpc_address(&tag);
-                let dict_dir = crate::dictionary::player_dicts_dir(&st.data_dir);
-                let _ = std::fs::create_dir_all(&dict_dir);
-                let is_kyomi_fork = exe
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.to_ascii_lowercase().contains("kyomi-player"))
-                    .unwrap_or(false);
-                if is_kyomi_fork {
-                    crate::player_bridge::spawn_rpc_server(
-                        Some(app.clone()),
-                        st.clone(),
-                        rpc_addr.clone(),
-                        session,
-                        ep.anilist_id,
-                        ep.ep_key.clone(),
-                        has_next_ep,
-                    );
-                    cmd.arg(format!("--kyomi-rpc={rpc_addr}"));
-                    cmd.arg(format!("--kyomi-dict-dir={}", dict_dir.display()));
-                }
-            }
-            if p.autoplay {
-                cmd.arg("--keep-open=yes");
-            }
-            if start > 0.0 {
-                cmd.arg(format!("--start=+{start:.0}"));
-            }
-            if let Some(ref a) = audio_args {
-                cmd.arg(format!("--alang={a}"));
-            }
-            match &sub_arg {
-                SubArg::Off => {
-                    cmd.arg("--sid=no");
-                }
-                SubArg::Langs(s) => {
-                    cmd.arg(format!("--slang={s}"));
-                    cmd.arg("--subs-with-matching-audio=yes");
-                }
-                SubArg::Default => {}
-            }
-
-            if p.kind == Kind::Mpv {
-                if let Ok(script_path) = ensure_kura_mpv_script(&st.data_dir) {
-                    cmd.arg(format!("--script={}", script_path.display()));
-                }
-            }
-            for sub_path in &linked_subs {
-                cmd.arg(format!("--sub-file={sub_path}"));
-            }
-            cmd.args([
-                "--osd-font=sans-serif",
-                "--osd-font-size=28",
-                "--osd-color=#F4F2FF",
-                "--osd-border-color=#0B0D14",
-                "--osd-border-size=2.4",
-                "--osd-shadow-offset=1.5",
-                "--osd-shadow-color=#0B0D14",
-                "--osd-bar-align-y=0.92",
-                "--osd-bar-h=3.2",
-                "--osd-bar-w=65",
-                "--sub-font=sans-serif",
-                "--sub-color=#F4F2FF",
-                "--sub-border-color=#0B0D14",
-                "--sub-border-size=2.5",
-                "--sub-shadow-offset=1.2",
-                "--sub-shadow-color=#0B0D14",
-            ]);
-
-            cmd.arg("--").arg(&ep.path);
-            Pending::Mpv(addr)
-        }
-        Kind::Vlc => {
-            let port = free_port();
-            let password = tag.clone();
-            cmd.args(["--no-one-instance", "--extraintf=http", "--http-host=127.0.0.1"])
-                .arg(format!("--http-port={port}"))
-                .arg(format!("--http-password={password}"));
-            if start > 0.0 {
-                cmd.arg(format!("--start-time={start:.0}"));
-            }
-            if let Some(ref a) = audio_args {
-                cmd.arg(format!("--audio-language={a}"));
-            }
-            match &sub_arg {
-                SubArg::Off => {
-                    cmd.args(["--no-sub-autodetect-file", "--sub-track=99999"]);
-                }
-                SubArg::Langs(s) => {
-                    cmd.arg(format!("--sub-language={s}"));
-                }
-                SubArg::Default => {}
-            }
-            if let Some(sub_path) = linked_subs.first() {
-                cmd.arg(format!("--sub-file={sub_path}"));
-            }
-            cmd.arg("--").arg(&ep.path);
-            Pending::Vlc { base: format!("http://127.0.0.1:{port}"), password }
-        }
-        Kind::Mpc => {
-            let safe_arg = sanitize_mpc_media_arg(&ep.path)
-                .ok_or_else(|| anyhow!("Invalid media path for MPC: {}", ep.path))?;
-            cmd.arg(&safe_arg);
-            for sub_path in &linked_subs {
-                if let Some(safe_sub) = sanitize_mpc_media_arg(sub_path) {
-                    cmd.arg("/sub").arg(safe_sub);
-                }
-            }
-            if start > 0.0 {
-                cmd.arg("/start").arg(((start * 1000.0) as i64).to_string());
-            }
-            Pending::Mpc { base: format!("http://127.0.0.1:{}", p.mpc_port), exe: exe.clone() }
-        }
-        Kind::System => unreachable!(),
-    };
-    // The player's own logging (e.g. VLC's "direct3d11 vout display error") is not ours to show.
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let child = cmd.spawn().map_err(|e| anyhow!("Couldn't start {}: {e}", exe.display()))?;
-    #[cfg(windows)]
-    if p.kind == Kind::Kyomi {
-        win::attach_child_to_kill_on_close_job(&child);
-    }
-    warm_standby_delayed(app.clone(), st.clone(), 3500);
-    tauri::async_runtime::spawn(track(app, st, p, ep, pending, child, session));
+    let (pending, child) = spawn_player_process(&app, &st, &p, &ep, &spec, session)?;
+    let retry_spec = if p.kind == Kind::Kyomi { Some(spec) } else { None };
+    tauri::async_runtime::spawn(track(app, st, p, ep, pending, child, session, retry_spec));
     Ok(())
 }
 
@@ -2559,27 +2615,73 @@ async fn sync_aniskip_to_player(ctl: &mut Controller, st: &AppState, ep: &Ep) {
     }
 }
 
-async fn track(app: AppHandle, st: Arc<AppState>, p: Prefs, mut ep: Ep, pending: Pending, mut child: std::process::Child, session: u64) {
+async fn track(
+    app: AppHandle,
+    st: Arc<AppState>,
+    p: Prefs,
+    mut ep: Ep,
+    mut pending: Pending,
+    mut child: std::process::Child,
+    session: u64,
+    mut retry_spec: Option<LaunchSpec>,
+) {
     let alive = |st: &AppState| st.play_session.load(Ordering::SeqCst) == session;
 
-    // 1. Wait for the control channel (poll briskly so IPC attaches immediately).
+    // 1. Wait for the control channel (up to ~25s for cold starts; auto-retry once if kyomi-player crashes early).
     let mut ctl = None;
-    for _ in 0..150 {
-        if !alive(&st) {
-            return;
+    let mut exited_early;
+    loop {
+        exited_early = false;
+        for _ in 0..312 {
+            if !alive(&st) {
+                return;
+            }
+            if let Some(c) = connect(&pending).await {
+                ctl = Some(c);
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                if !matches!(pending, Pending::Mpc { .. }) {
+                    crate::klog!(
+                        "[kyomi] player exited early before IPC ready ({status}) for {} / {}",
+                        ep.anilist_id,
+                        ep.ep_key
+                    );
+                    exited_early = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        if let Some(c) = connect(&pending).await {
-            ctl = Some(c);
+        if ctl.is_some() {
             break;
         }
-        if matches!(child.try_wait(), Ok(Some(_))) && !matches!(pending, Pending::Mpc { .. }) {
-            break; // exited immediately (MPC hands the file to an existing instance and exits — keep waiting for it)
+        if exited_early && alive(&st) {
+            if let Some(spec) = retry_spec.take() {
+                crate::klog!(
+                    "[kyomi] auto-retrying kyomi-player launch once for {} / {}",
+                    ep.anilist_id,
+                    ep.ep_key
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !alive(&st) {
+                    return;
+                }
+                if let Ok((new_pending, new_child)) =
+                    spawn_player_process(&app, &st, &p, &ep, &spec, session)
+                {
+                    pending = new_pending;
+                    child = new_child;
+                    continue;
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        break;
     }
     let Some(mut ctl) = ctl else {
         let hint = match p.kind {
             Kind::Mpc => Some("Turn on MPC's web interface (Options → Player → Web Interface → \"Listen on port\") so Kura can track progress.".into()),
+            _ if exited_early => Some("Kyomi Player closed unexpectedly while starting. Please try clicking Play again.".into()),
             _ => Some("Couldn't connect to the player to track progress.".into()),
         };
         emit(&app, "untracked", p.kind, &ep, 0.0, 0.0, hint);
@@ -2709,12 +2811,17 @@ async fn track(app: AppHandle, st: Arc<AppState>, p: Prefs, mut ep: Ep, pending:
             let (next_tracks, next_subs, next_title) = {
                 let conn = st.db();
                 let tr = effective_track_prefs(&conn, next.anilist_id);
-                let subs = crate::subtitles::episode_subtitle_paths_for_pref(
+                let mut subs = crate::subtitles::episode_subtitle_paths_for_pref(
                     &conn,
                     next.anilist_id,
                     &next.ep_key,
                     tr.sub.as_deref(),
                 );
+                if subs.is_empty() {
+                    if let Some(sc) = crate::subtitles::discover_existing_ja_sidecar(Path::new(&next.path)) {
+                        subs.push(sc.to_string_lossy().to_string());
+                    }
+                }
                 let nt = resolve_media_show_title(&conn, next.anilist_id);
                 (tr, subs, nt)
             };
@@ -2785,7 +2892,9 @@ pub async fn try_hotload_subtitle_in_mpv(st: &AppState, anilist_id: i64, ep_key:
     let Some(addr) = addr else { return false };
     let Ok(mut mpv) = Mpv::connect(&addr).await else { return false };
     let flag = if should_select { "select" } else { "auto" };
-    let res = mpv.call(serde_json::json!(["sub-add", sub_path, flag])).await;
+    let res = mpv
+        .call(serde_json::json!(["sub-add", win_long_path(sub_path), flag]))
+        .await;
     if should_select {
         let fname = std::path::Path::new(sub_path)
             .file_name()
@@ -2837,9 +2946,21 @@ mod tests {
     #[test]
     fn file_matching() {
         assert!(same_file("file:///C:/Anime/Show%20-%2001.mkv", r"C:\Anime\Show - 01.mkv"));
+        assert!(same_file(r"\\?\C:\Anime\Show - 01.mkv", r"C:\Anime\Show - 01.mkv"));
         assert!(same_file(r"C:\Anime\Show - 01.mkv", r"c:\anime\show - 01.mkv"));
         assert!(same_file("Show - 01.mkv", r"C:\Anime\Show - 01.mkv")); // VLC reports just the file name
         assert!(!same_file(r"C:\Anime\Show - 02.mkv", r"C:\Anime\Show - 01.mkv"));
+    }
+
+    #[test]
+    fn long_path_prefixing() {
+        let short = r"C:\Anime\Show - 01.ja.srt";
+        assert_eq!(win_long_path(short), short);
+        let long = format!(r"C:\Anime\{}\Show - 01.ja.cc.srt", "a".repeat(250));
+        #[cfg(windows)]
+        assert!(win_long_path(&long).starts_with(r"\\?\C:\Anime\"));
+        #[cfg(windows)]
+        assert_eq!(win_long_path(&format!(r"\\?\{long}")), format!(r"\\?\{long}"));
     }
 
     fn mem_db() -> Connection {

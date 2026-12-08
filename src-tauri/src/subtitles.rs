@@ -222,6 +222,7 @@ pub fn episode_subtitle_paths_for_pref(
         Err(_) => return Vec::new(),
     };
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for (path, lang) in rows {
         if let Some(pref) = sub_pref {
             let p_trim = pref.trim();
@@ -233,8 +234,21 @@ pub fn episode_subtitle_paths_for_pref(
                 continue;
             }
         }
-        if Path::new(&path).is_file() {
-            out.push(path);
+        let norm_key = if cfg!(windows) {
+            path.replace('/', r"\").to_ascii_lowercase()
+        } else {
+            path.clone()
+        };
+        if !seen.insert(norm_key) {
+            continue;
+        }
+        let probe = crate::player::win_long_path(&path);
+        if Path::new(&probe).is_file() {
+            out.push(if cfg!(windows) {
+                path.replace('/', r"\")
+            } else {
+                path
+            });
         }
     }
     out
@@ -284,6 +298,11 @@ pub fn upsert_linked_subtitle(
     retimed: bool,
     offset_ms: Option<i64>,
 ) -> Result<i64> {
+    let norm_path: String = if cfg!(windows) {
+        path.replace('/', r"\")
+    } else {
+        path.to_string()
+    };
     conn.execute(
         "INSERT INTO linked_subtitles (anilist_id, ep_key, path, lang, cc, source, retimed, offset_ms, content, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
@@ -298,7 +317,7 @@ pub fn upsert_linked_subtitle(
         params![
             anilist_id,
             ep_key,
-            path,
+            norm_path,
             lang,
             cc as i64,
             source,

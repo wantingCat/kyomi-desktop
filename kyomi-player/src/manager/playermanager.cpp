@@ -66,6 +66,11 @@ void PlayerManager::resetAutoPause()
 
 void PlayerManager::handleAutoPausePosition(double position)
 {
+    if (!m_context->settings()->behaviorSubtitlePause())
+    {
+        return;
+    }
+
     constexpr double SEEK_DELTA{1};
 
     if (m_autoPauseData.previousPosition < 0)

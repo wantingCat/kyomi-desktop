@@ -40,11 +40,7 @@ FuriganaParser::FuriganaParser(Settings *settings, QObject *parent) :
     QObject(parent),
     m_settings(settings)
 {
-    if (settings->searchSubtitleFurigana())
-    {
-        initializeTagger();
-    }
-
+    /* Defer MeCab IPAdic initialization until the first subtitle cue is parsed. */
     connect(
         m_settings, &Settings::searchSubtitleFuriganaChanged,
         this, &FuriganaParser::handleSearchSubtitleFuriganaChanged,
@@ -64,7 +60,7 @@ bool FuriganaParser::initializeTagger()
         return true;
     }
 
-    m_tagger = MeCabUtils::makeTagger();
+    m_tagger = MeCabUtils::sharedTagger();
     if (m_tagger == nullptr)
     {
         qWarning("Could not create MeCab::Tagger: %s", MeCab::getTaggerError());

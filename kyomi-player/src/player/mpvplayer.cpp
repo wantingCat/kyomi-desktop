@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include <QFile>
 #include <QQuickWindow>
 
 #if defined(Q_OS_WIN)
@@ -400,9 +401,15 @@ void MpvPlayer::initPropertyMap()
     };
 }
 
-void MpvPlayer::initializeMpv()
+void MpvPlayer::componentComplete()
 {
-    if (m_initialized)
+    QQuickRhiItem::componentComplete();
+    initializeMpvCore();
+}
+
+void MpvPlayer::initializeMpvCore()
+{
+    if (m_coreInitialized)
     {
         return;
     }
@@ -451,35 +458,77 @@ void MpvPlayer::initializeMpv()
         handle(), 0, "cursor-autohide-fs-only", MPV_FORMAT_FLAG
     );
 
+    m_coreInitialized = true;
+}
+
+void MpvPlayer::initializeMpv()
+{
+    if (m_initialized)
+    {
+        return;
+    }
+
+    initializeMpvCore();
     m_initialized = true;
     emit initialized();
 }
 
 void MpvPlayer::initOptions()
 {
-    /* Hardcoded options */
+    QStringList args = QCoreApplication::arguments();
+    bool hasRemoteUrl = false;
+    for (qsizetype i = 1; i < args.size(); ++i)
+    {
+        if (args[i].startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
+            args[i].startsWith(QLatin1String("https://"), Qt::CaseInsensitive))
+        {
+            hasRemoteUrl = true;
+            break;
+        }
+    }
+
+    /* Hardcoded options (disable unused built-in mpv Lua scripts for faster startup) */
     mpv_set_option_string(handle(), "config",                 "yes");
     mpv_set_option_string(handle(), "input-default-bindings", "yes");
     mpv_set_option_string(handle(), "keep-open",              "yes");
     mpv_set_option_string(handle(), "screenshot-directory",   "~~desktop/");
-    mpv_set_option_string(handle(), "terminal",               "yes");
+    mpv_set_option_string(handle(), "sub-auto",               "fuzzy");
+    mpv_set_option_string(handle(), "terminal",               "no");
+    mpv_set_option_string(handle(), "video-timing-offset",    "0");
     mpv_set_option_string(handle(), "vo",                     "libmpv");
-    mpv_set_option_string(handle(), "ytdl",                   "yes");
+    mpv_set_option_string(handle(), "osc",                    "no");
+    mpv_set_option_string(handle(), "load-scripts",           "no");
+    mpv_set_option_string(handle(), "load-osd-console",       "no");
+    mpv_set_option_string(handle(), "load-stats-overlay",     "no");
+    mpv_set_option_string(handle(), "load-auto-profiles",     "no");
+    mpv_set_option_string(handle(), "load-select",            "no");
+    mpv_set_option_string(handle(), "load-positioning",       "no");
+    mpv_set_option_string(handle(), "load-commands",          "no");
+    mpv_set_option_string(handle(), "ytdl",                   hasRemoteUrl ? "yes" : "no");
     mpv_set_option_string(handle(), "pause",                  "yes");
 
     QByteArray configDir = DirectoryUtils::getConfigDir().toUtf8();
     mpv_set_option_string(handle(), "config-dir", configDir);
 
-    QByteArray inputFile = DirectoryUtils::getMpvInputConfig().toUtf8();
-    mpv_set_option_string(handle(), "input-conf", inputFile);
+    const QString inputFilePath = DirectoryUtils::getMpvInputConfig();
+    if (QFile::exists(inputFilePath))
+    {
+        QByteArray inputFile = inputFilePath.toUtf8();
+        mpv_set_option_string(handle(), "input-conf", inputFile);
+    }
 
     /* Commandline options */
-    QStringList args = QCoreApplication::arguments();
-    for (qsizetype i = 0; i < args.size(); ++i)
+    for (qsizetype i = 1; i < args.size(); ++i)
     {
+        if (args[i] == "--")
+        {
+            break;
+        }
+
         /* Skip non-options and Kyomi bridge flags */
         if (!args[i].startsWith("--") ||
             args[i].startsWith("--kyomi-") ||
+            args[i] == "--warmup" ||
             args[i] == "--version")
         {
             continue;
@@ -521,10 +570,25 @@ void MpvPlayer::initOptions()
             continue;
         }
 
-        QByteArray option = arg.first(sepIndex).toUtf8();
+        const QString optName = arg.first(sepIndex);
+        /* Let MpvController attach --sub-file per loaded item so it is not added twice. */
+        if (optName == QLatin1String("sub-file") ||
+            optName == QLatin1String("sub-files") ||
+            optName == QLatin1String("sub-files-append") ||
+            optName == QLatin1String("force-window") ||
+            optName == QLatin1String("vo"))
+        {
+            continue;
+        }
+
+        QByteArray option = optName.toUtf8();
         QByteArray value = arg.mid(sepIndex + 1).toUtf8();
         mpv_set_option_string(handle(), option, value);
     }
+
+    /* Qt Quick owns the window; prevent mpv_initialize() from opening a VO before render context exists. */
+    mpv_set_option_string(handle(), "vo",           "libmpv");
+    mpv_set_option_string(handle(), "force-window", "no");
 }
 
 /* End Initializers */

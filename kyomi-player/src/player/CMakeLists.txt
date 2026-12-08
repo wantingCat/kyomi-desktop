@@ -64,7 +64,7 @@ target_link_libraries(
     PUBLIC mpv::mpv
     PUBLIC Qt6::Core
     PUBLIC Qt6::Gui
-    PUBLIC Qt6::OpenGL
+    PUBLIC "$<$<NOT:$<BOOL:${WIN32}>>:Qt6::OpenGL>"
     PUBLIC Qt6::Qml
     PUBLIC Qt6::Quick
 )

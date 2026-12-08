@@ -22,6 +22,8 @@
 
 #include "util/mecabutils.h"
 
+#include <mutex>
+
 #include <QByteArray>
 #include <QDir>
 #include <QString>
@@ -110,6 +112,24 @@ std::unique_ptr<MeCab::Tagger> MeCabUtils::makeTagger()
     QByteArray mecabArg = "";
 #endif
     return std::unique_ptr<MeCab::Tagger>{MeCab::createTagger(mecabArg)};
+}
+
+std::shared_ptr<MeCab::Tagger> MeCabUtils::sharedTagger()
+{
+    static std::mutex s_mutex;
+    static std::weak_ptr<MeCab::Tagger> s_weak;
+
+    std::lock_guard lock{s_mutex};
+    if (auto existing = s_weak.lock())
+    {
+        return existing;
+    }
+    auto fresh = std::shared_ptr<MeCab::Tagger>{makeTagger().release()};
+    if (fresh)
+    {
+        s_weak = fresh;
+    }
+    return fresh;
 }
 
 #endif // MEMENTO_MECAB_SUPPORT

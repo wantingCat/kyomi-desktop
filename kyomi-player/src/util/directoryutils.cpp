@@ -114,18 +114,40 @@ QString DirectoryUtils::getDictionaryDb()
 void DirectoryUtils::ensureDefaultMpvConfig()
 {
     const QString mpvConfPath = getConfigDir() + QStringLiteral("mpv.conf");
+    constexpr const char *LEGACY_DEFAULT =
+        "# Kyomi Player default libmpv profile\n"
+        "profile=high-quality\n"
+        "hwdec=auto-safe\n";
+    constexpr const char *NEW_DEFAULT =
+        "# Kyomi Player default libmpv profile\n"
+        "hwdec=auto-safe\n"
+        "scale=spline36\n"
+        "dscale=mitchell\n"
+        "cscale=bilinear\n"
+        "hdr-compute-peak=no\n"
+        "video-sync=audio\n";
+
     if (QFile::exists(mpvConfPath))
     {
-        return;
+        QFile existing(mpvConfPath);
+        if (existing.open(QIODevice::ReadOnly | QIODevice::Text))
+        {
+            QByteArray content = existing.readAll();
+            content.replace("\r\n", "\n");
+            if (content != LEGACY_DEFAULT)
+            {
+                return;
+            }
+        }
+        else
+        {
+            return;
+        }
     }
     QFile f(mpvConfPath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Text))
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
     {
-        f.write(
-            "# Kyomi Player default libmpv profile\n"
-            "profile=high-quality\n"
-            "hwdec=auto-safe\n"
-        );
+        f.write(NEW_DEFAULT);
     }
 }
 

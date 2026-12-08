@@ -197,7 +197,11 @@ ApplicationWindow {
             }
             onAuxiliarySearchRequested: function(text) {
                 MementoSettings.windowSearch = true;
-                searchPage.setQuery(text);
+                searchPageLoader.loaded = true;
+                if (searchPageLoader.item)
+                {
+                    searchPageLoader.item.setQuery(text);
+                }
             }
 
             Connections {
@@ -301,22 +305,35 @@ ApplicationWindow {
         }
     }
 
-    ManualSearchPage {
-        id: searchPage
+    Loader {
+        id: searchPageLoader
+        property bool loaded: false
+        active: loaded || MementoSettings.windowSearch
+        source: Qt.resolvedUrl("controls/ManualSearchPage.qml")
         parent: MementoSettings.interfaceSearchWindow ?
                     searchWindowLoader.item?.searchHost ?? null :
                     inlineSearchHost
         anchors.fill: parent
         visible: MementoSettings.windowSearch
+        onLoaded: loaded = true
     }
 
-    SubtitleListPage {
-        id: subtitleListPage
+    Loader {
+        id: subtitleListPageLoader
+        property bool loaded: false
+        active: loaded || MementoSettings.windowSubtitleList
+        source: Qt.resolvedUrl("controls/SubtitleListPage.qml")
         parent: MementoSettings.interfaceSubtitleListWindow ?
                     subtitleListWindowLoader.item?.subtitleListHost ?? null :
                     inlineSubtitleListHost
         anchors.fill: parent
         visible: MementoSettings.windowSubtitleList
-        player: player
+        onLoaded: {
+            loaded = true;
+            if (item)
+            {
+                item.player = player;
+            }
+        }
     }
 }

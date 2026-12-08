@@ -1391,20 +1391,25 @@ pub async fn play_episode(
     ep_key: String,
     path: String,
 ) -> CmdResult<()> {
-    known_file(&st, &path)?;
-    player::play(
-        app,
-        st.inner().clone(),
-        player::Ep {
-            anilist_id,
-            ep_key,
-            path,
-        },
-    )
-    .map_err(|e| {
-        crate::klog!("[kyomi] play failed: {e:#}");
-        err(e)
+    let st_arc = st.inner().clone();
+    tokio::task::spawn_blocking(move || -> CmdResult<()> {
+        known_file(&st_arc, &path)?;
+        player::play(
+            app,
+            st_arc,
+            player::Ep {
+                anilist_id,
+                ep_key,
+                path,
+            },
+        )
+        .map_err(|e| {
+            crate::klog!("[kyomi] play failed: {e:#}");
+            err(e)
+        })
     })
+    .await
+    .map_err(|e| format!("play task join error: {e}"))?
 }
 
 #[derive(Serialize)]

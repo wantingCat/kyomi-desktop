@@ -660,7 +660,7 @@ class AppStore {
       if (this.launching?.anilistId === anilistId && this.launching?.epKey === epKey) {
         this.launching = null;
       }
-    }, 12000);
+    }, 26000);
 
     try {
       await api.playEpisode(anilistId, epKey, path);

@@ -41,9 +41,25 @@ void MpvThumbnail::initOptions()
     ::mpv_set_option_string(mpv, "osc", "no");
     ::mpv_set_option_string(mpv, "pause", "yes");
     ::mpv_set_option_string(mpv, "ytdl", "no");
+    ::mpv_set_option_string(mpv, "load-scripts", "no");
+    ::mpv_set_option_string(mpv, "load-osd-console", "no");
+    ::mpv_set_option_string(mpv, "load-auto-profiles", "no");
+    ::mpv_set_option_string(mpv, "load-select", "no");
+    ::mpv_set_option_string(mpv, "load-positioning", "no");
+    ::mpv_set_option_string(mpv, "load-commands", "no");
+    ::mpv_set_option_string(mpv, "force-window", "no");
     ::mpv_set_option_string(mpv, "config", "no");
     ::mpv_set_option_string(mpv, "terminal", "no");
     ::mpv_set_option_string(mpv, "input-default-bindings", "no");
     ::mpv_set_option_string(mpv, "input-vo-keyboard", "no");
     ::mpv_set_option_string(mpv, "load-stats-overlay", "no");
+    ::mpv_set_option_string(mpv, "hr-seek", "no");
+    ::mpv_set_option_string(mpv, "hwdec", "auto-copy");
+    ::mpv_set_option_string(mpv, "scale", "bilinear");
+    ::mpv_set_option_string(mpv, "dscale", "bilinear");
+    ::mpv_set_option_string(mpv, "cscale", "bilinear");
+    ::mpv_set_option_string(mpv, "fbo-format", "rgba8");
+    ::mpv_set_option_string(mpv, "video-timing-offset", "0");
+    ::mpv_set_option_string(mpv, "vd-lavc-fast", "yes");
+    ::mpv_set_option_string(mpv, "vd-lavc-skiploopfilter", "nonref");
 }
