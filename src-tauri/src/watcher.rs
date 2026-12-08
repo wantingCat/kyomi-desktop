@@ -565,6 +565,8 @@ async fn process_ready_batch(app: &AppHandle, st: &Arc<AppState>, paths: Vec<Pat
                     let is_extra = parsed.extra || group.extra_folder;
                     let special_hint = if is_extra {
                         Some("extra")
+                    } else if group.movie_folder {
+                        Some("movie")
                     } else if group.special_folder {
                         Some("special")
                     } else {
@@ -602,7 +604,9 @@ async fn process_ready_batch(app: &AppHandle, st: &Arc<AppState>, paths: Vec<Pat
                             crate::service::FileHints {
                                 season: group.season_hint,
                                 special_folder: group.special_folder,
+                                movie_folder: group.movie_folder,
                                 extra_folder: is_extra,
+                                file_name: &file_name,
                                 parsed: &parsed,
                             },
                         )

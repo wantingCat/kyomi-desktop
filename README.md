@@ -4,8 +4,8 @@
   <h1>「▸ 興味」 Kyomi Desktop</h1>
 
   <p>
-    <strong>A local-file-first Japanese anime immersion suite.</strong><br />
-    Tokyo Night library · Hands-free Jimaku <code>.ja</code> sidecar retiming · Bundled <code>libmpv</code> Yomitan player · Smart qBittorrent batches · 1-Click Kyomi Mobile sync
+    <strong>Start immersing in Japanese in 5 minutes — not after a weekend of config files.</strong><br />
+    Your local anime library · Japanese subtitles &amp; auto-retiming · Hover dictionary · Immersion &amp; vocabulary tracking — all in one app
   </p>
 
   <p>
@@ -25,18 +25,32 @@
 
 ---
 
-## Overview
+## Why Kyomi?
 
-**Kyomi Desktop (`興味`)** brings your local anime collection, Japanese subtitle pipeline, Yomitan dictionary lookups, sentence-context vocabulary tracking, and mobile companion transfers together into a single cohesive desktop app—without mutating your video files or locking your data in the cloud.
+Most Japanese learners spend **days** duct-taping an immersion setup together — hunting for subtitle packs, fighting mistimed `.srt` files, tweaking video player configs, setting up popup dictionaries, and logging hours in spreadsheets — just to watch one episode.
 
-### Key Highlights
+**Kyomi handles every annoying part automatically** so you can install it, point it at your anime folder, and start immersing in 5 minutes.
 
-- **Local-First Tokyo Night Library** — Watches your anime folders in real time, resolves titles, synopses, characters, and episode guides via **AniList**, **`ani.zip`**, **Jikan**, and **Fanart.tv**, groups multi-season franchises cleanly, and stores everything locally in SQLite WAL (`kyomi.db`).
-- **Hands-Free Jimaku `.ja` Sidecars & Pure-Rust Alass Retiming** — Automatically fetches Japanese subtitles from **Jimaku** as episodes arrive, extracts reference dialogue timestamps directly from `.mkv` EBML tracks in pure Rust, aligns timing drifts dynamically, and writes portable `<Episode>.ja.srt` / `<Episode>.ja.ass` sidecars right beside your videos (**100% safe for torrent seeding**).
-- **Bundled `kyomi-player` (`libmpv` + Yomitan Hover Popups)** — Ships with a streamlined, Tokyo-Night-styled C++20 / Qt 6 / `libmpv` player (forked from [Memento](https://github.com/ripose-jp/Memento)) featuring instant MeCab + Yomitan `structured-content` hover dictionaries, pitch-accent contours, clickable subtitle transcripts, AniSkip OP/ED skipping, and live IPC word-lookup streaming.
-- **Immersion Analytics & Vocabulary Bank** — Tracks active unpaused immersion time (never counting paused tabs), daily goals, streaks, per-anime hours, and every Japanese word you look up—complete with furigana, pitch accents, frequency tags, and the exact anime subtitle sentence & timestamp where you encountered it.
-- **Smart Rolling qBittorrent Downloader + SeaDex Badges** — Connects to your local **qBittorrent** client in 1 click, searches user-configured **RSS 2.0** and **Prowlarr / Jackett Torznab** feeds, highlights **SeaDex** (`releases.moe`) *"Best Release"* encodes, supports partial season batch ranges (`Ep 1–10`, `+ Next 3`, `+ Next 10`), and rolls highest piece priority forward episode-by-episode so you can start watching Episode 1 in minutes while the rest downloads in order.
-- **1-Click Send & Two-Way Sync with Kyomi Mobile (iOS & Android)** — Discovers **Kyomi Mobile** over LAN in `<50 ms` via UDP + HTTP, streams `.mkv` episodes, retimed `.ja` sidecars, and Yomitan `.zip` dictionaries over Wi-Fi in constant `O(1)` memory, skips files already on device, and two-way syncs watch progress, mined vocabulary, and AniList status.
+### The 5 Pain Points Kyomi Solves
+
+1. **Finding Japanese subtitles** — Automatically checks inbuilt Japanese subtitles, files next to your video, your own local subtitle folders, and [Jimaku](https://jimaku.cc) so you stop digging through folders and websites before every episode.
+2. **Browsing huge local libraries** — Turns messy folders and multi-season packs into a clean, Netflix-style library with seasons, artwork, episode guides, and two-way AniList sync.
+3. **Syncing mistimed Japanese subtitles** — Automatically detects and aligns drifted subtitles to your video behind the scenes, saving portable `.ja` sidecars without ever modifying your original video files.
+4. **Tracking immersion time** — Automatically tracks active, unpaused time spent watching toward your daily goal and streak — no stopwatches or manual spreadsheets.
+5. **Tracking repeated word lookups** — Remembers every Japanese word you look up while watching, counts how many times it trips you up, and saves the exact anime sentence and timestamp as context.
+
+### Ready in 5 Minutes
+
+1. **Install Kyomi** — The cinema video player, furigana, and Japanese lookup tools are already bundled and configured out of the box.
+2. **Pick your folders** — Point Kyomi at your anime folder (and optionally a local Japanese subtitle folder or free Jimaku key) during the quick first-time setup.
+3. **Hit Play** — Watch with synced Japanese subtitles, hover any word for instant definitions and pitch accent, press `Tab` to skip openings/endings, and watch your immersion stats build automatically.
+
+### Also Built In
+
+- **Unified Cinema Player** — Clean edge-to-edge player with hover dictionary popups, furigana toggle, docked subtitle transcript, and OP/ED skip (`Tab`).
+- **Smart Batch Downloads (Optional)** — Connect local **qBittorrent** + user-configured **RSS 2.0 / Torznab** feeds with **SeaDex** badges to grab partial batches (`Next 3` / `Next 10`) and start watching Episode 1 while the rest downloads in order.
+- **1-Click Kyomi Mobile Sync** — Send episodes, retimed `.ja` subtitles, and Yomitan dictionaries to **Kyomi Mobile** (iOS & Android) over Wi-Fi and sync progress both ways.
+- **100% Local & Private** — Your library, watch history, and vocabulary stay on your machine, with automatic in-app updates.
 
 ---
 
@@ -127,7 +141,7 @@ flowchart LR
 2. Run the installer (`kyomi-player` and all required `libmpv` / `Qt 6` / `MeCab` runtime libraries are bundled out of the box).
 3. Follow the 5-step **Setup Guide** on first launch to:
    - Point Kyomi at your local anime folder(s)
-   - *(Optional)* Paste a free [Jimaku](https://jimaku.cc) API key for automatic `.ja` subtitle fetching
+   - *(Optional)* Add a local Japanese subtitle folder and/or paste a free [Jimaku](https://jimaku.cc) API key for automatic `.ja` subtitle matching
    - *(Optional)* Download starter **Yomitan** dictionaries in 1 click
    - *(Optional)* Auto-configure local **qBittorrent** + add an RSS / Torznab indexer
    - *(Optional)* Connect **AniList** for two-way watch progress sync
@@ -171,7 +185,7 @@ npm run tauri build -- --bundles nsis
 ## Clean-Room & Indexer Policy
 
 Kyomi ships **100% clean** with **zero built-in tracker URLs, zero hardcoded domains, and zero scraper scripts**:
-- All torrent transfers are handled exclusively by your own local **qBittorrent** installation, respecting your configured network interface, proxy/VPN binding, and seeding/ratio limits.
+- All transfers are handled exclusively by your own local **qBittorrent** installation, respecting your configured network interface, proxy/VPN binding, and bandwidth limits.
 - To search releases inside Kyomi, open **Settings → Downloader & RSS** and add any standard **RSS 2.0** search template (`https://example.org/rss?q={q}`) or a local **Prowlarr / Jackett Torznab** endpoint (`http://127.0.0.1:9696/1/api`).
 
 ---

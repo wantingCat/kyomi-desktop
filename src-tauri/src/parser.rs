@@ -57,13 +57,15 @@ re!(RE_CRC, r"(?i)\b[0-9a-f]{8}\b");
 re!(RE_SCENE_GROUP, r"-([A-Za-z0-9]+)\s*$");
 
 // Episode patterns, in priority order.
-re!(RE_SXXEYY, r"(?i)\bS(\d{1,2})\s?E(\d{1,4})(?:v(\d))?(?:\s?-\s?E?(\d{1,4}))?\b");
+re!(RE_SXXEYY, r"(?i)\bS(\d{1,2})\s?E(\d{1,4})(?:\.(\d))?(?:v(\d))?(?:\s?-\s?E?(\d{1,4}))?\b");
 re!(RE_NXNN, r"(?i)\b(\d{1,2})x(\d{1,3})\b");
 re!(RE_S_DASH_EP, r"(?i)\bS(\d{1,2})\s+-\s+(\d{1,4})(?:v(\d))?\b");
 re!(RE_DASH_EP, r"(?:^|\s)-\s+(\d{1,4})(?:\.(\d))?(?:v(\d))?(?:\s*-\s*(\d{1,4}))?(?:\s|$)");
 re!(RE_WORD_EP, r"(?i)\b(?:episode|episodio|ep\.?|e)\s?(\d{1,4})(?:v(\d))?\b");
+re!(RE_STAGE_EP, r"(?i)(?:^|\s-\s)(?:stage|turn)\s+(\d{1,3})(?:\.(\d))?(?:v(\d))?\b");
 re!(RE_JP_EP, r"第\s?(\d{1,4})\s?[話话集]");
 re!(RE_SPECIAL, r"(?i)\b(OVA|OAD|ONA|SP|specials?|movie|gekijouban|film)\s?(\d{1,3})?\b");
+re!(RE_MOVIE_LABEL, r"(?i)\b(?:movie|film|gekijouban)\s*\d{0,3}\b");
 re!(RE_TRAILING_NUM, r"(?:^|\s)(\d{1,4})(?:v(\d))?\s*$");
 
 // Season / part markers.
@@ -273,8 +275,9 @@ pub fn parse_filename(name: &str) -> Parsed {
     if let Some(c) = RE_SXXEYY.captures(&s) {
         p.season = c[1].parse().ok();
         p.episode = c[2].parse().ok();
-        p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
-        p.episode_end = c.get(4).and_then(|m| m.as_str().parse().ok());
+        p.episode_fraction = c.get(3).is_some();
+        p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        p.episode_end = c.get(5).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_NXNN.captures(&s) {
         p.season = c[1].parse().ok();
@@ -297,6 +300,11 @@ pub fn parse_filename(name: &str) -> Parsed {
     } else if let Some(c) = RE_WORD_EP.captures(&s) {
         p.episode = c[1].parse().ok();
         p.version = c.get(2).and_then(|m| m.as_str().parse().ok());
+        title_end = Some(c.get(0).unwrap().start());
+    } else if let Some(c) = RE_STAGE_EP.captures(&s) {
+        p.episode = c[1].parse().ok();
+        p.episode_fraction = c.get(2).is_some();
+        p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
     }
 
@@ -361,9 +369,25 @@ pub fn parse_folder(name: &str) -> Parsed {
     p
 }
 
-/// Folder names that hold specials / extras inside a series folder (`dirs[1..]`).
-/// Handles both bare names (`Extras`, `Specials`, `NCOP`) and release-prefixed subfolders
-/// (`[Group] Show - Extras`, `Movie 01 Extras`, `S1 Bonus`, `BD Menus`, `Other`).
+/// Clean a video filename into a full searchable title (preserving movie/OVA subtitles
+/// that `parse_filename` truncates at `Movie`/`OVA`), stripped of release group, brackets,
+/// tech tags, CRCs, and generic `Movie N` labels.
+pub fn clean_media_stem(filename: &str) -> String {
+    let mut dummy = Parsed::default();
+    let s = normalise(strip_extension(filename), &mut dummy);
+    let no_movie = clean_title(&RE_MOVIE_LABEL.replace_all(&s, " "));
+    let collapsed = clean_title(&no_movie.replace(" - - ", " - "));
+    if collapsed.chars().count() >= 3 {
+        collapsed
+    } else {
+        clean_title(&s)
+    }
+}
+
+/// Folder names that hold specials / extras / movies inside a series folder (`dirs[1..]`).
+/// Handles both bare names (`Extras`, `Specials`, `Movies`, `Openings & Endings`, `NCOP`)
+/// and release-prefixed subfolders (`[Group] Show - Extras`, `[Group] Show Movies`,
+/// `[Group] Show Openings & Endings`, `Movie 01 Extras`, `S1 Bonus`, `BD Menus`, `Other`).
 pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
     let mut s = name.trim().to_string();
     if let Some(c) = RE_GROUP.captures(&s) {
@@ -378,10 +402,15 @@ pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
     match n.as_str() {
         "specials" | "special" | "sp" | "sps" | "ova" | "ovas" | "oad" | "oads" | "season 0" | "season 00" | "s0"
         | "s00" => return Some(SubfolderKind::Specials),
+        "movie" | "movies" | "film" | "films" | "gekijouban" | "theatrical" => {
+            return Some(SubfolderKind::Movies);
+        }
         "extras" | "extra" | "nc" | "ncop" | "nced" | "creditless" | "bonus" | "bonuses" | "menu" | "menus"
         | "pv" | "pvs" | "cm" | "cms" | "scans" | "scan" | "booklet" | "booklets" | "ost" | "soundtrack"
         | "soundtracks" | "cd" | "cds" | "featurettes" | "featurette" | "trailers" | "trailer" | "samples"
-        | "sample" | "subs" | "subtitles" | "fonts" | "attachments" | "oped" | "op_ed" | "other" | "others" => {
+        | "sample" | "subs" | "subtitles" | "fonts" | "attachments" | "oped" | "op_ed" | "other" | "others"
+        | "opening" | "openings" | "ending" | "endings" | "op" | "ops" | "ed" | "eds" | "openings & endings"
+        | "openings and endings" | "op & ed" | "op and ed" | "op-ed" | "picture drama" | "picture dramas" => {
             return Some(SubfolderKind::Extras);
         }
         _ => {}
@@ -391,6 +420,21 @@ pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
+    if tokens.len() >= 2 {
+        let last2 = (tokens[tokens.len() - 2], tokens[tokens.len() - 1]);
+        if matches!(
+            last2,
+            ("openings", "endings")
+                | ("opening", "ending")
+                | ("op", "ed")
+                | ("ops", "eds")
+                | ("ncop", "nced")
+                | ("picture", "drama")
+                | ("picture", "dramas")
+        ) {
+            return Some(SubfolderKind::Extras);
+        }
+    }
     if let Some(&last) = tokens.last() {
         if matches!(
             last,
@@ -408,6 +452,8 @@ pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
                 | "soundtrack"
                 | "soundtracks"
                 | "oped"
+                | "openings"
+                | "endings"
         ) {
             return Some(SubfolderKind::Extras);
         }
@@ -417,6 +463,9 @@ pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
             if !is_fate_extra {
                 return Some(SubfolderKind::Extras);
             }
+        }
+        if matches!(last, "movies" | "films") || (matches!(last, "movie" | "film") && (n.contains("- ") || tokens.len() <= 3)) {
+            return Some(SubfolderKind::Movies);
         }
         if matches!(last, "specials" | "ovas" | "oads") || (matches!(last, "ova" | "oad") && n.contains("- ")) {
             return Some(SubfolderKind::Specials);
@@ -430,6 +479,7 @@ pub fn classify_subfolder(name: &str) -> Option<SubfolderKind> {
 pub enum SubfolderKind {
     Specials,
     Extras,
+    Movies,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,8 +750,28 @@ mod tests {
         assert_eq!(classify_subfolder("Movie 01 Extras"), Some(SubfolderKind::Extras));
         assert_eq!(classify_subfolder("Other"), Some(SubfolderKind::Extras));
         assert_eq!(classify_subfolder("[StudioEncode] Show Title - S2 - Second Season"), None);
-        assert_eq!(classify_subfolder("[StudioEncode] Show Title - Movies"), None);
+        assert_eq!(classify_subfolder("[StudioEncode] Show Title - Movies"), Some(SubfolderKind::Movies));
+        assert_eq!(classify_subfolder("[StudioEncode] Code Geass Movies"), Some(SubfolderKind::Movies));
+        assert_eq!(classify_subfolder("[StudioEncode] Code Geass Openings & Endings"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("[StudioEncode] Code Geass OVAs"), Some(SubfolderKind::Specials));
+        assert_eq!(classify_subfolder("[StudioEncode] Code Geass Extras"), Some(SubfolderKind::Extras));
+        assert_eq!(classify_subfolder("[StudioEncode] Code Geass S1"), None);
         assert_eq!(classify_subfolder("Season 2"), None);
+
+        let stage_ep = parse_filename("[StudioEncode] Code Geass - Stage 01 - The Day a New Demon Was Born [1080p].mkv");
+        assert_eq!(stage_ep.title, "Code Geass");
+        assert_eq!(stage_ep.episode, Some(1));
+        let turn_ep = parse_filename("[StudioEncode] Code Geass R2 - Turn 05 - Knight of Rounds [1080p].mkv");
+        assert_eq!(turn_ep.episode, Some(5));
+        let frac_sxxeyy = parse_filename("[StudioEncode] Code Geass - S01E08.5 [1080p].mkv");
+        assert_eq!(frac_sxxeyy.season, Some(1));
+        assert_eq!(frac_sxxeyy.episode, Some(8));
+        assert!(frac_sxxeyy.episode_fraction);
+
+        assert_eq!(
+            clean_media_stem("[StudioEncode] Code Geass - Movie 01 - Initiation [BD 1080p].mkv"),
+            "Code Geass - Initiation"
+        );
 
         let op = parse_filename("[StudioEncode] Show Title S1 - Opening (DC).mkv");
         assert!(op.extra);

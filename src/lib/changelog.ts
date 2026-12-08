@@ -16,10 +16,27 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.5",
+    title: "Better Multi-Season Pack & Movie Detection",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Complete anime packs that include seasons, movies, OVAs, and openings together are now recognized cleanly as the TV series with all seasons and movies in the right place.",
+    items: [
+      {
+        type: "fix",
+        text: "Fixed a bug where multi-season anime packs that also included a Movies folder were recognized only as a movie instead of the TV series.",
+      },
+      {
+        type: "improvement",
+        text: "Improved folder recognition for Movies, Openings & Endings, and named movies or OVAs inside series packs.",
+      },
+    ],
+  },
+  {
     version: "1.0.4",
     title: "Smarter Next Episode Button Timing",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "The Next Episode button now stays out of the way until you reach your watched point near the end of an episode.",
     items: [

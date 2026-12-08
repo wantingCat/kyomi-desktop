@@ -1764,7 +1764,10 @@ fn compute_prequel_offset_for_media(conn: &Connection, anilist_id: i64) -> i64 {
 }
 
 fn is_extra_or_bonus_dir_segment(seg: &str) -> bool {
-    if crate::parser::classify_subfolder(seg).is_some() {
+    if matches!(
+        crate::parser::classify_subfolder(seg),
+        Some(crate::parser::SubfolderKind::Extras | crate::parser::SubfolderKind::Specials)
+    ) {
         return true;
     }
     let low = seg.trim().to_ascii_lowercase();

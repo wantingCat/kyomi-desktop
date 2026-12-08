@@ -79,6 +79,7 @@ pub(crate) struct GroupInfo {
     pub year: Option<u32>,
     pub season_hint: Option<u32>,
     pub special_folder: bool,
+    pub movie_folder: bool,
     pub extra_folder: bool,
 }
 
@@ -91,6 +92,7 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
 
     let sub_dirs = if dirs.len() > 1 { &dirs[1..] } else { &[][..] };
     let extra_folder = sub_dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Extras));
+    let movie_folder = sub_dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Movies));
     let special_folder = sub_dirs.iter().any(|d| parser::classify_subfolder(d) == Some(SubfolderKind::Specials));
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let root_s = root.to_string_lossy();
@@ -106,6 +108,7 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
             year: parsed.year,
             season_hint: parsed.season,
             special_folder,
+            movie_folder,
             extra_folder,
         });
     }
@@ -134,6 +137,7 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
             year: parsed.year,
             season_hint,
             special_folder,
+            movie_folder,
             extra_folder,
         })
     } else {
@@ -146,6 +150,7 @@ pub(crate) fn compute_group(root: &Path, path: &Path, parsed: &Parsed) -> Option
             year: pf.year.or(parsed.year),
             season_hint,
             special_folder,
+            movie_folder,
             extra_folder,
         })
     }
@@ -254,6 +259,8 @@ fn sync_files(st: &AppState, found: &[Found], libraries: &[i64]) -> Result<usize
         let is_extra = parsed.extra || g.extra_folder;
         let special_hint: Option<&str> = if is_extra {
             Some("extra")
+        } else if g.movie_folder {
+            Some("movie")
         } else if g.special_folder {
             Some("special")
         } else {
@@ -308,6 +315,44 @@ struct PendingGroup {
     hints: MatchHints,
 }
 
+pub(crate) fn compute_group_hints(files: &[(Parsed, Option<String>)], year: Option<u32>) -> MatchHints {
+    let has_regular = files.iter().any(|(p, s)| !p.extra && s.as_deref() != Some("extra"));
+    let target_files: Vec<&(Parsed, Option<String>)> = if has_regular {
+        files.iter().filter(|(p, s)| !p.extra && s.as_deref() != Some("extra")).collect()
+    } else {
+        files.iter().collect()
+    };
+    let has_series_episodes = target_files.iter().any(|(p, s)| {
+        p.episode.is_some()
+            && p.special.is_none()
+            && !matches!(s.as_deref(), Some("special" | "movie" | "extra"))
+    });
+    let main_files: Vec<&(Parsed, Option<String>)> = target_files
+        .iter()
+        .copied()
+        .filter(|(p, s)| {
+            s.as_deref() != Some("special")
+                && !matches!(p.special, Some(SpecialKind::Ova | SpecialKind::Special | SpecialKind::Ona))
+        })
+        .collect();
+    let movie = !has_series_episodes
+        && !main_files.is_empty()
+        && (main_files
+            .iter()
+            .all(|(p, s)| p.special == Some(SpecialKind::Movie) || s.as_deref() == Some("movie"))
+            || (main_files.len() == 1
+                && main_files[0].0.episode.is_none()
+                && main_files[0].0.special.is_none()));
+    let special = !has_series_episodes
+        && !movie
+        && !target_files.is_empty()
+        && target_files.iter().all(|(p, s)| {
+            s.as_deref() == Some("special")
+                || matches!(p.special, Some(SpecialKind::Ova | SpecialKind::Special | SpecialKind::Ona))
+        });
+    MatchHints { year, movie, special }
+}
+
 fn pending_groups(st: &AppState, libraries: &[i64]) -> Result<Vec<PendingGroup>> {
     let conn = st.db_read();
     let mut stmt = conn.prepare_cached(
@@ -328,17 +373,8 @@ fn pending_groups(st: &AppState, libraries: &[i64]) -> Result<Vec<PendingGroup>>
             .filter_map(|r| r.ok())
             .filter_map(|(p, s)| serde_json::from_str::<Parsed>(&p).ok().map(|p| (p, s)))
             .collect();
-        let has_regular = files.iter().any(|(p, s)| !p.extra && s.as_deref() != Some("extra"));
-        let target_files: Vec<&(Parsed, Option<String>)> = if has_regular {
-            files.iter().filter(|(p, s)| !p.extra && s.as_deref() != Some("extra")).collect()
-        } else {
-            files.iter().collect()
-        };
-        let movie = target_files.iter().any(|(p, _)| p.special == Some(SpecialKind::Movie))
-            || (target_files.len() == 1 && target_files[0].0.episode.is_none() && target_files[0].0.special.is_none());
-        let special = !target_files.is_empty()
-            && target_files.iter().all(|(p, s)| s.as_deref() == Some("special") || matches!(p.special, Some(SpecialKind::Ova | SpecialKind::Special | SpecialKind::Ona)));
-        out.push(PendingGroup { id, title_guess, title_full, year, hints: MatchHints { year, movie, special } });
+        let hints = compute_group_hints(&files, year);
+        out.push(PendingGroup { id, title_guess, title_full, year, hints });
     }
     Ok(out)
 }
@@ -397,16 +433,18 @@ async fn match_group(st: &AppState, g: &PendingGroup) -> Result<()> {
 struct PendingFile {
     id: i64,
     base: i64,
+    file_name: String,
     parsed: Parsed,
     season: Option<u32>,
     special_folder: bool,
+    movie_folder: bool,
     extra_folder: bool,
 }
 
 fn pending_files(st: &AppState) -> Result<Vec<PendingFile>> {
     let conn = st.db_read();
     let mut stmt = conn.prepare_cached(
-        "SELECT f.id, g.anilist_id, f.parsed, f.season_hint, f.special_hint
+        "SELECT f.id, g.anilist_id, f.path, f.parsed, f.season_hint, f.special_hint
          FROM local_files f JOIN match_groups g ON g.id = f.group_id
          WHERE f.anilist_id IS NULL AND g.anilist_id IS NOT NULL",
     )?;
@@ -416,18 +454,25 @@ fn pending_files(st: &AppState) -> Result<Vec<PendingFile>> {
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<u32>>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<u32>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .filter_map(|r| r.ok())
-        .filter_map(|(id, base, p, season, sh)| {
+        .filter_map(|(id, base, path, p, season, sh)| {
+            let file_name = Path::new(&path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
             serde_json::from_str::<Parsed>(&p).ok().map(|parsed| PendingFile {
                 id,
                 base,
+                file_name,
                 parsed,
                 season,
                 special_folder: sh.as_deref() == Some("special"),
+                movie_folder: sh.as_deref() == Some("movie"),
                 extra_folder: sh.as_deref() == Some("extra"),
             })
         })
@@ -480,7 +525,9 @@ pub async fn run_scan(app: &AppHandle, st: &Arc<AppState>, library_id: Option<i6
             FileHints {
                 season: f.season,
                 special_folder: f.special_folder,
+                movie_folder: f.movie_folder,
                 extra_folder: f.extra_folder,
+                file_name: &f.file_name,
                 parsed: &f.parsed,
             },
         )
@@ -793,4 +840,118 @@ async fn download_artwork(app: &AppHandle, st: &Arc<AppState>, owned: &[i64]) ->
     }
     let _ = app.emit("library-changed", ());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_season_pack_with_movies_ovas_and_openings_matches_tv_not_movie() {
+        let root = Path::new("/library");
+        let pack = "[EncoderGroup] Code Geass - Hangyaku no Lelouch (Lelouch of the Rebellion) (Seasons 1-2 + Movies + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]";
+
+        let samples: &[(&str, &str)] = &[
+            ("[EncoderGroup] Code Geass S1", "[EncoderGroup] Code Geass - S01E01.mkv"),
+            ("[EncoderGroup] Code Geass S1", "[EncoderGroup] Code Geass - S01E25.mkv"),
+            ("[EncoderGroup] Code Geass S2", "[EncoderGroup] Code Geass - S02E01.mkv"),
+            ("[EncoderGroup] Code Geass Movies", "[EncoderGroup] Code Geass - Movie 01 - Initiation.mkv"),
+            ("[EncoderGroup] Code Geass Movies", "[EncoderGroup] Code Geass - Fukkatsu no Lelouch.mkv"),
+            ("[EncoderGroup] Code Geass OVAs", "[EncoderGroup] Code Geass - Nunnally in Wonderland.mkv"),
+            ("[EncoderGroup] Code Geass Openings & Endings", "[EncoderGroup] Code Geass - OP1.mkv"),
+            ("[EncoderGroup] Code Geass Extras", "[EncoderGroup] Code Geass - Picture Drama 01.mkv"),
+        ];
+
+        let mut parsed_files = Vec::new();
+        for (sub, file) in samples {
+            let p = parser::parse_filename(file);
+            let full = root.join(pack).join(sub).join(file);
+            let g = compute_group(root, &full, &p).expect("group");
+            assert_eq!(g.title_guess, "Code Geass - Hangyaku no Lelouch");
+            if sub.ends_with("S1") {
+                assert_eq!(g.season_hint, Some(1));
+                assert!(!g.extra_folder && !g.movie_folder && !g.special_folder);
+            } else if sub.ends_with("S2") {
+                assert_eq!(g.season_hint, Some(2));
+                assert!(!g.extra_folder && !g.movie_folder && !g.special_folder);
+            } else if sub.ends_with("Movies") {
+                assert!(g.movie_folder && !g.extra_folder);
+            } else if sub.ends_with("OVAs") {
+                assert!(g.special_folder && !g.extra_folder);
+            } else {
+                assert!(g.extra_folder, "expected {sub} to be classified as extras");
+            }
+            let sh = if p.extra || g.extra_folder {
+                Some("extra".to_string())
+            } else if g.movie_folder {
+                Some("movie".to_string())
+            } else if g.special_folder {
+                Some("special".to_string())
+            } else {
+                None
+            };
+            parsed_files.push((p, sh));
+        }
+
+        // Pack has S1/S2 TV episodes alongside Movies/OVAs/Extras: must NOT set movie hint!
+        let hints = compute_group_hints(&parsed_files, None);
+        assert!(!hints.movie, "multi-season pack with movies subfolder must not be hinted as a movie");
+        assert!(!hints.special);
+
+        let tv: crate::providers::AlMedia = serde_json::from_value(serde_json::json!({
+            "id": 1575,
+            "format": "TV",
+            "title": {
+                "romaji": "Code Geass: Hangyaku no Lelouch",
+                "english": "Code Geass: Lelouch of the Rebellion"
+            }
+        }))
+        .unwrap();
+        let movie: crate::providers::AlMedia = serde_json::from_value(serde_json::json!({
+            "id": 97880,
+            "format": "MOVIE",
+            "title": {
+                "romaji": "Code Geass: Hangyaku no Lelouch I: Koudou",
+                "english": "Code Geass: Lelouch of the Rebellion I - Initiation"
+            }
+        }))
+        .unwrap();
+
+        let (winner, _) = matcher::best_candidate(
+            "Code Geass - Hangyaku no Lelouch",
+            Some("Code Geass - Hangyaku no Lelouch"),
+            &[tv, movie],
+            hints,
+        )
+        .unwrap();
+        assert_eq!(winner, 0, "TV series must beat movie candidate for multi-season pack");
+    }
+
+    #[test]
+    fn group_hints_still_detect_standalone_movies_trilogies_and_ovas() {
+        // Standalone movie with an extra trailer
+        let standalone = vec![
+            (parser::parse_filename("[Group] Kimi no Na wa. (2016) [BD 1080p].mkv"), None),
+            (parser::parse_filename("[Group] Kimi no Na wa. - Trailer.mkv"), Some("extra".into())),
+        ];
+        let h1 = compute_group_hints(&standalone, Some(2016));
+        assert!(h1.movie && !h1.special);
+
+        // Movie trilogy folder (all movies, no TV episodes)
+        let trilogy = vec![
+            (parser::parse_filename("[Group] Show - Movie 01 [1080p].mkv"), Some("movie".into())),
+            (parser::parse_filename("[Group] Show - Movie 02 [1080p].mkv"), Some("movie".into())),
+            (parser::parse_filename("[Group] Show - Movie 03 [1080p].mkv"), Some("movie".into())),
+        ];
+        let h2 = compute_group_hints(&trilogy, None);
+        assert!(h2.movie && !h2.special);
+
+        // OVA-only folder
+        let ovas = vec![
+            (parser::parse_filename("[Group] Show OVA 01.mkv"), Some("special".into())),
+            (parser::parse_filename("[Group] Show OVA 02.mkv"), Some("special".into())),
+        ];
+        let h3 = compute_group_hints(&ovas, None);
+        assert!(!h3.movie && h3.special);
+    }
 }

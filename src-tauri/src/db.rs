@@ -528,7 +528,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 3; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 4; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -566,6 +566,36 @@ fn migrate(conn: &Connection) -> Result<()> {
              DELETE FROM local_files;
              UPDATE qbit_downloads SET priorities_applied = 0;
              PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
+    if version < 4 {
+        // Repair auto-matched series packs that were previously matched to a Movie because they
+        // also contained a Movies subfolder alongside regular numbered episodes, and re-index
+        // files inside Movies / Openings & Endings subfolders so updated hints apply cleanly.
+        conn.execute_batch(
+            "BEGIN;
+             UPDATE match_groups
+             SET anilist_id = NULL, confidence = NULL, attempted = 0
+             WHERE manual = 0
+               AND anilist_id IN (SELECT anilist_id FROM media WHERE format = 'MOVIE')
+               AND EXISTS (
+                   SELECT 1 FROM local_files lf
+                   WHERE lf.group_id = match_groups.id
+                     AND lf.parsed LIKE '%\"episode\":%'
+                     AND lf.parsed NOT LIKE '%\"episode\":null%'
+                     AND lf.parsed LIKE '%\"special\":null%'
+                     AND COALESCE(lf.special_hint, '') != 'extra'
+               );
+             DELETE FROM local_files
+             WHERE group_id IN (SELECT id FROM match_groups WHERE anilist_id IS NULL AND manual = 0)
+                OR LOWER(path) LIKE '%/movies/%'
+                OR LOWER(path) LIKE '%\\movies\\%'
+                OR LOWER(path) LIKE '% movies/%'
+                OR LOWER(path) LIKE '% movies\\%'
+                OR LOWER(path) LIKE '%openings & endings%'
+                OR LOWER(path) LIKE '%openings and endings%';
+             PRAGMA user_version = 4;
              COMMIT;",
         )?;
     }
@@ -698,11 +728,12 @@ pub struct RelationLite {
     pub format: Option<String>,
     pub media_type: Option<String>,
     pub episodes: Option<i64>,
+    pub title: Option<String>,
 }
 
 pub fn relations(conn: &Connection, id: i64) -> Result<Vec<RelationLite>> {
     let mut stmt = conn.prepare(
-        "SELECT related_id, relation_type, format, media_type, episodes FROM media_relations WHERE anilist_id = ?1",
+        "SELECT related_id, relation_type, format, media_type, episodes, title FROM media_relations WHERE anilist_id = ?1",
     )?;
     let rows = stmt
         .query_map([id], |r| {
@@ -712,6 +743,7 @@ pub fn relations(conn: &Connection, id: i64) -> Result<Vec<RelationLite>> {
                 format: r.get(2)?,
                 media_type: r.get(3)?,
                 episodes: r.get(4)?,
+                title: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

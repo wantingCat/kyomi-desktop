@@ -485,15 +485,19 @@ pub async fn franchise_chain(st: &AppState, base: i64) -> Result<Vec<i64>> {
     Ok(chain)
 }
 
-/// Chronologically ordered `MOVIE` entries across the franchise graph for `base`
-/// (`Movie 01` -> `movies[0]`, `Movie 02` -> `movies[1]`, etc.).
-pub async fn franchise_movies(st: &AppState, base: i64) -> Result<Vec<i64>> {
+/// Chronologically ordered `MOVIE` entries across the franchise graph for `base`.
+/// Returns `(mainline_movies, all_movies)` where `mainline_movies` are reached strictly via
+/// `PREQUEL | SEQUEL | SUMMARY | PARENT` edges (excluding `SIDE_STORY` spin-off movies so
+/// generic `Movie 01` numbering targets the mainline movies before spin-offs).
+pub async fn franchise_movies(st: &AppState, base: i64) -> Result<(Vec<i64>, Vec<i64>)> {
     let mut visited: HashSet<i64> = HashSet::new();
-    let mut queue: VecDeque<i64> = VecDeque::new();
-    queue.push_back(base);
+    let mut mainline: HashSet<i64> = HashSet::new();
+    let mut queue: VecDeque<(i64, bool)> = VecDeque::new();
+    queue.push_back((base, true));
     visited.insert(base);
+    mainline.insert(base);
 
-    while let Some(cur) = queue.pop_front() {
+    while let Some((cur, is_main)) = queue.pop_front() {
         if visited.len() > 40 {
             break;
         }
@@ -503,29 +507,108 @@ pub async fn franchise_movies(st: &AppState, base: i64) -> Result<Vec<i64>> {
             if r.media_type.as_deref().unwrap_or("ANIME") != "ANIME" {
                 continue;
             }
-            if matches!(
+            let edge_main = matches!(
                 r.relation_type.as_str(),
-                "PREQUEL" | "SEQUEL" | "SUMMARY" | "SIDE_STORY" | "PARENT"
-            ) && visited.insert(r.related_id)
-            {
-                queue.push_back(r.related_id);
+                "PREQUEL" | "SEQUEL" | "SUMMARY" | "PARENT"
+            );
+            let edge_any = edge_main || r.relation_type == "SIDE_STORY";
+            if !edge_any {
+                continue;
+            }
+            let next_main = is_main && edge_main;
+            if next_main {
+                mainline.insert(r.related_id);
+            }
+            if visited.insert(r.related_id) {
+                queue.push_back((r.related_id, next_main));
             }
         }
     }
 
     let conn = st.db_read();
-    let mut movie_entries = Vec::new();
+    let mut all_entries = Vec::new();
+    let mut main_entries = Vec::new();
     for id in &visited {
         if let Some(m) = db::media_lite(&conn, *id)? {
             if m.format.as_deref() == Some("MOVIE") {
                 let start = m.start_date.clone().unwrap_or_else(|| "9999".into());
                 let year = m.season_year.unwrap_or(9999);
-                movie_entries.push((*id, start, year));
+                if mainline.contains(id) {
+                    main_entries.push((*id, start.clone(), year));
+                }
+                all_entries.push((*id, start, year));
             }
         }
     }
-    movie_entries.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
-    Ok(movie_entries.into_iter().map(|(id, ..)| id).collect())
+    main_entries.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
+    all_entries.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
+    Ok((
+        main_entries.into_iter().map(|(id, ..)| id).collect(),
+        all_entries.into_iter().map(|(id, ..)| id).collect(),
+    ))
+}
+
+fn best_media_title_match(
+    conn: &Connection,
+    candidates: &[(i64, Option<String>)],
+    file_name: &str,
+    min_score: f64,
+    min_margin: f64,
+) -> Option<i64> {
+    if candidates.is_empty() || file_name.trim().is_empty() {
+        return None;
+    }
+    let stem = crate::parser::clean_media_stem(file_name);
+    if stem.chars().count() < 3 {
+        return None;
+    }
+    let mut scored: Vec<(i64, f64)> = Vec::with_capacity(candidates.len());
+    for (id, fallback_title) in candidates {
+        let mut titles: Vec<String> = Vec::new();
+        if let Ok((r, e, n, syn_json)) = conn.query_row(
+            "SELECT title_romaji, title_english, title_native, synonyms FROM media WHERE anilist_id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        ) {
+            if let Some(t) = r { titles.push(t); }
+            if let Some(t) = e { titles.push(t); }
+            if let Some(t) = n { titles.push(t); }
+            if let Some(sj) = syn_json {
+                if let Ok(syns) = serde_json::from_str::<Vec<String>>(&sj) {
+                    titles.extend(syns);
+                }
+            }
+        }
+        if let Some(ft) = fallback_title {
+            if !ft.trim().is_empty() {
+                titles.push(ft.clone());
+            }
+        }
+        let best = titles
+            .iter()
+            .map(|t| crate::matcher::similarity(&stem, t))
+            .fold(0.0_f64, f64::max);
+        scored.push((*id, best));
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (top_id, top_score) = *scored.first()?;
+    if top_score < min_score {
+        return None;
+    }
+    if scored.len() > 1 {
+        let second_score = scored[1].1;
+        if top_score - second_score < min_margin {
+            return None;
+        }
+    }
+    Some(top_id)
 }
 
 fn episode_count(conn: &Connection, id: i64) -> Option<i64> {
@@ -592,7 +675,9 @@ async fn resolve_season_bonus_ova(
 pub struct FileHints<'a> {
     pub season: Option<u32>,
     pub special_folder: bool,
+    pub movie_folder: bool,
     pub extra_folder: bool,
+    pub file_name: &'a str,
     pub parsed: &'a Parsed,
 }
 
@@ -607,21 +692,33 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
     let base_format = lite.format.clone().unwrap_or_default();
     let base_eps = episode_count(&st.db_read(), base);
 
-    if p.special == Some(SpecialKind::Movie) && base_format != "MOVIE" {
-        let movies = franchise_movies(st, base).await?;
-        if let Some(m_num) = p.special_number.filter(|&n| n >= 1) {
+    if p.special == Some(SpecialKind::Movie) || h.movie_folder {
+        let (mainline_movies, all_movies) = franchise_movies(st, base).await?;
+        let cands: Vec<(i64, Option<String>)> = all_movies.iter().map(|&id| (id, None)).collect();
+        let matched_movie = best_media_title_match(&st.db_read(), &cands, h.file_name, 0.72, 0.04);
+        if let Some(movie_id) = matched_movie {
+            ensure_episodes(st, movie_id).await?;
+            return Ok(Some((movie_id, "1".into())));
+        }
+        if let Some(m_num) = p.special_number.or(p.episode).filter(|&n| n >= 1) {
             let idx = (m_num as usize) - 1;
-            if let Some(&movie_id) = movies.get(idx) {
+            if let Some(&movie_id) = mainline_movies.get(idx).or_else(|| all_movies.get(idx)) {
                 ensure_episodes(st, movie_id).await?;
                 return Ok(Some((movie_id, "1".into())));
             }
-            if m_num == 1 && movies.len() == 1 {
-                ensure_episodes(st, movies[0]).await?;
-                return Ok(Some((movies[0], "1".into())));
+            if m_num == 1 && all_movies.len() == 1 {
+                ensure_episodes(st, all_movies[0]).await?;
+                return Ok(Some((all_movies[0], "1".into())));
             }
-        } else if movies.len() == 1 {
-            ensure_episodes(st, movies[0]).await?;
-            return Ok(Some((movies[0], "1".into())));
+        } else if mainline_movies.len() == 1 {
+            ensure_episodes(st, mainline_movies[0]).await?;
+            return Ok(Some((mainline_movies[0], "1".into())));
+        } else if all_movies.len() == 1 {
+            ensure_episodes(st, all_movies[0]).await?;
+            return Ok(Some((all_movies[0], "1".into())));
+        }
+        if base_format == "MOVIE" {
+            return Ok(Some((base, "1".into())));
         }
         return Ok(None);
     }
@@ -669,6 +766,35 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
                 ensure_media(st, pool[0].related_id).await?;
                 ensure_episodes(st, pool[0].related_id).await?;
                 return Ok(Some((pool[0].related_id, num.to_string())));
+            }
+        } else if !h.file_name.is_empty() {
+            // Match named OVAs/theatrical OVAs placed inside an `OVAs` folder (e.g. Nunnally in Wonderland, Akito the Exiled)
+            let mut title_cands: Vec<(i64, Option<String>)> = pool
+                .iter()
+                .map(|r| (r.related_id, r.title.clone()))
+                .collect();
+            for r in &rels {
+                if r.media_type.as_deref().unwrap_or("ANIME") == "ANIME"
+                    && r.relation_type == "SIDE_STORY"
+                    && r.format.as_deref() == Some("MOVIE")
+                    && !title_cands.iter().any(|(id, _)| *id == r.related_id)
+                {
+                    title_cands.push((r.related_id, r.title.clone()));
+                }
+            }
+            let matched_ova = best_media_title_match(&st.db_read(), &title_cands, h.file_name, 0.78, 0.05);
+            if let Some(matched_id) = matched_ova {
+                let matched_rel = rels.iter().find(|r| r.related_id == matched_id);
+                let num = if matched_rel.and_then(|r| r.format.as_deref()) == Some("MOVIE") {
+                    1
+                } else {
+                    n.unwrap_or(1)
+                };
+                if matched_rel.and_then(|r| r.episodes).map_or(true, |e| num <= e) {
+                    ensure_media(st, matched_id).await?;
+                    ensure_episodes(st, matched_id).await?;
+                    return Ok(Some((matched_id, num.to_string())));
+                }
             }
         }
         return Ok(n.map(|n| (base, format!("S{n}"))));
@@ -728,4 +854,46 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
     let start = chain.iter().position(|i| *i == base).unwrap_or(0);
     let (id, n) = rollover(st, &chain, start, ep).await;
     Ok(Some((id, n.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_media_title_match_distinguishes_franchise_movies_and_defers_generic() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate_for_tests(&conn).unwrap();
+        for (id, romaji, english) in [
+            (97880_i64, "Code Geass: Hangyaku no Lelouch I: Koudou", "Code Geass: Lelouch of the Rebellion I - Initiation"),
+            (101812, "Code Geass: Hangyaku no Lelouch II: Handou", "Code Geass: Lelouch of the Rebellion II - Transgression"),
+            (101813, "Code Geass: Hangyaku no Lelouch III: Oudou", "Code Geass: Lelouch of the Rebellion III - Glorification"),
+            (97881, "Code Geass: Fukkatsu no Lelouch", "Code Geass: Lelouch of the Re;surrection"),
+        ] {
+            conn.execute(
+                "INSERT INTO media (anilist_id, title_romaji, title_english, format, fetched_at) VALUES (?1, ?2, ?3, 'MOVIE', 1)",
+                params![id, romaji, english],
+            )
+            .unwrap();
+        }
+        let cands = vec![(97880, None), (101812, None), (101813, None), (97881, None)];
+
+        assert_eq!(
+            best_media_title_match(&conn, &cands, "[EncoderGroup] Code Geass - Movie 01 - Initiation [1080p].mkv", 0.72, 0.04),
+            Some(97880)
+        );
+        assert_eq!(
+            best_media_title_match(&conn, &cands, "[EncoderGroup] Code Geass - Hangyaku no Lelouch II - Handou.mkv", 0.72, 0.04),
+            Some(101812)
+        );
+        assert_eq!(
+            best_media_title_match(&conn, &cands, "[EncoderGroup] Code Geass - Fukkatsu no Lelouch [BD 1080p].mkv", 0.72, 0.04),
+            Some(97881)
+        );
+        // Generic numbered movie with no subtitle defers to special_number index fallback
+        assert_eq!(
+            best_media_title_match(&conn, &cands, "[EncoderGroup] Code Geass - Movie 01 [1080p].mkv", 0.72, 0.04),
+            None
+        );
+    }
 }
