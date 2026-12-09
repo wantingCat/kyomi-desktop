@@ -706,34 +706,43 @@ export interface DictProgressPayload {
 export interface TermHit {
   expression: string;
   reading: string;
-  matchedText: string;
-  deinflectionReasons: string[];
   furigana: FuriganaSegment[];
-  glossaries: { dictTitle: string; definitions: string[] }[];
-  posTags: string;
+  matchedText: string;
+  matchLen: number;
+  deinflectionReasons: string[];
+  definitionTags: string[];
+  termTags: string[];
+  rules: string[];
+  glossaries: string[];
+  dictionaryTitle: string;
+  score: number;
   frequencies: string[];
   pitches: PitchAccent[];
-  score: number;
   wordStatus: string | null;
   lookupCount: number;
 }
 
 export interface KanjiHit {
   character: string;
-  onyomi: string;
-  kunyomi: string;
+  onyomi: string[];
+  kunyomi: string[];
   meanings: string[];
-  jlpt: string | null;
-  grade: string | null;
-  strokes: string | null;
-  freqRank: string | null;
+  tags: string[];
+  stats: Record<string, string>;
+  dictionaryTitle: string;
 }
 
 export interface LookupResult {
-  hasDictionaries: boolean;
-  matchedLen: number;
+  matchedText: string;
+  matchLen: number;
   terms: TermHit[];
   kanji: KanjiHit[];
+}
+
+export interface QuickDictOpenPayload {
+  shortcut: string;
+  corner: "bottom-right" | "top-right" | string;
+  hideOnBlur: boolean;
 }
 
 export interface ImmersionContextItem {
@@ -1088,6 +1097,10 @@ export const api = {
     invoke<string>("anilist_start_oauth", { clientId: clientId ?? null }),
   anilistDisconnect: () => invoke<AnilistAccount>("anilist_disconnect"),
   anilistSyncNow: () => invoke<AnilistSyncReport>("anilist_sync_now"),
+  setQuickDictShortcut: (enabled: boolean, shortcut: string) =>
+    invoke<void>("set_quick_dict_shortcut", { enabled, shortcut }),
+  toggleQuickDict: () => invoke<void>("toggle_quick_dict"),
+  hideQuickDict: () => invoke<void>("hide_quick_dict"),
 
   // Downloader (qBittorrent + RSS/Torznab + SeaDex)
   qbitStatus: () => invoke<QbitStatus>("qbit_status"),
@@ -1162,4 +1175,9 @@ export const events = {
     safeListen<MobileTransferProgress>("mobile-transfer-progress", cb),
   onPrefsChanged: (cb: () => void) => safeListen<void>("prefs-changed", cb),
   onOpenSettings: (cb: (tab: string) => void) => safeListen<string>("open-settings", cb),
+  onQuickDictOpen: (cb: (p: QuickDictOpenPayload) => void) =>
+    safeListen<QuickDictOpenPayload>("quick-dict-open", cb),
+  onQuickDictPrefs: (cb: (p: QuickDictOpenPayload) => void) =>
+    safeListen<QuickDictOpenPayload>("quick-dict-prefs", cb),
+  onQuickDictBlur: (cb: () => void) => safeListen<void>("quick-dict-blur", cb),
 };

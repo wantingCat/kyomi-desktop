@@ -21,8 +21,10 @@
 
   let { children } = $props();
   let main: HTMLElement | undefined = $state();
+  const isQuickDict = $derived(page.url.pathname === "/quick-dict");
 
   onMount(() => {
+    if (page.url.pathname === "/quick-dict") return;
     let unsubOpenSettings: (() => void) | undefined;
     void (async () => {
       await app.init();
@@ -38,6 +40,7 @@
   });
 
   afterNavigate(({ type, from, to }) => {
+    if (to?.url.pathname === "/quick-dict") return;
     const samePath = !!from?.url && !!to?.url && from.url.pathname === to.url.pathname;
     if (type !== "popstate" && !samePath) {
       main?.scrollTo({ top: 0, behavior: "instant" });
@@ -45,10 +48,15 @@
   });
 
   $effect(() => {
-    detailsModal.syncFromUrl(page.url);
+    if (!isQuickDict) {
+      detailsModal.syncFromUrl(page.url);
+    }
   });
 </script>
 
+{#if isQuickDict}
+  {@render children()}
+{:else}
 <div class="shell">
   {#if app.loaded && ((app.libraries.length > 0 && app.onboardingDone) || page.url.pathname !== "/")}
     <TopBar />
@@ -85,6 +93,7 @@
 {/if}
 
 <Toasts />
+{/if}
 
 <style>
   .shell {

@@ -509,6 +509,11 @@ pub const DEFAULT_PREFS: &[(&str, &str)] = &[
     ("pref.player_preview_thumbs", "1"),
     ("pref.player_osc_duration", "2000"),
     ("pref.player_auto_fit", "0"),
+    // Global Quick Dictionary Popup preferences
+    ("pref.quick_dict_enabled", "1"),
+    ("pref.quick_dict_shortcut", "Alt+Shift+D"),
+    ("pref.quick_dict_corner", "bottom-right"),
+    ("pref.quick_dict_hide_on_blur", "1"),
 ];
 
 pub fn seed_default_prefs_if_missing(conn: &Connection) -> Result<()> {

@@ -15,6 +15,7 @@ pub mod player;
 pub mod player_bridge;
 pub mod providers;
 pub mod qbit;
+pub mod quick_dict;
 pub mod scan;
 pub mod service;
 pub mod store;
@@ -110,6 +111,7 @@ fn perform_graceful_shutdown(app_handle: &tauri::AppHandle) {
         let conn = st_arc.db();
         let _ = subtitles::cleanup_watched_subtitles(&conn, &st_arc.data_dir);
     }
+    quick_dict::close_popup(app_handle);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -162,7 +164,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init());
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     builder
         .setup(move |app| {
             #[cfg_attr(not(debug_assertions), allow(unused_mut))]
@@ -237,6 +241,7 @@ pub fn run() {
             qbit::start_progress_poller(app.handle().clone(), state.clone());
             indexers::start_rss_poller(app.handle().clone(), state.clone());
             player::warm_standby_delayed(app.handle().clone(), state.clone(), 2500);
+            quick_dict::init_from_db(app.handle(), &state);
 
             #[cfg(desktop)]
             {
@@ -244,6 +249,7 @@ pub fn run() {
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
                 let show_item = MenuItem::with_id(app, "show", "Open Kyomi · 興味", true, None::<&str>)?;
+                let dict_item = MenuItem::with_id(app, "quick_dict", "Quick Dictionary Lookup", true, None::<&str>)?;
                 let check_item = MenuItem::with_id(
                     app,
                     "check_updates",
@@ -253,7 +259,7 @@ pub fn run() {
                 )?;
                 let sep = PredefinedMenuItem::separator(app)?;
                 let quit_item = MenuItem::with_id(app, "quit", "Quit Kyomi", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show_item, &check_item, &sep, &quit_item])?;
+                let menu = Menu::with_items(app, &[&show_item, &dict_item, &check_item, &sep, &quit_item])?;
 
                 let mut tray_builder = TrayIconBuilder::with_id("kyomi-tray")
                     .tooltip("Kyomi · 興味 — Anime Immersion Suite")
@@ -262,6 +268,9 @@ pub fn run() {
                     .on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "show" => {
                             restore_main_window(app_handle);
+                        }
+                        "quick_dict" => {
+                            quick_dict::toggle_popup(app_handle);
                         }
                         "check_updates" => {
                             if let Some(st) = app_handle.try_state::<Arc<service::AppState>>() {
@@ -346,6 +355,9 @@ pub fn run() {
             commands::settings::anilist_start_oauth,
             commands::settings::anilist_disconnect,
             commands::settings::anilist_sync_now,
+            commands::settings::set_quick_dict_shortcut,
+            commands::settings::toggle_quick_dict,
+            commands::settings::hide_quick_dict,
             // Subtitles & Jimaku Sidecars
             commands::subtitles::preview_subtitle_matches,
             commands::subtitles::apply_subtitle_matches,
@@ -398,6 +410,11 @@ pub fn run() {
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == quick_dict::WINDOW_LABEL {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 let mut minimize_to_tray = true;
                 if let Some(st) = window.try_state::<Arc<service::AppState>>() {
                     let st_arc = st.inner().clone();
@@ -420,6 +437,12 @@ pub fn run() {
                     let _ = window.hide();
                 } else if window.label() == "main" {
                     perform_graceful_shutdown(window.app_handle());
+                }
+            }
+            tauri::WindowEvent::Focused(false) => {
+                if window.label() == quick_dict::WINDOW_LABEL {
+                    use tauri::Emitter;
+                    let _ = window.emit("quick-dict-blur", ());
                 }
             }
             tauri::WindowEvent::Destroyed => {

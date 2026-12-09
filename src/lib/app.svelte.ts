@@ -31,6 +31,13 @@ interface DiscordPrefs {
   clientId: string;
 }
 
+export interface QuickDictPrefs {
+  enabled: boolean;
+  shortcut: string;
+  corner: "bottom-right" | "top-right";
+  hideOnBlur: boolean;
+}
+
 interface LaunchingEpisode {
   anilistId: number;
   epKey: string;
@@ -200,6 +207,13 @@ class AppStore {
     spoilers: false,
     buttons: true,
     clientId: "",
+  });
+
+  quickDict = $state<QuickDictPrefs>({
+    enabled: true,
+    shortcut: "Alt+Shift+D",
+    corner: "bottom-right",
+    hideOnBlur: true,
   });
 
   launching = $state<LaunchingEpisode | null>(null);
@@ -424,6 +438,12 @@ class AppStore {
         spoilers: prefs.discord_spoilers === "1",
         buttons: prefs.discord_buttons !== "0",
         clientId: prefs.discord_client_id ?? "",
+      };
+      this.quickDict = {
+        enabled: prefs.quick_dict_enabled !== "0",
+        shortcut: prefs.quick_dict_shortcut?.trim() || "Alt+Shift+D",
+        corner: prefs.quick_dict_corner === "top-right" ? "top-right" : "bottom-right",
+        hideOnBlur: prefs.quick_dict_hide_on_blur !== "0",
       };
     } catch {
       /* keep defaults */
@@ -779,6 +799,23 @@ class AppStore {
     };
     const v = typeof value === "boolean" ? (value ? "1" : "0") : String(value);
     await api.setPref(names[key], v);
+  }
+
+  async setQuickDictShortcut(enabled: boolean, shortcut: string) {
+    const clean = shortcut.trim() || this.quickDict.shortcut || "Alt+Shift+D";
+    await api.setQuickDictShortcut(enabled, clean);
+    this.quickDict.enabled = enabled;
+    this.quickDict.shortcut = clean;
+  }
+
+  async setQuickDictCorner(corner: "bottom-right" | "top-right") {
+    this.quickDict.corner = corner;
+    await api.setPref("quick_dict_corner", corner);
+  }
+
+  async setQuickDictHideOnBlur(hideOnBlur: boolean) {
+    this.quickDict.hideOnBlur = hideOnBlur;
+    await api.setPref("quick_dict_hide_on_blur", hideOnBlur ? "1" : "0");
   }
 
   /** Play a local episode with Kyomi Player (or configured external player); if missing on disk, opens the Downloader modal. */

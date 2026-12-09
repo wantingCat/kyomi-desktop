@@ -1,6 +1,6 @@
 [package]
 name = "kyomi"
-version = "1.0.5"
+version = "1.0.6"
 description = "Kyomi Desktop (興味) — Local-first Japanese anime immersion suite"
 authors = ["Kyomi contributors"]
 license = "GPL-3.0-or-later"
@@ -38,6 +38,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
+tauri-plugin-global-shortcut = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

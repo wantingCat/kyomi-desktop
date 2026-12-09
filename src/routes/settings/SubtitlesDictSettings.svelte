@@ -26,6 +26,113 @@
   let dictBusy = $state(false);
   let dictStatusMsg = $state<string | null>(null);
   let dictPct = $state(0);
+  let recordingShortcut = $state(false);
+  let shortcutError = $state<string | null>(null);
+  let shortcutSaving = $state(false);
+
+  const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
+
+  function keyEventToShortcut(e: KeyboardEvent): string | null {
+    if (MODIFIER_KEYS.has(e.key)) return null;
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+
+    let key: string | null = null;
+    const code = e.code;
+    if (/^Key[A-Z]$/.test(code)) {
+      key = code.slice(3);
+    } else if (/^Digit[0-9]$/.test(code)) {
+      key = code.slice(5);
+    } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+      key = code;
+    } else if (code === "Space") {
+      key = "Space";
+    } else if (
+      [
+        "Backquote",
+        "Minus",
+        "Equal",
+        "BracketLeft",
+        "BracketRight",
+        "Semicolon",
+        "Quote",
+        "Comma",
+        "Period",
+        "Slash",
+        "Insert",
+        "Delete",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+      ].includes(code)
+    ) {
+      key = code;
+    }
+    if (!key) return null;
+    const isFunctionKey = /^F([1-9]|1[0-2])$/.test(key);
+    if (mods.length === 0 && !isFunctionKey) return null;
+    return [...mods, key].join("+");
+  }
+
+  async function toggleQuickDictEnabled() {
+    if (shortcutSaving) return;
+    shortcutSaving = true;
+    shortcutError = null;
+    const next = !app.quickDict.enabled;
+    try {
+      await app.setQuickDictShortcut(next, app.quickDict.shortcut);
+      app.toast(
+        next
+          ? `Global Quick Dictionary enabled (${app.quickDict.shortcut}).`
+          : "Global Quick Dictionary shortcut disabled.",
+        "info",
+        3500,
+      );
+    } catch (err) {
+      shortcutError = String(err);
+    } finally {
+      shortcutSaving = false;
+    }
+  }
+
+  async function onRecordKeydown(e: KeyboardEvent) {
+    if (!recordingShortcut) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      recordingShortcut = false;
+      shortcutError = null;
+      return;
+    }
+    if (MODIFIER_KEYS.has(e.key)) return;
+    const combo = keyEventToShortcut(e);
+    if (!combo) {
+      shortcutError = "Include at least one modifier (Ctrl, Alt, or Shift) with a letter, number, Space, or F1–F12.";
+      return;
+    }
+    recordingShortcut = false;
+    shortcutSaving = true;
+    shortcutError = null;
+    try {
+      await app.setQuickDictShortcut(true, combo);
+      app.toast(`Global dictionary shortcut set to ${combo}.`, "info", 3500);
+    } catch (err) {
+      shortcutError = String(err);
+    } finally {
+      shortcutSaving = false;
+    }
+  }
+
+  async function testQuickDictPopup() {
+    try {
+      await api.toggleQuickDict();
+    } catch (err) {
+      app.toast(String(err), "error", 5000);
+    }
+  }
 
   $effect(() => {
     jimakuKeyInput = app.jimakuApiKey;
@@ -415,6 +522,125 @@
   </div>
 </section>
 
+<section class="block" id="set-quick-dict">
+  <h2 class="section-title">Global Quick Dictionary Popup <Ja text="クイック辞書" class="ja-sub" /></h2>
+  <div class="card settings-card">
+    <div class="opt-head">
+      <h3>System-Wide Japanese Lookup Hotkey</h3>
+      <p class="faint">
+        Press your global shortcut from any app — even while Kyomi is minimized to the system tray — to open a compact Japanese dictionary popup in the corner of your screen with the search box ready for typing.
+      </p>
+    </div>
+
+    <div class="rows">
+      <div class="row">
+        <div class="row-text">
+          <strong>Enable global dictionary shortcut</strong>
+          <small>Uses your shared Yomitan dictionaries above (supports both Windows Japanese IME and Romaji typing).</small>
+        </div>
+        <button
+          class="switch"
+          class:on={app.quickDict.enabled}
+          role="switch"
+          aria-checked={app.quickDict.enabled}
+          aria-label="Enable global dictionary shortcut"
+          disabled={shortcutSaving}
+          onclick={toggleQuickDictEnabled}
+          id="pref-quick-dict-enabled"
+        ><span></span></button>
+      </div>
+
+      <div class="row">
+        <div class="row-text">
+          <strong>Global hotkey</strong>
+          <small>Click the shortcut box and press your preferred key combination (e.g. Alt+Shift+D or Ctrl+Shift+Space).</small>
+        </div>
+        <div class="hotkey-controls">
+          <button
+            type="button"
+            class="hotkey-recorder"
+            class:recording={recordingShortcut}
+            disabled={shortcutSaving}
+            onclick={() => {
+              recordingShortcut = !recordingShortcut;
+              shortcutError = null;
+            }}
+            onkeydown={onRecordKeydown}
+            onblur={() => (recordingShortcut = false)}
+            id="pref-quick-dict-shortcut"
+          >
+            {#if recordingShortcut}
+              Press shortcut… (Esc)
+            {:else}
+              <kbd>{app.quickDict.shortcut}</kbd>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onclick={testQuickDictPopup}
+            id="btn-test-quick-dict"
+          >
+            <Icon name="search" size={13} /> Test Popup
+          </button>
+        </div>
+      </div>
+
+      {#if shortcutError}
+        <div class="hotkey-err" role="alert">
+          <Icon name="alert" size={14} />
+          <span>{shortcutError}</span>
+        </div>
+      {/if}
+
+      <div class="row">
+        <div class="row-text">
+          <strong>Popup screen corner</strong>
+          <small>Which right-hand corner of your active monitor the popup appears in.</small>
+        </div>
+        <div class="seg-group" role="radiogroup" aria-label="Popup screen corner">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={app.quickDict.corner === "bottom-right"}
+            role="radio"
+            aria-checked={app.quickDict.corner === "bottom-right"}
+            onclick={() => app.setQuickDictCorner("bottom-right")}
+          >
+            Bottom-right
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={app.quickDict.corner === "top-right"}
+            role="radio"
+            aria-checked={app.quickDict.corner === "top-right"}
+            onclick={() => app.setQuickDictCorner("top-right")}
+          >
+            Top-right
+          </button>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="row-text">
+          <strong>Hide when clicking outside</strong>
+          <small>Automatically dismiss the popup when you focus another window (protected while typing with Japanese IME).</small>
+        </div>
+        <button
+          class="switch"
+          class:on={app.quickDict.hideOnBlur}
+          role="switch"
+          aria-checked={app.quickDict.hideOnBlur}
+          aria-label="Hide when clicking outside"
+          onclick={() => app.setQuickDictHideOnBlur(!app.quickDict.hideOnBlur)}
+          id="pref-quick-dict-blur"
+        ><span></span></button>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="block" id="set-tracks">
   <h2 class="section-title">Default Audio &amp; Subtitle Languages <Ja text="音声・字幕" class="ja-sub" /></h2>
   <div class="card settings-card">
@@ -657,5 +883,80 @@
   .switch.on span {
     transform: translateX(22px);
     background: #fff;
+  }
+  .hotkey-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+  .hotkey-recorder {
+    min-width: 148px;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+  }
+  .hotkey-recorder:hover {
+    border-color: color-mix(in srgb, var(--neon-violet) 60%, var(--line));
+    background: var(--surface-3);
+  }
+  .hotkey-recorder.recording {
+    border-color: var(--neon-violet);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--neon-violet) 26%, transparent);
+    color: var(--neon-violet);
+  }
+  .hotkey-recorder kbd {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: 0.02em;
+  }
+  .hotkey-err {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    margin-bottom: 6px;
+    border-radius: var(--r-sm);
+    background: rgba(251, 113, 133, 0.12);
+    border: 1px solid rgba(251, 113, 133, 0.35);
+    color: #fda4af;
+    font-size: 12px;
+  }
+  .seg-group {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: var(--r-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    gap: 2px;
+    flex: none;
+  }
+  .seg-btn {
+    border: 0;
+    padding: 5px 11px;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+  }
+  .seg-btn:hover {
+    color: var(--text);
+  }
+  .seg-btn.active {
+    background: color-mix(in srgb, var(--neon-violet) 24%, var(--surface-3));
+    color: #ffffff;
   }
 </style>

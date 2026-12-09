@@ -16,10 +16,27 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.0.6",
+    title: "Global Quick Dictionary Popup",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Look up any Japanese word from anywhere on your PC with one shortcut — even while Kyomi is minimized to the system tray.",
+    items: [
+      {
+        type: "new",
+        text: "Added a global Quick Dictionary shortcut (Alt+Shift+D by default, customizable in Settings) that opens a compact dictionary popup in the corner of your screen with the search box ready for typing.",
+      },
+      {
+        type: "new",
+        text: "Type in Japanese or romaji (like taberu) to see instant definitions, furigana, pitch accent, and kanji info, and save words straight to your Vocabulary Bank.",
+      },
+    ],
+  },
+  {
     version: "1.0.5",
     title: "Better Multi-Season Pack & Movie Detection",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Complete anime packs that include seasons, movies, OVAs, and openings together are now recognized cleanly as the TV series with all seasons and movies in the right place.",
     items: [

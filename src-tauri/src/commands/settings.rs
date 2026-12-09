@@ -51,6 +51,8 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         }
     } else if clean_key.starts_with("player_") || clean_key == "watched_threshold" {
         crate::player_bridge::push_player_settings_live(&st);
+    } else if clean_key == "quick_dict_corner" || clean_key == "quick_dict_hide_on_blur" {
+        crate::quick_dict::refresh_visible_popup(&app);
     }
     if clean_key == "smart_download_priority" {
         let app_dl = app.clone();
@@ -421,4 +423,43 @@ pub async fn anilist_sync_now(
     crate::anilist_sync::sync_now(&app, st.inner())
         .await
         .map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_quick_dict_shortcut(
+    app: AppHandle,
+    st: St<'_>,
+    enabled: bool,
+    shortcut: String,
+) -> CmdResult<()> {
+    let prev = crate::quick_dict::read_config(st.inner());
+    let clean_shortcut = shortcut.trim().to_string();
+    crate::quick_dict::apply_shortcut(
+        &app,
+        enabled,
+        &clean_shortcut,
+        Some((prev.enabled, prev.shortcut)),
+    )?;
+    {
+        let conn = st.db();
+        db::set_setting(&conn, "pref.quick_dict_enabled", if enabled { "1" } else { "0" }).map_err(err)?;
+        if !clean_shortcut.is_empty() {
+            db::set_setting(&conn, "pref.quick_dict_shortcut", &clean_shortcut).map_err(err)?;
+        }
+    }
+    crate::quick_dict::refresh_visible_popup(&app);
+    crate::backup::mark_dirty();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn toggle_quick_dict(app: AppHandle) -> CmdResult<()> {
+    crate::quick_dict::toggle_popup(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hide_quick_dict(app: AppHandle) -> CmdResult<()> {
+    crate::quick_dict::hide_popup(&app);
+    Ok(())
 }
