@@ -2138,13 +2138,22 @@ pub fn shutdown_standby(st: &AppState) {
 pub fn warm_standby_delayed(_app: AppHandle, st: Arc<AppState>, delay_ms: u64) {
     static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LAST_WARMUP_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const MIN_INTERVAL_SECS: u64 = 30 * 60;
+    const MIN_INTERVAL_SECS: u64 = 12 * 60;
 
     tauri::async_runtime::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         if st.window_hidden_to_tray.load(Ordering::SeqCst) {
+            return;
+        }
+        // Never spawn warmup while an episode is actively playing
+        if st
+            .active_playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return;
         }
         if !is_prewarm_enabled(&st.db_read()) {
@@ -2218,7 +2227,7 @@ struct LaunchSpec {
     start: f64,
     track_prefs: EffectiveTrackPrefs,
     linked_subs: Vec<String>,
-    has_next_ep: bool,
+    has_next_ep: Option<bool>,
 }
 
 fn spawn_player_process(
@@ -2420,7 +2429,7 @@ pub fn play_with_extra_subs(
     ep: Ep,
     extra_subs: Vec<String>,
 ) -> Result<()> {
-    let (p, start, track_prefs, mut linked_subs, has_next_ep) = {
+    let (p, start, track_prefs, mut linked_subs) = {
         let conn = st.db_read();
         let p = prefs(&conn);
         let start = if p.resume { resume_point(saved_progress(&conn, ep.anilist_id, &ep.ep_key), p.threshold) } else { 0.0 };
@@ -2437,8 +2446,7 @@ pub fn play_with_extra_subs(
                 linked_subs.push(sc.to_string_lossy().to_string());
             }
         }
-        let has_next_ep = next_episode(&conn, &ep).is_some();
-        (p, start, track_prefs, linked_subs, has_next_ep)
+        (p, start, track_prefs, linked_subs)
     };
     for s in extra_subs {
         if !s.trim().is_empty() && !linked_subs.contains(&s) {
@@ -2477,11 +2485,12 @@ pub fn play_with_extra_subs(
                         .await;
                     let mut ctl = Controller::Mpv(mpv_ctl);
                     if ctl.load(&ep_c.path, start, &tracks_c, &subs_c).await {
+                        let has_next = has_next_episode_for(&st_c.db_read(), ep_c.anilist_id, &ep_c.ep_key);
                         let _ = sb.activate_tx.send((
                             session,
                             ep_c.anilist_id,
                             ep_c.ep_key.clone(),
-                            has_next_ep,
+                            has_next,
                         ));
                         // Pre-warm a fresh spare worker in the background for the next play click
                         warm_standby_delayed(app_c.clone(), st_c.clone(), 2500);
@@ -2523,7 +2532,7 @@ pub fn play_with_extra_subs(
         start,
         track_prefs,
         linked_subs,
-        has_next_ep,
+        has_next_ep: None,
     };
     let (pending, child) = spawn_player_process(&app, &st, &p, &ep, &spec, session)?;
     let retry_spec = if p.kind == Kind::Kyomi { Some(spec) } else { None };

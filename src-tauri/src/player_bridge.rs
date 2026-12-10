@@ -354,12 +354,14 @@ async fn serve_rpc_stream<S>(
     session: u64,
     anilist_id: i64,
     ep_key: String,
-    has_next_ep: bool,
+    has_next_ep: Option<bool>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_rpc_stream_opts(stream, app, st, session, anilist_id, ep_key, has_next_ep, false).await
+    let resolved_next = has_next_ep
+        .unwrap_or_else(|| crate::player::has_next_episode_for(&st.db_read(), anilist_id, &ep_key));
+    serve_rpc_stream_opts(stream, app, st, session, anilist_id, ep_key, resolved_next, false).await
 }
 
 async fn serve_rpc_stream_opts<S>(
@@ -530,7 +532,7 @@ pub fn spawn_rpc_server(
     session: u64,
     anilist_id: i64,
     ep_key: String,
-    has_next_ep: bool,
+    has_next_ep: Option<bool>,
 ) {
     #[cfg(windows)]
     {
@@ -657,7 +659,7 @@ mod tests {
 
         let tag = db::random_hex_token(8);
         let addr = rpc_address(&tag);
-        spawn_rpc_server(None, st.clone(), addr.clone(), 1, 154587, "1".into(), true);
+        spawn_rpc_server(None, st.clone(), addr.clone(), 1, 154587, "1".into(), Some(true));
 
         #[cfg(windows)]
         let stream = {

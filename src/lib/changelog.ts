@@ -16,10 +16,27 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.1",
+    title: "Faster Player Launch & Menu Fix",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "Episodes now open faster and more consistently in Kyomi Player, and a visual overlap bug on anime pages has been fixed.",
+    items: [
+      {
+        type: "improvement",
+        text: "Improved Kyomi Player launch speed so episodes open faster and stay snappy even after leaving Kyomi open for a while.",
+      },
+      {
+        type: "fix",
+        text: "Fixed a bug where the More Actions menu on anime pages could appear behind the Related anime cards.",
+      },
+    ],
+  },
+  {
     version: "1.1.0",
     title: "Storage Management & Auto-Cleanup",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "See how much space your anime library uses, reclaim gigabytes from watched episodes or bonus extras in one click, and optionally auto-clean episodes right after you watch them.",
     items: [

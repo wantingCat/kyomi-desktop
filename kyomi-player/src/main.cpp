@@ -36,6 +36,7 @@
 #endif // MEMENTO_QAPPLICATION
 
 #include <QDir>
+#include <QFile>
 #include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
@@ -526,13 +527,45 @@ int main(int argc, char *argv[])
 
     if (isWarmupMode(argc, argv))
     {
-        /* Prime static-import DLLs, QPA platform plugin, and QML style plugin
-         * in Windows' page cache and Defender scan cache, then exit with 0 idle RAM. */
+        /* Prime static-import DLLs, libmpv init path, QPA platform plugin,
+         * QML style/layout plugins, and dictionary SQLite header pages in
+         * Windows' standby page cache + Defender scan cache, then exit with 0 idle RAM. */
         (void)::mpv_client_api_version();
+        if (mpv_handle *warmMpv = ::mpv_create())
+        {
+            ::mpv_set_option_string(warmMpv, "vo", "null");
+            ::mpv_set_option_string(warmMpv, "ao", "null");
+            ::mpv_set_option_string(warmMpv, "config", "no");
+            ::mpv_set_option_string(warmMpv, "terminal", "no");
+            ::mpv_set_option_string(warmMpv, "ytdl", "no");
+            ::mpv_set_option_string(warmMpv, "load-scripts", "no");
+            ::mpv_initialize(warmMpv);
+            ::mpv_terminate_destroy(warmMpv);
+        }
+
         QCoreApplication::setOrganizationName("kyomi");
         QCoreApplication::setOrganizationDomain("kyomi.local");
         QCoreApplication::setApplicationName("kyomi-player");
         QGuiApplication app(argc, argv);
+
+        /* Touch the first 8 MB of dictionaries.sqlite so OS page cache stays hot. */
+        QFile dictDb(DirectoryUtils::getDictionaryDb());
+        if (dictDb.open(QIODevice::ReadOnly))
+        {
+            constexpr qint64 MAX_WARM_BYTES = 8LL * 1024LL * 1024LL;
+            qint64 readTotal = 0;
+            char buf[65536];
+            while (readTotal < MAX_WARM_BYTES)
+            {
+                const qint64 n = dictDb.read(buf, sizeof(buf));
+                if (n <= 0)
+                {
+                    break;
+                }
+                readTotal += n;
+            }
+        }
+
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
         if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
         {
@@ -545,7 +578,11 @@ int main(int argc, char *argv[])
 #endif
         QQmlComponent probe(&engine);
         probe.setData(
-            "import QtQuick\nimport QtQuick.Controls\nItem {}\n",
+            "import QtQuick\n"
+            "import QtQuick.Controls\n"
+            "import QtQuick.Layouts\n"
+            "import QtQuick.Window\n"
+            "Item {}\n",
             QUrl(QStringLiteral("kyomi-warmup.qml"))
         );
         return 0;

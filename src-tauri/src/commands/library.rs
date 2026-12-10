@@ -679,7 +679,7 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
     }
 
     let st_arc = st.inner().clone();
-    tokio::task::spawn_blocking(move || -> CmdResult<MediaDetail> {
+    let res = tokio::task::spawn_blocking(move || -> CmdResult<MediaDetail> {
         let has_remote_entry: bool = st_arc
             .db_read()
             .query_row("SELECT EXISTS(SELECT 1 FROM anilist_entries WHERE anilist_id = ?1)", [anilist_id], |r| r.get(0))
@@ -1176,7 +1176,13 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
         Ok(d)
     })
     .await
-    .map_err(err)?
+    .map_err(err)?;
+
+    let detail = res?;
+    if detail.episode_list.iter().any(|e| !e.files.is_empty()) || !detail.extras.is_empty() {
+        crate::player::warm_standby_delayed(app, st.inner().clone(), 300);
+    }
+    Ok(detail)
 }
 
 #[tauri::command]

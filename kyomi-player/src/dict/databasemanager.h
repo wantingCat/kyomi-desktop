@@ -20,6 +20,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <mutex>
+#include <thread>
+
 #include <QObject>
 
 #include <QReadWriteLock>
@@ -60,6 +64,12 @@ public:
      */
     [[nodiscard]]
     bool modifyingDatabase() const noexcept;
+
+    /**
+     * @brief Returns true once background SQLite open & cache warmup finished.
+     */
+    [[nodiscard]]
+    bool isReady() const noexcept;
 
     /**
      * @brief Adds a dictionary to the database.
@@ -153,6 +163,11 @@ signals:
      */
     void modifyingDatabaseChanged(bool value);
 
+    /**
+     * @brief Emitted once asynchronous initial database open & cache load finish.
+     */
+    void databaseReady();
+
 private:
     /**
      * @brief Load dictionary assets into the dictionary info.
@@ -160,6 +175,16 @@ private:
      * @param info The info to load assets into.
      */
     void loadDictionaryAssets(DictionaryInfo *info) const;
+
+    /**
+     * @brief Opens SQLite and builds caches on the startup worker thread.
+     */
+    void openAndInit(const QString &dbPath);
+
+    /**
+     * @brief Joins the startup worker thread if initialization is still running.
+     */
+    void ensureReady() const;
 
     /**
      * @brief Initializes the dictionary cache so IDs can be quickly mapped to
@@ -328,4 +353,9 @@ private:
 
     /* true if the database is being modified, false otherwise */
     std::atomic_bool m_modifyingDatabase{false};
+
+    /* Async startup initialization state */
+    std::atomic_bool m_ready{false};
+    mutable std::once_flag m_joinOnce;
+    mutable std::thread m_initThread;
 };

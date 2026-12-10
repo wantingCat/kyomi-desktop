@@ -469,6 +469,7 @@ void MpvPlayer::initializeMpvCore()
     );
 
     m_coreInitialized = true;
+    emit coreInitialized();
 }
 
 void MpvPlayer::initializeMpv()

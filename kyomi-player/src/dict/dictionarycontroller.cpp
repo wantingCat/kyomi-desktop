@@ -20,6 +20,8 @@
 
 #include "dict/dictionarycontroller.h"
 
+#include <utility>
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -52,7 +54,26 @@ DictionaryController::DictionaryController(
         }
     }
 
+    connect(
+        m_db, &DatabaseManager::databaseReady,
+        this, &DictionaryController::handleDatabaseReady,
+        Qt::QueuedConnection
+    );
+
+    if (m_db->isReady())
+    {
+        updateDictionaries();
+    }
+}
+
+void DictionaryController::handleDatabaseReady()
+{
     updateDictionaries();
+    if (!m_pendingSyncDir.isEmpty())
+    {
+        const QString dir = std::exchange(m_pendingSyncDir, QString());
+        syncSharedDictionaries(dir);
+    }
 }
 
 DictionaryController::~DictionaryController()
@@ -122,6 +143,12 @@ void DictionaryController::moveDictionary(int from, int to)
 
 void DictionaryController::syncSharedDictionaries(const QString &dirPath)
 {
+    if (!m_db->isReady())
+    {
+        m_pendingSyncDir = dirPath;
+        return;
+    }
+
     QDir dir(dirPath);
     if (!dir.exists())
     {

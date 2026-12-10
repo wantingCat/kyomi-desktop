@@ -120,7 +120,13 @@ public:
 
 signals:
     /**
-     * @brief Emitted when the player finishes initialization.
+     * @brief Emitted as soon as mpv_initialize() succeeds (before D3D11 render
+     * context creation), allowing file demuxing/loading to overlap with GPU setup.
+     */
+    void coreInitialized();
+
+    /**
+     * @brief Emitted when the player finishes initialization (including render context).
      */
     void initialized();
 

@@ -110,6 +110,11 @@ signals:
 
 private slots:
     /**
+     * @brief Refreshes dictionaries & runs deferred shared-dict sync once DB is ready.
+     */
+    void handleDatabaseReady();
+
+    /**
      * @brief Refreshes the dictionaries model.
      */
     void updateDictionaries();
@@ -151,5 +156,8 @@ private:
 
     /* The last error from this instance */
     QString m_lastError;
+
+    /* Deferred --kyomi-dict-dir path waiting for async DB init */
+    QString m_pendingSyncDir;
 };
 

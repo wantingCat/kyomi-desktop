@@ -1707,6 +1707,8 @@
     color: var(--text-2);
   }
   .head {
+    position: relative;
+    z-index: 20;
     display: flex;
     gap: 34px;
     align-items: flex-end;
@@ -1897,7 +1899,7 @@
   .actions .btn-icon {
     width: 44px;
   }
-  .more-wrap { position: relative; }
+  .more-wrap { position: relative; z-index: 35; }
   .more-btn { position: relative; }
   .more-btn.open { background: rgba(255, 255, 255, 0.16); }
   .more-dot {
@@ -1916,17 +1918,18 @@
   }
   .more-menu {
     position: absolute;
-    z-index: 31;
+    z-index: 36;
     top: calc(100% + 8px);
-    left: 0;
-    min-width: 250px;
+    right: 0;
+    left: auto;
+    min-width: 274px;
     padding: 6px;
     border-radius: var(--r-lg);
-    background: var(--glass-tn);
+    background: var(--glass-tn-strong);
     backdrop-filter: var(--blur-tn);
     -webkit-backdrop-filter: var(--blur-tn);
     border: 1px solid var(--glass-hairline);
-    box-shadow: var(--sticker-lg);
+    box-shadow: var(--sticker-lg), var(--neon-glow);
     animation: fade-up 160ms var(--ease) both;
   }
   .more-menu button {
@@ -1942,6 +1945,7 @@
     font-size: 13.5px;
     font-weight: 500;
     text-align: left;
+    white-space: nowrap;
     cursor: pointer;
   }
   .more-menu button :global(svg) { color: var(--text-3); }

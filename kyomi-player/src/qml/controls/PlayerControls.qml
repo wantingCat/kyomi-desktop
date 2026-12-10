@@ -101,6 +101,12 @@ Item {
             hideHoverTimePill: MementoSettings.behaviorOscPreviewThumbnails &&
                                thumbnailLoader.item !== null &&
                                thumbnailLoader.item.active
+            onHoveredChanged: {
+                if (hovered && MementoSettings.behaviorOscPreviewThumbnails)
+                {
+                    thumbnailLoader.requested = true;
+                }
+            }
             onMoved: root.player.controller.seek(value)
 
             Timer {
@@ -1043,9 +1049,11 @@ Item {
         }
     }
 
-    /* Clamped Seekbar Frame Preview Thumbnail */
+    /* Clamped Seekbar Frame Preview Thumbnail (lazy-loaded on first seekbar hover) */
     Loader {
         id: thumbnailLoader
+        property bool requested: false
+
         anchors.bottom: root.top
         anchors.bottomMargin: -22
         x: Math.max(
@@ -1056,7 +1064,18 @@ Item {
             )
         )
 
-        active: MementoSettings.behaviorOscPreviewThumbnails
+        active: MementoSettings.behaviorOscPreviewThumbnails && requested
+
+        Connections {
+            target: MementoSettings
+            function onBehaviorOscPreviewThumbnailsChanged() {
+                if (!MementoSettings.behaviorOscPreviewThumbnails)
+                {
+                    thumbnailLoader.requested = false;
+                }
+            }
+        }
+
         sourceComponent: Component {
             PlayerThumbnail {
                 visible: durationSlider.hovered && !durationSlider.pressed && durationSlider.cursorValue >= 0

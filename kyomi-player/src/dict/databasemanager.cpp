@@ -39,56 +39,6 @@ DatabaseManager::DatabaseManager(
     m_dbPath(dbPath.toUtf8()),
     m_resourcePath(resourcePath)
 {
-    if (!sqlite3_threadsafe())
-    {
-        qCritical(
-            "The version of SQLite on this system is not threadsafe.\n "
-            "Because of this, Memento will not work.\n Please install a "
-            "version SQLite compiled with SQLITE_THREADSAFE=1 or 2."
-        );
-        return;
-    }
-
-    bool needsPrepare = true;
-    if (QFile::exists(dbPath) &&
-        sqlite3_open_v2(
-            m_dbPath,
-            &m_db,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
-            nullptr
-        ) == SQLITE_OK)
-    {
-        sqlite3_busy_timeout(m_db, 5000);
-        sqlite3_stmt *verStmt = nullptr;
-        if (sqlite3_prepare_v2(m_db, "PRAGMA user_version;", -1, &verStmt, nullptr) == SQLITE_OK &&
-            sqlite3_step(verStmt) == SQLITE_ROW &&
-            sqlite3_column_int(verStmt, 0) == YOMI_DB_VERSION)
-        {
-            needsPrepare = false;
-        }
-        sqlite3_finalize(verStmt);
-        if (needsPrepare)
-        {
-            sqlite3_close_v2(m_db);
-            m_db = nullptr;
-        }
-    }
-
-    if (needsPrepare &&
-        (yomi_prepare_db(m_dbPath, nullptr) ||
-         sqlite3_open_v2(
-             m_dbPath,
-             &m_db,
-             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
-             nullptr
-         ) != SQLITE_OK))
-    {
-        m_db = nullptr;
-        qCritical("Could not open dictionary database");
-        return;
-    }
-    sqlite3_busy_timeout(m_db, 5000);
-
     m_moraSkipChar = {
         "ぁ",
         "ぃ",
@@ -108,11 +58,95 @@ DatabaseManager::DatabaseManager(
         "ョ",
     };
 
-    initCache();
+    if (!sqlite3_threadsafe())
+    {
+        qCritical(
+            "The version of SQLite on this system is not threadsafe.\n "
+            "Because of this, Memento will not work.\n Please install a "
+            "version SQLite compiled with SQLITE_THREADSAFE=1 or 2."
+        );
+        m_ready.store(true, std::memory_order_release);
+        return;
+    }
+
+    /* Open SQLite and populate dictionary/tag caches off the GUI thread so
+     * the player window and video playback never wait on cold dictionary I/O. */
+    m_initThread = std::thread([this, dbPath]() {
+        openAndInit(dbPath);
+    });
+}
+
+void DatabaseManager::openAndInit(const QString &dbPath)
+{
+    {
+        QWriteLocker lock{&m_dbLock};
+
+        bool needsPrepare = true;
+        if (QFile::exists(dbPath) &&
+            sqlite3_open_v2(
+                m_dbPath,
+                &m_db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+                nullptr
+            ) == SQLITE_OK)
+        {
+            sqlite3_busy_timeout(m_db, 5000);
+            sqlite3_stmt *verStmt = nullptr;
+            if (sqlite3_prepare_v2(m_db, "PRAGMA user_version;", -1, &verStmt, nullptr) == SQLITE_OK &&
+                sqlite3_step(verStmt) == SQLITE_ROW &&
+                sqlite3_column_int(verStmt, 0) == YOMI_DB_VERSION)
+            {
+                needsPrepare = false;
+            }
+            sqlite3_finalize(verStmt);
+            if (needsPrepare)
+            {
+                sqlite3_close_v2(m_db);
+                m_db = nullptr;
+            }
+        }
+
+        if (needsPrepare &&
+            (yomi_prepare_db(m_dbPath, nullptr) ||
+             sqlite3_open_v2(
+                 m_dbPath,
+                 &m_db,
+                 SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+                 nullptr
+             ) != SQLITE_OK))
+        {
+            m_db = nullptr;
+            qCritical("Could not open dictionary database");
+        }
+        else if (m_db != nullptr)
+        {
+            sqlite3_busy_timeout(m_db, 5000);
+            initCache();
+        }
+    }
+
+    m_ready.store(true, std::memory_order_release);
+    emit databaseReady();
+}
+
+void DatabaseManager::ensureReady() const
+{
+    std::call_once(m_joinOnce, [this]() {
+        if (m_initThread.joinable())
+        {
+            m_initThread.join();
+        }
+    });
+}
+
+bool DatabaseManager::isReady() const noexcept
+{
+    return m_ready.load(std::memory_order_acquire);
 }
 
 DatabaseManager::~DatabaseManager()
 {
+    ensureReady();
     QWriteLocker lock{&m_dbLock};
     clearTagCache();
     clearDictionaryCache();
@@ -298,6 +332,7 @@ void DatabaseManager::setModifyingDatabase(bool value)
 
 int DatabaseManager::addDictionary(QString path)
 {
+    ensureReady();
     QWriteLocker lock{&m_dbLock};
 
     setModifyingDatabase(true);
@@ -312,6 +347,7 @@ int DatabaseManager::addDictionary(QString path)
 
 int DatabaseManager::deleteDictionary(int64_t id)
 {
+    ensureReady();
     QWriteLocker lock{&m_dbLock};
 
     setModifyingDatabase(true);
@@ -325,6 +361,7 @@ int DatabaseManager::deleteDictionary(int64_t id)
 
 int DatabaseManager::enableDictionary(int64_t id)
 {
+    ensureReady();
     QWriteLocker lock{&m_dbLock};
 
     setModifyingDatabase(true);
@@ -338,6 +375,7 @@ int DatabaseManager::enableDictionary(int64_t id)
 
 int DatabaseManager::disableDictionary(int64_t id)
 {
+    ensureReady();
     QWriteLocker lock{&m_dbLock};
 
     setModifyingDatabase(true);
@@ -353,6 +391,7 @@ int DatabaseManager::disableDictionary(int64_t id)
 
 QList<DictionaryInfo *> DatabaseManager::getDictionaries(QObject *parent) const
 {
+    ensureReady();
     QReadLocker lock{&m_dbLock};
 
     QList<DictionaryInfo *> infos;
@@ -398,7 +437,12 @@ QList<Term *> DatabaseManager::queryTerms(
     constexpr int COLUMN_EXPRESSION = 0;
     constexpr int COLUMN_READING = 1;
 
+    ensureReady();
     QReadLocker lock{&m_dbLock};
+    if (m_db == nullptr)
+    {
+        return {};
+    }
 
     QByteArray exp = query.toUtf8();
     QByteArray katakana =
@@ -555,7 +599,12 @@ Kanji *DatabaseManager::queryKanji(
     constexpr const char *TAG_NAME_CODE = "code";
     constexpr const char *TAG_NAME_INDEX = "index";
 
+    ensureReady();
     QReadLocker lock{&m_dbLock};
+    if (m_db == nullptr)
+    {
+        return nullptr;
+    }
 
     Kanji *kanji = new Kanji(parent);
     kanji->setCharacter(query);

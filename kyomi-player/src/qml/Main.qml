@@ -167,7 +167,16 @@ ApplicationWindow {
             pinnedOnTop: root.pinnedOnTop
             onTogglePinRequested: root.pinnedOnTop = !root.pinnedOnTop
 
-            onInitialized: {
+            property bool renderReady: false
+            property bool pendingPlay: false
+            property bool initialLoadTriggered: false
+
+            function triggerInitialLoad() {
+                if (initialLoadTriggered)
+                {
+                    return;
+                }
+                initialLoadTriggered = true;
                 const files = FileOpenHandler.takePendingFiles();
                 if (files.length > 0)
                 {
@@ -176,6 +185,17 @@ ApplicationWindow {
                 else
                 {
                     player.controller.loadArgs(Qt.application.arguments);
+                }
+            }
+
+            onCoreInitialized: triggerInitialLoad()
+            onInitialized: {
+                renderReady = true;
+                triggerInitialLoad();
+                if (pendingPlay)
+                {
+                    pendingPlay = false;
+                    player.controller.play();
                 }
             }
             onShutdown: Qt.quit()
@@ -197,7 +217,14 @@ ApplicationWindow {
                     MementoSettings.recentFilesAdd(player.state.path);
                 }
 
-                player.controller.play();
+                if (renderReady)
+                {
+                    player.controller.play();
+                }
+                else
+                {
+                    pendingPlay = true;
+                }
             }
             onAuxiliarySearchRequested: function(text) {
                 MementoSettings.windowSearch = true;

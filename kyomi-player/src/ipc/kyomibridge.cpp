@@ -595,139 +595,200 @@ void KyomiBridge::applyPlayerSettings(const QJsonObject &s)
         return;
     }
 
+    bool settingsChanged = false;
+
     if (s.contains(QStringLiteral("subFont")))
     {
         const QString fam = s.value(QStringLiteral("subFont")).toString().trimmed();
+        const QString targetFam = fam.isEmpty() ? QStringLiteral("Noto Sans JP") : fam;
         QFont f = m_settings->interfaceSubtitleFont();
-        if (!fam.isEmpty())
+        if (f.family() != targetFam)
         {
-            f.setFamily(fam);
+            f.setFamily(targetFam);
+            m_settings->setInterfaceSubtitleFont(f);
+            settingsChanged = true;
         }
-        else
-        {
-            f.setFamily(QStringLiteral("Noto Sans JP"));
-        }
-        m_settings->setInterfaceSubtitleFont(f);
     }
     if (s.contains(QStringLiteral("subScale")))
     {
-        m_settings->setInterfaceSubtitleScale(
-            std::clamp(s.value(QStringLiteral("subScale")).toDouble(0.05), 0.02, 0.12)
-        );
+        const double v = std::clamp(s.value(QStringLiteral("subScale")).toDouble(0.05), 0.02, 0.12);
+        if (!qFuzzyCompare(m_settings->interfaceSubtitleScale(), v))
+        {
+            m_settings->setInterfaceSubtitleScale(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("subOffset")))
     {
-        m_settings->setInterfaceSubtitleOffset(
-            std::clamp(s.value(QStringLiteral("subOffset")).toDouble(0.025), 0.0, 0.25)
-        );
+        const double v = std::clamp(s.value(QStringLiteral("subOffset")).toDouble(0.025), 0.0, 0.25);
+        if (!qFuzzyCompare(m_settings->interfaceSubtitleOffset() + 1.0, v + 1.0))
+        {
+            m_settings->setInterfaceSubtitleOffset(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("subStroke")))
     {
-        m_settings->setInterfaceSubtitleStroke(
-            std::clamp(s.value(QStringLiteral("subStroke")).toDouble(11.0), 0.0, 25.0)
-        );
+        const double v = std::clamp(s.value(QStringLiteral("subStroke")).toDouble(11.0), 0.0, 25.0);
+        if (!qFuzzyCompare(m_settings->interfaceSubtitleStroke() + 1.0, v + 1.0))
+        {
+            m_settings->setInterfaceSubtitleStroke(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("subBgAlpha")))
     {
         const int alpha = std::clamp(s.value(QStringLiteral("subBgAlpha")).toInt(0), 0, 220);
-        m_settings->setInterfaceSubtitleBackground(QColor(11, 13, 20, alpha));
+        const QColor target(11, 13, 20, alpha);
+        if (m_settings->interfaceSubtitleBackground() != target)
+        {
+            m_settings->setInterfaceSubtitleBackground(target);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("furigana")))
     {
-        m_settings->setSearchSubtitleFurigana(
-            s.value(QStringLiteral("furigana")).toBool(false)
-        );
+        const bool v = s.value(QStringLiteral("furigana")).toBool(false);
+        if (m_settings->searchSubtitleFurigana() != v)
+        {
+            m_settings->setSearchSubtitleFurigana(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("furiganaRatio")))
     {
-        m_settings->setInterfaceSubtitleFuriganaRatio(
-            std::clamp(s.value(QStringLiteral("furiganaRatio")).toDouble(0.42), 0.25, 0.65)
-        );
+        const double v = std::clamp(s.value(QStringLiteral("furiganaRatio")).toDouble(0.42), 0.25, 0.65);
+        if (!qFuzzyCompare(m_settings->interfaceSubtitleFuriganaRatio(), v))
+        {
+            m_settings->setInterfaceSubtitleFuriganaRatio(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("subAutoPause")))
     {
-        m_settings->setBehaviorSubtitlePause(
-            s.value(QStringLiteral("subAutoPause")).toBool(false)
-        );
+        const bool v = s.value(QStringLiteral("subAutoPause")).toBool(false);
+        if (m_settings->behaviorSubtitlePause() != v)
+        {
+            m_settings->setBehaviorSubtitlePause(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("subCursorShow")))
     {
-        m_settings->setBehaviorSubtitleCursorShow(
-            s.value(QStringLiteral("subCursorShow")).toBool(false)
-        );
+        const bool v = s.value(QStringLiteral("subCursorShow")).toBool(false);
+        if (m_settings->behaviorSubtitleCursorShow() != v)
+        {
+            m_settings->setBehaviorSubtitleCursorShow(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("lookupMethod")))
     {
         const QString m = s.value(QStringLiteral("lookupMethod")).toString();
-        m_settings->setSearchMethod(
+        const Setting::SearchMethod target =
             m == QStringLiteral("modifier")
                 ? Setting::SearchMethodModifier
-                : Setting::SearchMethodHover
-        );
+                : Setting::SearchMethodHover;
+        if (m_settings->searchMethod() != target)
+        {
+            m_settings->setSearchMethod(target);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("lookupDelay")))
     {
-        m_settings->setSearchDelay(
-            std::clamp(s.value(QStringLiteral("lookupDelay")).toInt(250), 0, 1000)
-        );
+        const int v = std::clamp(s.value(QStringLiteral("lookupDelay")).toInt(250), 0, 1000);
+        if (m_settings->searchDelay() != v)
+        {
+            m_settings->setSearchDelay(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("pauseOnHover")))
     {
-        m_settings->setSearchPauseOnHover(
-            s.value(QStringLiteral("pauseOnHover")).toBool(true)
-        );
+        const bool v = s.value(QStringLiteral("pauseOnHover")).toBool(true);
+        if (m_settings->searchPauseOnHover() != v)
+        {
+            m_settings->setSearchPauseOnHover(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("popupWidth")))
     {
-        m_settings->setInterfacePopupWidth(
-            std::clamp(s.value(QStringLiteral("popupWidth")).toInt(440), 300, 700)
-        );
+        const int v = std::clamp(s.value(QStringLiteral("popupWidth")).toInt(440), 300, 700);
+        if (m_settings->interfacePopupWidth() != v)
+        {
+            m_settings->setInterfacePopupWidth(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("popupHeight")))
     {
-        m_settings->setInterfacePopupHeight(
-            std::clamp(s.value(QStringLiteral("popupHeight")).toInt(320), 220, 600)
-        );
+        const int v = std::clamp(s.value(QStringLiteral("popupHeight")).toInt(320), 220, 600);
+        if (m_settings->interfacePopupHeight() != v)
+        {
+            m_settings->setInterfacePopupHeight(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("glossaryStyle")))
     {
         const QString gs = s.value(QStringLiteral("glossaryStyle")).toString();
-        if (gs == QStringLiteral("line"))
+        const Setting::GlossaryStyle target =
+            gs == QStringLiteral("line")
+                ? Setting::GlossaryStyleLineBreak
+                : (gs == QStringLiteral("pipe")
+                       ? Setting::GlossaryStylePipe
+                       : Setting::GlossaryStyleBullet);
+        if (m_settings->searchGlossaryStyle() != target)
         {
-            m_settings->setSearchGlossaryStyle(Setting::GlossaryStyleLineBreak);
-        }
-        else if (gs == QStringLiteral("pipe"))
-        {
-            m_settings->setSearchGlossaryStyle(Setting::GlossaryStylePipe);
-        }
-        else
-        {
-            m_settings->setSearchGlossaryStyle(Setting::GlossaryStyleBullet);
+            m_settings->setSearchGlossaryStyle(target);
+            settingsChanged = true;
         }
     }
     if (s.contains(QStringLiteral("previewThumbs")))
     {
-        m_settings->setBehaviorOscPreviewThumbnails(
-            s.value(QStringLiteral("previewThumbs")).toBool(true)
-        );
+        const bool v = s.value(QStringLiteral("previewThumbs")).toBool(true);
+        if (m_settings->behaviorOscPreviewThumbnails() != v)
+        {
+            m_settings->setBehaviorOscPreviewThumbnails(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("oscDuration")))
     {
-        m_settings->setBehaviorOscDuration(
-            std::clamp(s.value(QStringLiteral("oscDuration")).toInt(2000), 750, 6000)
-        );
+        const int v = std::clamp(s.value(QStringLiteral("oscDuration")).toInt(2000), 750, 6000);
+        if (m_settings->behaviorOscDuration() != v)
+        {
+            m_settings->setBehaviorOscDuration(v);
+            settingsChanged = true;
+        }
     }
     if (s.contains(QStringLiteral("autoFit")))
     {
-        m_settings->setBehaviorAutoFit(
-            s.value(QStringLiteral("autoFit")).toBool(false)
-        );
+        const bool v = s.value(QStringLiteral("autoFit")).toBool(false);
+        if (m_settings->behaviorAutoFit() != v)
+        {
+            m_settings->setBehaviorAutoFit(v);
+            settingsChanged = true;
+        }
     }
 
     // Always dock Transcript & Dictionary Search cleanly beside the video (never detached pop-out windows)
-    m_settings->setInterfaceSearchWindow(false);
-    m_settings->setInterfaceSubtitleListWindow(false);
-    m_settings->write();
+    if (m_settings->interfaceSearchWindow())
+    {
+        m_settings->setInterfaceSearchWindow(false);
+        settingsChanged = true;
+    }
+    if (m_settings->interfaceSubtitleListWindow())
+    {
+        m_settings->setInterfaceSubtitleListWindow(false);
+        settingsChanged = true;
+    }
+    if (settingsChanged)
+    {
+        m_settings->write();
+    }
 }
 
 void KyomiBridge::parseCliArguments(DictionaryController *dictController)

@@ -729,57 +729,63 @@ MpvPlayer {
         onPausedChanged: definitionPopup.clearResults()
         onPositionChanged: definitionPopup.clearResults()
 
-        Item {
+        function updateSelection() {
+            if (dictionarySearch.terms.length === 0 &&
+                dictionarySearch.kanji === null)
+            {
+                subtitleText.clearSelection();
+                return;
+            }
+            let selectionLength = 0;
+            if (dictionarySearch.terms.length > 0)
+            {
+                selectionLength =
+                    dictionarySearch.terms[0].clozeBody.length;
+            }
+            else if (dictionarySearch.kanji !== null)
+            {
+                selectionLength = 1;
+            }
+            subtitleText.select(
+                subtitleText.hoverIndex,
+                subtitleText.hoverIndex + selectionLength
+            );
+        }
+
+        Connections {
+            target: dictionarySearch
+
+            function onKanjiChanged() {
+                definitionPopup.updateSelection();
+            }
+
+            function onTermsChanged() {
+                definitionPopup.updateSelection();
+                if (dictionarySearch.terms.length > 0)
+                {
+                    KyomiBridge.recordLookup(
+                        dictionarySearch.terms[0],
+                        subtitleText.text,
+                        root.state.timePosition
+                    );
+                }
+            }
+        }
+
+        Loader {
+            id: definitionPageLoader
+            property bool loaded: false
+
             anchors.fill: parent
             anchors.margins: 2
+            active: loaded || definitionPopup.opened || definitionPopup.shouldOpen
+            onLoaded: loaded = true
 
-            DefinitionPage {
-                id: definitionPage
-                anchors.fill: parent
-                search: dictionarySearch
-
-                function updateSelection() {
-                    if (dictionarySearch.terms.length === 0 &&
-                        dictionarySearch.kanji === null)
-                    {
-                        subtitleText.clearSelection();
-                        return;
-                    }
-                    let selectionLength = 0;
-                    if (dictionarySearch.terms.length > 0)
-                    {
-                        selectionLength =
-                            dictionarySearch.terms[0].clozeBody.length;
-                    }
-                    else if (dictionarySearch.kanji !== null)
-                    {
-                        selectionLength = 1;
-                    }
-                    subtitleText.select(
-                                subtitleText.hoverIndex,
-                                subtitleText.hoverIndex + selectionLength);
-                }
-
-                onClosePressed: definitionPopup.clearResults()
-
-                Connections {
-                    target: dictionarySearch
-
-                    function onKanjiChanged() {
-                        definitionPage.updateSelection();
-                    }
-
-                    function onTermsChanged() {
-                        definitionPage.updateSelection();
-                        if (dictionarySearch.terms.length > 0)
-                        {
-                            KyomiBridge.recordLookup(
-                                dictionarySearch.terms[0],
-                                subtitleText.text,
-                                root.state.timePosition
-                            );
-                        }
-                    }
+            sourceComponent: Component {
+                DefinitionPage {
+                    anchors.fill: parent
+                    search: dictionarySearch
+                    onClosePressed: definitionPopup.clearResults()
                 }
             }
         }
@@ -831,7 +837,10 @@ MpvPlayer {
             }
 
             definitionPopup.cursorAtSearch = root.cursorPosition;
-            definitionPage.resetStack();
+            if (definitionPageLoader.item)
+            {
+                definitionPageLoader.item.resetStack();
+            }
 
             const text = subtitleText.text;
             const query = text.substring(index);
@@ -841,7 +850,10 @@ MpvPlayer {
 
         function clearResults() {
             definitionPopup.lastHoverIndex = -1;
-            definitionPage.resetStack();
+            if (definitionPageLoader.item)
+            {
+                definitionPageLoader.item.resetStack();
+            }
             dictionarySearch.clearResults();
         }
     }
