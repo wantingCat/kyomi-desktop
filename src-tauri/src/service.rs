@@ -77,6 +77,8 @@ pub struct AppState {
     pub next_episode_requested: AtomicBool,
     /// Active mpv IPC socket `(anilist_id, ep_key, ipc_addr)` so newly retimed sidecar subtitles can be hot-loaded.
     pub active_mpv_ipc: Mutex<Option<(i64, String, String)>>,
+    /// Normalized disk path currently open in Kyomi Player / external player (protected from deletion while playing).
+    pub active_playing_path: Mutex<Option<String>>,
     /// Active Kyomi RPC push channel for live settings updates & OP/ED skip timestamps to `kyomi-player`.
     pub active_rpc_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Pre-warmed hidden `kyomi-player` spare process for <100ms instant episode launch while browsing.
@@ -106,6 +108,7 @@ impl AppState {
             play_session: AtomicU64::new(0),
             next_episode_requested: AtomicBool::new(false),
             active_mpv_ipc: Mutex::new(None),
+            active_playing_path: Mutex::new(None),
             active_rpc_tx: Mutex::new(None),
             standby_player: Mutex::new(None),
             window_hidden_to_tray: AtomicBool::new(false),
@@ -130,6 +133,23 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = next;
+    }
+
+    pub fn set_active_playing_path(&self, path: Option<&str>) {
+        let mut guard = self
+            .active_playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = path.map(|p| normalize_disk_path_key(std::path::Path::new(p)));
+    }
+
+    pub fn is_actively_playing_path(&self, path: &std::path::Path) -> bool {
+        let key = normalize_disk_path_key(path);
+        let guard = self
+            .active_playing_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_deref() == Some(key.as_str())
     }
 
     pub fn push_rpc_json(&self, val: &serde_json::Value) -> bool {

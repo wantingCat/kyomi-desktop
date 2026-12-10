@@ -2790,11 +2790,13 @@ async fn track(
         *st.active_mpv_ipc.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((ep.anilist_id, ep.ep_key.clone(), addr.clone()));
     }
+    st.set_active_playing_path(Some(&ep.path));
     sync_aniskip_to_player(&mut ctl, &st, &ep).await;
 
     // 2. Poll.
     let (mut pos, mut dur) = (0.0_f64, 0.0_f64);
     let mut marked = false;
+    let mut player_completed_ep: Option<(i64, String, String)> = None;
     let mut misses = 0;
     let mut ticks: u64 = 0;
     let mut loaded_at = std::time::Instant::now();
@@ -2871,6 +2873,7 @@ async fn track(
         if !marked && reached(pos, dur, p.threshold) {
             marked = true;
             mark_watched(&st.db(), &ep);
+            player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
             crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id);
             let _ = app.emit("library-changed", ());
         } else if !marked && pos > 15.0 && ticks % 5 == 0 {
@@ -2884,6 +2887,7 @@ async fn track(
         if (force_next || s.ended) && loaded_at.elapsed() > Duration::from_secs(1) {
             if !force_next && !marked && dur > 0.0 {
                 mark_watched(&st.db(), &ep);
+                player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
                 crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id);
                 let _ = app.emit("library-changed", ());
             }
@@ -2920,7 +2924,27 @@ async fn track(
             if !ctl.load(&next.path, start, &next_tracks, &next_subs).await {
                 break;
             }
+            let finished_prev = player_completed_ep.take();
             ep = next;
+            st.set_active_playing_path(Some(&ep.path));
+            if let Some((aid, ek, prev_path)) = finished_prev {
+                let queued = crate::storage::enqueue_player_watched(&st.db(), aid, &ek, &prev_path)
+                    .unwrap_or(false);
+                if queued {
+                    let app_ad = app.clone();
+                    let st_ad = st.clone();
+                    let next_path_excl = ep.path.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        crate::storage::process_auto_delete_queue(
+                            &app_ad,
+                            &st_ad,
+                            Some(&next_path_excl),
+                        )
+                        .await;
+                    });
+                }
+            }
             show_title = next_title;
             if let Pending::Mpv(ref addr) = pending {
                 *st.active_mpv_ipc.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2950,6 +2974,7 @@ async fn track(
     if !marked && pos > 15.0 && dur > 0.0 {
         if reached(pos, dur, p.threshold) {
             mark_watched(&st.db(), &ep);
+            player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
             crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id);
         } else {
             save_progress(&st.db(), &ep, pos, dur);
@@ -2958,7 +2983,20 @@ async fn track(
     let _ = child.try_wait();
     if alive(&st) {
         *st.active_mpv_ipc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        st.set_active_playing_path(None);
         st.discord.clear();
+    }
+    if let Some((aid, ek, finished_path)) = player_completed_ep.take() {
+        let queued = crate::storage::enqueue_player_watched(&st.db(), aid, &ek, &finished_path)
+            .unwrap_or(false);
+        if queued {
+            let app_ad = app.clone();
+            let st_ad = st.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                crate::storage::process_auto_delete_queue(&app_ad, &st_ad, None).await;
+            });
+        }
     }
     emit(&app, "stopped", p.kind, &ep, pos, dur, None);
     let _ = app.emit("library-changed", ());

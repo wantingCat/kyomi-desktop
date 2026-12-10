@@ -18,6 +18,7 @@ pub mod qbit;
 pub mod quick_dict;
 pub mod scan;
 pub mod service;
+pub mod storage;
 pub mod store;
 pub mod subtitles;
 pub mod watcher;
@@ -240,6 +241,7 @@ pub fn run() {
             subtitles::start_retry_worker(app.handle().clone(), state.clone());
             qbit::start_progress_poller(app.handle().clone(), state.clone());
             indexers::start_rss_poller(app.handle().clone(), state.clone());
+            storage::start_worker(app.handle().clone(), state.clone());
             player::warm_standby_delayed(app.handle().clone(), state.clone(), 2500);
             quick_dict::init_from_db(app.handle(), &state);
 
@@ -407,6 +409,14 @@ pub fn run() {
             commands::mobile::mobile_transfer_episodes,
             commands::mobile::mobile_transfer_dictionaries,
             commands::mobile::mobile_sync_state,
+            // Storage Management
+            commands::storage::get_storage_overview,
+            commands::storage::get_show_storage,
+            commands::storage::preview_storage_delete,
+            commands::storage::execute_storage_delete,
+            commands::storage::set_media_protected,
+            commands::storage::cancel_pending_auto_delete,
+            commands::storage::clear_artwork_cache,
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {

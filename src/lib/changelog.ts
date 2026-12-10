@@ -16,10 +16,35 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.0",
+    title: "Storage Management & Auto-Cleanup",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "See how much space your anime library uses, reclaim gigabytes from watched episodes or bonus extras in one click, and optionally auto-clean episodes right after you watch them.",
+    items: [
+      {
+        type: "new",
+        text: "Added a dedicated Storage tab in Settings showing free disk space per drive, a breakdown of unwatched episodes, watched episodes, extras, and cached artwork, plus a Shows by Size list.",
+      },
+      {
+        type: "new",
+        text: "Added Storage & delete controls to every downloaded anime page so you can clean watched episodes, remove Extras & Bonus, delete a single episode or show, or protect favorite shows from cleanup.",
+      },
+      {
+        type: "new",
+        text: "Added optional Auto-Delete for Watched Episodes (off by default) that cleans up episodes only after you finish watching them in Kyomi Player, with Immediate, 24-hour, or 7-day timing.",
+      },
+      {
+        type: "improvement",
+        text: "Deleted files go to the Recycle Bin by default (with an optional permanent delete setting), remove matching subtitle files and empty subfolders automatically, warn about active qBittorrent downloads, and always keep your watch history, immersion stats, and AniList progress.",
+      },
+    ],
+  },
+  {
     version: "1.0.6",
     title: "Global Quick Dictionary Popup",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Look up any Japanese word from anywhere on your PC with one shortcut — even while Kyomi is minimized to the system tray.",
     items: [

@@ -36,6 +36,8 @@ pub struct Backup {
     pub manual_matches: Vec<ManualMatch>,
     #[serde(default)]
     pub indexers: Vec<IndexerBackupRow>,
+    #[serde(default)]
+    pub protected_media: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +246,12 @@ pub fn snapshot(conn: &Connection) -> Backup {
         },
     );
 
+    let protected_media: Vec<i64> = rows(
+        conn,
+        "SELECT anilist_id FROM storage_protected_media ORDER BY anilist_id",
+        |r| r.get(0),
+    );
+
     Backup {
         app: "kyomi".into(),
         version: FORMAT,
@@ -256,6 +264,7 @@ pub fn snapshot(conn: &Connection) -> Backup {
         track_prefs,
         manual_matches,
         indexers,
+        protected_media,
     }
 }
 
@@ -555,6 +564,16 @@ pub fn apply(conn: &Connection, b: &Backup, o: &ImportOptions) -> Result<ImportR
                     ],
                 )?;
             }
+        }
+    }
+
+    if o.settings && !b.protected_media.is_empty() {
+        let ts = now();
+        for &aid in &b.protected_media {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO storage_protected_media (anilist_id, protected_at) VALUES (?1, ?2)",
+                params![aid, ts],
+            );
         }
     }
 

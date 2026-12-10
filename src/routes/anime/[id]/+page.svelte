@@ -3,7 +3,15 @@
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { api, img, type EpisodeRow, type ExtraFile, type LinkedSubtitle, type MediaDetail } from "$lib/api";
+  import {
+    api,
+    img,
+    type DeleteScope,
+    type EpisodeRow,
+    type ExtraFile,
+    type LinkedSubtitle,
+    type MediaDetail,
+  } from "$lib/api";
   import { app } from "$lib/app.svelte";
   import {
     cleanDescription,
@@ -33,6 +41,7 @@
   import JimakuDialog from "$lib/components/JimakuDialog.svelte";
   import SubtitleMatcherDialog from "$lib/components/SubtitleMatcherDialog.svelte";
   import PersonModal from "$lib/components/PersonModal.svelte";
+  import ShowStorageModal from "$lib/components/ShowStorageModal.svelte";
   import Ja from "$lib/components/Ja.svelte";
   import { JA, jaEpisode, jaFormat, jaSeason, jaStatus } from "$lib/ja";
 
@@ -45,6 +54,8 @@
   let error = $state<string | null>(null);
   let showFix = $state(false);
   let moreOpen = $state(false);
+  let storageModal = $state<{ scope?: DeleteScope | null; label?: string | null } | null>(null);
+  let showProtected = $state(false);
 
   // Episodes that have Japanese subtitles on Jimaku (cached by backend for 10 min).
   let jimakuEps = $state<Set<number>>(new Set());
@@ -184,6 +195,12 @@
       if (seq === reqSeq && target === id) {
         d = res;
         error = null;
+        void api
+          .getShowStorage(target)
+          .then((st) => {
+            if (seq === reqSeq && target === id) showProtected = st.protected;
+          })
+          .catch(() => {});
       }
     } catch (e) {
       if (seq === reqSeq && target === id && !d) {
@@ -219,6 +236,22 @@
   const regular = $derived(d?.episodeList.filter((e) => !e.isSpecial) ?? []);
   const specials = $derived(d?.episodeList.filter((e) => e.isSpecial) ?? []);
   const owned = $derived(regular.filter((e) => e.files.length > 0).length);
+  const localTotalBytes = $derived.by(() => {
+    if (!d) return 0;
+    let total = 0;
+    for (const e of d.episodeList) {
+      for (const f of e.files) total += f.size;
+    }
+    for (const ex of d.extras) total += ex.size;
+    for (const ofile of d.otherFiles) total += ofile.size;
+    return total;
+  });
+  const hasLocalFiles = $derived(
+    owned > 0 ||
+      specials.some((s) => s.files.length > 0) ||
+      (d?.extras.length ?? 0) > 0 ||
+      (d?.otherFiles.length ?? 0) > 0,
+  );
   const watched = $derived(regular.filter((e) => e.watchedAt).length);
   const totalEps = $derived(Math.max(d?.episodes ?? 0, regular.length));
   const nextUp = $derived(computeNextUp(d, false));
@@ -685,6 +718,19 @@
                 </button>
               {/if}
 
+              {#if hasLocalFiles}
+                <button
+                  class="btn btn-glass"
+                  class:storage-protected={showProtected}
+                  onclick={() => (storageModal = {})}
+                  id="detail-storage"
+                  title="Manage local storage, delete watched episodes, or protect this show from auto-delete"
+                >
+                  <Icon name={showProtected ? "shield" : "hard-drive"} size={15} />
+                  Storage · {formatBytes(localTotalBytes)}
+                </button>
+              {/if}
+
               <div class="more-wrap">
                 <button
                   class="btn btn-glass btn-icon more-btn"
@@ -724,6 +770,11 @@
                       <button role="menuitem" onclick={() => { moreOpen = false; showFix = true; }} id="detail-fix-match">
                         <Icon name="link" size={15} /> Fix match
                       </button>
+                      {#if hasLocalFiles}
+                        <button role="menuitem" onclick={() => { moreOpen = false; storageModal = {}; }} id="detail-manage-storage">
+                          <Icon name="hard-drive" size={15} /> Manage storage &amp; delete files
+                        </button>
+                      {/if}
                       <div class="menu-sep"></div>
                     {/if}
                     <button role="menuitem" onclick={() => { moreOpen = false; void refresh(); }} disabled={refreshing} id="detail-refresh">
@@ -1103,6 +1154,19 @@
                           <Icon name="subtitles" size={13} />
                           {e.subtitles?.some((s) => s.lang === "ja" || s.lang === "jpn") ? "Change Sub" : "Subs"}
                         </button>
+                        <button
+                          class="btn btn-ghost btn-sm btn-icon ep-del-btn"
+                          onclick={() =>
+                            (storageModal = {
+                              scope: { kind: "files", fileIds: e.files.map((f) => f.id) },
+                              label: e.isSpecial ? `Special ${e.number}` : `Episode ${e.number}`,
+                            })}
+                          title="Delete episode file from disk"
+                          aria-label="Delete episode file from disk"
+                          id={`ep-del-${e.epKey}`}
+                        >
+                          <Icon name="trash" size={13} />
+                        </button>
                       {/if}
                       {#if !e.isSpecial && !e.watchedAt && e.number > 1}
                         <button class="btn btn-ghost btn-sm upto" onclick={() => watchedUpTo(e)} title="Mark all episodes up to here as watched">
@@ -1209,6 +1273,18 @@
                           <button class="btn btn-ghost btn-sm extra-reveal" onclick={() => api.revealFile(ex.path)} title="Show in folder">
                             <Icon name="folder" size={12} /> Show
                           </button>
+                          <button
+                            class="btn btn-ghost btn-sm btn-icon extra-reveal ep-del-btn"
+                            onclick={() =>
+                              (storageModal = {
+                                scope: { kind: "files", fileIds: [ex.id] },
+                                label: ex.title,
+                              })}
+                            title="Delete extra file from disk"
+                            aria-label="Delete extra file from disk"
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -1228,6 +1304,18 @@
                       <span title={f.path}>{f.fileName}</span>
                       <button class="btn btn-ghost btn-sm" onclick={() => api.openFile(f.path)}>Open</button>
                       <button class="btn btn-ghost btn-sm" onclick={() => api.revealFile(f.path)}>Show in folder</button>
+                      <button
+                        class="btn btn-ghost btn-sm btn-icon ep-del-btn"
+                        onclick={() =>
+                          (storageModal = {
+                            scope: { kind: "files", fileIds: [f.id] },
+                            label: f.fileName,
+                          })}
+                        title="Delete file from disk"
+                        aria-label="Delete file from disk"
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
                     </li>
                   {/each}
                 </ul>
@@ -1422,6 +1510,18 @@
         staffId={selectedPerson.id}
         initialName={selectedPerson.name}
         onclose={() => (selectedPerson = null)}
+      />
+    {/if}
+
+    {#if storageModal !== null}
+      <ShowStorageModal
+        anilistId={d.anilistId}
+        title={displayTitle(d)}
+        initialScope={storageModal.scope ?? null}
+        initialLabel={storageModal.label ?? null}
+        onclose={() => (storageModal = null)}
+        ondeleted={() => void load(d!.anilistId)}
+        onprotectedchange={(p) => (showProtected = p)}
       />
     {/if}
   {/key}
@@ -2418,6 +2518,22 @@
     padding: 2px 6px;
     font-size: 11px;
     height: 22px;
+  }
+  .ep-del-btn {
+    color: var(--text-3);
+    opacity: 0.72;
+    transition: color 140ms, opacity 140ms, background 140ms;
+  }
+  .ep-del-btn:hover {
+    color: var(--danger);
+    opacity: 1;
+    background: rgba(244, 63, 94, 0.12);
+  }
+  .storage-protected {
+    border-color: rgba(16, 185, 129, 0.45);
+  }
+  .storage-protected :global(svg) {
+    color: #34d399;
   }
 
   .side-col {

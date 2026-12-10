@@ -924,6 +924,128 @@ export interface Diagnostics {
   logTail: string[];
 }
 
+export interface DriveStorage {
+  label: string;
+  freeBytes: number;
+  totalBytes: number;
+  libraryBytes: number;
+  folderCount: number;
+}
+
+export interface ShowStorageSummary {
+  anilistId: number;
+  titleEnglish: string | null;
+  titleRomaji: string | null;
+  titleNative: string | null;
+  coverPath: string | null;
+  coverUrl: string | null;
+  totalBytes: number;
+  watchedBytes: number;
+  watchedCount: number;
+  unwatchedBytes: number;
+  unwatchedCount: number;
+  extrasBytes: number;
+  extrasCount: number;
+  otherBytes: number;
+  otherCount: number;
+  protected: boolean;
+}
+
+export interface PendingAutoDeleteItem {
+  fileId: number;
+  anilistId: number;
+  showTitle: string;
+  epKey: string;
+  fileName: string;
+  size: number;
+  deleteAfter: number;
+  queuedAt: number;
+}
+
+export interface StorageOverview {
+  drives: DriveStorage[];
+  totalLibraryBytes: number;
+  unwatchedBytes: number;
+  watchedBytes: number;
+  reclaimableWatchedBytes: number;
+  reclaimableWatchedCount: number;
+  extrasBytes: number;
+  reclaimableExtrasBytes: number;
+  reclaimableExtrasCount: number;
+  otherBytes: number;
+  artworkCacheBytes: number;
+  shows: ShowStorageSummary[];
+  pendingAutoDelete: PendingAutoDeleteItem[];
+}
+
+export interface ShowStorageDetail {
+  anilistId: number;
+  totalBytes: number;
+  totalCount: number;
+  watchedBytes: number;
+  watchedCount: number;
+  unwatchedBytes: number;
+  unwatchedCount: number;
+  extrasBytes: number;
+  extrasCount: number;
+  otherBytes: number;
+  otherCount: number;
+  protected: boolean;
+  pendingAutoDelete: PendingAutoDeleteItem[];
+}
+
+export type DeleteScope =
+  | { kind: "files"; fileIds: number[] }
+  | { kind: "showWatched"; anilistId: number }
+  | { kind: "showExtras"; anilistId: number }
+  | { kind: "showAll"; anilistId: number }
+  | { kind: "allWatched" }
+  | { kind: "allExtras" };
+
+export interface AffectedTorrent {
+  infoHash: string;
+  name: string;
+  state: string;
+  isComplete: boolean;
+  partialBatch: boolean;
+  matchedFileCount: number;
+  totalFileCount: number;
+}
+
+export interface DeletePreview {
+  videoCount: number;
+  sidecarCount: number;
+  totalBytes: number;
+  deleteMode: "trash" | "permanent" | string;
+  affectedTorrents: AffectedTorrent[];
+  skippedProtectedShows: number;
+  activePlaybackSkipped: number;
+  sampleFiles: string[];
+}
+
+export interface DeleteReport {
+  deletedVideos: number;
+  deletedSidecars: number;
+  freedBytes: number;
+  prunedDirs: number;
+  torrentsUpdated: number;
+  failedPaths: string[];
+  deleteMode: "trash" | "permanent" | string;
+}
+
+export interface ArtworkCacheClearReport {
+  deletedFiles: number;
+  freedBytes: number;
+}
+
+export interface StorageAutoDeleteEvent {
+  anilistId: number;
+  showTitle: string;
+  epKey: string;
+  freedBytes: number;
+  deleteMode: "trash" | "permanent" | string;
+}
+
 // ---------------------------------------------------------------------------
 // Image helper
 // ---------------------------------------------------------------------------
@@ -1142,6 +1264,19 @@ export const api = {
     invoke<number>("mobile_transfer_dictionaries", { baseUrl }),
   mobileSyncState: (baseUrl: string) =>
     invoke<MobileSyncStateReport>("mobile_sync_state", { baseUrl }),
+
+  // Storage Management
+  getStorageOverview: () => invoke<StorageOverview>("get_storage_overview"),
+  getShowStorage: (anilistId: number) => invoke<ShowStorageDetail>("get_show_storage", { anilistId }),
+  previewStorageDelete: (scope: DeleteScope) =>
+    invoke<DeletePreview>("preview_storage_delete", { scope }),
+  executeStorageDelete: (scope: DeleteScope, handleQbit: boolean) =>
+    invoke<DeleteReport>("execute_storage_delete", { scope, handleQbit }),
+  setMediaProtected: (anilistId: number, protectedFlag: boolean) =>
+    invoke<void>("set_media_protected", { anilistId, protected: protectedFlag }),
+  cancelPendingAutoDelete: (fileId: number | null = null) =>
+    invoke<number>("cancel_pending_auto_delete", { fileId }),
+  clearArtworkCache: () => invoke<ArtworkCacheClearReport>("clear_artwork_cache"),
 };
 
 // ---------------------------------------------------------------------------
@@ -1180,4 +1315,6 @@ export const events = {
   onQuickDictPrefs: (cb: (p: QuickDictOpenPayload) => void) =>
     safeListen<QuickDictOpenPayload>("quick-dict-prefs", cb),
   onQuickDictBlur: (cb: () => void) => safeListen<void>("quick-dict-blur", cb),
+  onStorageAutoDeleted: (cb: (e: StorageAutoDeleteEvent) => void) =>
+    safeListen<StorageAutoDeleteEvent>("storage-auto-deleted", cb),
 };

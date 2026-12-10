@@ -74,6 +74,17 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         if !folders.is_empty() {
             crate::subtitles::spawn_backfill_library_subtitles(app, st.inner().clone(), false);
         }
+    } else if clean_key == "storage_auto_delete_watched" {
+        if value.trim() == "0" || value.trim().eq_ignore_ascii_case("false") {
+            let _ = crate::storage::cancel_pending_auto_delete(&st.db(), None);
+        }
+    } else if clean_key == "storage_auto_delete_delay" {
+        let _ = crate::storage::reschedule_pending_auto_delete(&st.db());
+        let app_sw = app.clone();
+        let st_sw = st.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            crate::storage::process_auto_delete_queue(&app_sw, &st_sw, None).await;
+        });
     }
     crate::backup::mark_dirty();
     Ok(())

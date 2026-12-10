@@ -5,16 +5,18 @@
   import Ja from "$lib/components/Ja.svelte";
   import { JA } from "$lib/ja";
   import LibrarySettings from "./LibrarySettings.svelte";
+  import StorageSettings from "./StorageSettings.svelte";
   import PlayerSettings from "./PlayerSettings.svelte";
   import DownloaderSettings from "./DownloaderSettings.svelte";
   import SubtitlesDictSettings from "./SubtitlesDictSettings.svelte";
   import IntegrationsSettings from "./IntegrationsSettings.svelte";
   import BackupSettings from "./BackupSettings.svelte";
 
-  type CatId = "library" | "player" | "downloader" | "subtitles" | "integrations" | "backup";
+  type CatId = "library" | "storage" | "player" | "downloader" | "subtitles" | "integrations" | "backup";
 
   const CATEGORIES: { id: CatId; label: string; ja: string; icon: string }[] = [
     { id: "library", label: "Library", ja: JA.settings.library, icon: "library" },
+    { id: "storage", label: "Storage", ja: "容量", icon: "hard-drive" },
     { id: "player", label: "Kyomi Player", ja: JA.settings.playback, icon: "play" },
     { id: "downloader", label: "Downloader & RSS", ja: "ダウンロード", icon: "download" },
     { id: "subtitles", label: "Subtitles & Dicts", ja: "字幕・辞書", icon: "subtitles" },
@@ -54,6 +56,9 @@
     { cat: "library", label: "Live folder watcher", hint: "Auto-import completed qBittorrent files", target: "pref-folder-watcher", kw: "watcher auto rescan qbittorrent" },
     { cat: "library", label: "Japanese accents", hint: "Native titles & kanji labels (日本語アクセント)", target: "set-japanese-accents", kw: "japanese kanji native theme appearance" },
     { cat: "library", label: "Updates & changelog", hint: "Auto-update checks and What's New", target: "set-updates", kw: "update version changelog release" },
+    { cat: "storage", label: "Drive space & library breakdown", hint: "Free space per drive, watched reclaimable space & artwork cache", target: "set-storage-drives", kw: "storage disk drive space gb cleanup cache artwork footprint" },
+    { cat: "storage", label: "Auto-delete watched episodes", hint: "Automatically clean episodes finished in Kyomi Player & Recycle Bin mode", target: "set-storage-autodelete", kw: "auto delete watched recycle bin trash permanent delay protect" },
+    { cat: "storage", label: "Shows by size", hint: "See largest shows, protect favorites & clean watched episodes", target: "set-storage-shows", kw: "shows size largest delete extras bonus protect shield" },
     { cat: "player", label: "Playback & watch tracking", hint: "Watched threshold, resume, autoplay & seekbar previews", target: "set-player-playback", kw: "player kyomi playback threshold resume autoplay thumbnail hud" },
     { cat: "player", label: "Opening & Ending skip", hint: "Skip Opening/Ending [Tab] button, seekbar markers & auto-skip", target: "set-player-skip", kw: "skip opening ending op ed aniskip intro outro tab" },
     { cat: "player", label: "Subtitle appearance & Furigana", hint: "Font, size, outline, position, furigana default & auto-pause", target: "set-player-subs", kw: "subtitle font size scale offset stroke furigana pause cursor" },
@@ -199,6 +204,8 @@
           <div class="pane">
             {#if active === "library"}
               <LibrarySettings />
+            {:else if active === "storage"}
+              <StorageSettings />
             {:else if active === "player"}
               <PlayerSettings />
             {:else if active === "downloader"}

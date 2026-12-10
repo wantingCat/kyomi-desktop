@@ -346,6 +346,21 @@ CREATE TABLE IF NOT EXISTS seadex_cache (
     payload     TEXT NOT NULL,
     fetched_at  INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS storage_protected_media (
+    anilist_id   INTEGER PRIMARY KEY,
+    protected_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storage_auto_delete_queue (
+    file_id      INTEGER PRIMARY KEY,
+    anilist_id   INTEGER NOT NULL,
+    ep_key       TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    delete_after INTEGER NOT NULL,
+    queued_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auto_delete_due ON storage_auto_delete_queue(delete_after);
 "#;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -514,6 +529,10 @@ pub const DEFAULT_PREFS: &[(&str, &str)] = &[
     ("pref.quick_dict_shortcut", "Alt+Shift+D"),
     ("pref.quick_dict_corner", "bottom-right"),
     ("pref.quick_dict_hide_on_blur", "1"),
+    // Storage Management preferences
+    ("pref.storage_auto_delete_watched", "0"),
+    ("pref.storage_auto_delete_delay", "immediate"),
+    ("pref.storage_delete_mode", "trash"),
 ];
 
 pub fn seed_default_prefs_if_missing(conn: &Connection) -> Result<()> {
@@ -533,7 +552,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 4; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 5; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -601,6 +620,26 @@ fn migrate(conn: &Connection) -> Result<()> {
                 OR LOWER(path) LIKE '%openings & endings%'
                 OR LOWER(path) LIKE '%openings and endings%';
              PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+    }
+    if version < 5 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS storage_protected_media (
+                 anilist_id   INTEGER PRIMARY KEY,
+                 protected_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS storage_auto_delete_queue (
+                 file_id      INTEGER PRIMARY KEY,
+                 anilist_id   INTEGER NOT NULL,
+                 ep_key       TEXT NOT NULL,
+                 path         TEXT NOT NULL,
+                 delete_after INTEGER NOT NULL,
+                 queued_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_auto_delete_due ON storage_auto_delete_queue(delete_after);
+             PRAGMA user_version = 5;
              COMMIT;",
         )?;
     }

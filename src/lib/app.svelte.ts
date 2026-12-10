@@ -38,6 +38,12 @@ export interface QuickDictPrefs {
   hideOnBlur: boolean;
 }
 
+export interface StoragePrefs {
+  autoDeleteWatched: boolean;
+  autoDeleteDelay: "immediate" | "24h" | "7d";
+  deleteMode: "trash" | "permanent";
+}
+
 interface LaunchingEpisode {
   anilistId: number;
   epKey: string;
@@ -216,6 +222,12 @@ class AppStore {
     hideOnBlur: true,
   });
 
+  storage = $state<StoragePrefs>({
+    autoDeleteWatched: false,
+    autoDeleteDelay: "immediate",
+    deleteMode: "trash",
+  });
+
   launching = $state<LaunchingEpisode | null>(null);
   nowPlaying = $state<PlaybackEvent | null>(null);
   downloadTarget = $state<DownloadModalTarget | null>(null);
@@ -257,6 +269,15 @@ class AppStore {
     }
 
     await events.onLibraryChanged(() => this.scheduleRefresh());
+    await events.onStorageAutoDeleted((ev) => {
+      const gb = ev.freedBytes >= 1024 ** 3
+        ? `${(ev.freedBytes / 1024 ** 3).toFixed(2)} GB`
+        : `${Math.max(1, Math.round(ev.freedBytes / 1024 ** 2))} MB`;
+      const dest = ev.deleteMode === "permanent" ? "deleted" : "moved to Recycle Bin";
+      this.toast(`Auto-cleaned ${ev.showTitle} · Ep ${ev.epKey} (${gb} ${dest})`, "info", 6500, ev.anilistId);
+      clearCachedMediaDetails();
+      this.scheduleRefresh();
+    });
     await events.onPrefsChanged(() => {
       void this.loadPrefs();
     });
@@ -444,6 +465,14 @@ class AppStore {
         shortcut: prefs.quick_dict_shortcut?.trim() || "Alt+Shift+D",
         corner: prefs.quick_dict_corner === "top-right" ? "top-right" : "bottom-right",
         hideOnBlur: prefs.quick_dict_hide_on_blur !== "0",
+      };
+      this.storage = {
+        autoDeleteWatched: prefs.storage_auto_delete_watched === "1",
+        autoDeleteDelay:
+          prefs.storage_auto_delete_delay === "24h" || prefs.storage_auto_delete_delay === "7d"
+            ? prefs.storage_auto_delete_delay
+            : "immediate",
+        deleteMode: prefs.storage_delete_mode === "permanent" ? "permanent" : "trash",
       };
     } catch {
       /* keep defaults */
@@ -816,6 +845,21 @@ class AppStore {
   async setQuickDictHideOnBlur(hideOnBlur: boolean) {
     this.quickDict.hideOnBlur = hideOnBlur;
     await api.setPref("quick_dict_hide_on_blur", hideOnBlur ? "1" : "0");
+  }
+
+  async setStorageAutoDeleteWatched(enabled: boolean) {
+    this.storage.autoDeleteWatched = enabled;
+    await api.setPref("storage_auto_delete_watched", enabled ? "1" : "0");
+  }
+
+  async setStorageAutoDeleteDelay(delay: "immediate" | "24h" | "7d") {
+    this.storage.autoDeleteDelay = delay;
+    await api.setPref("storage_auto_delete_delay", delay);
+  }
+
+  async setStorageDeleteMode(mode: "trash" | "permanent") {
+    this.storage.deleteMode = mode;
+    await api.setPref("storage_delete_mode", mode);
   }
 
   /** Play a local episode with Kyomi Player (or configured external player); if missing on disk, opens the Downloader modal. */
