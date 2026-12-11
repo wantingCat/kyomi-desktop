@@ -37,7 +37,6 @@
   class="poster-card"
   class:stack={!!badge}
   style:--i={Math.min(index, 24)}
-  style:--glow={m.coverColor || "var(--neon-violet)"}
   id={`card-${m.anilistId}`}
 >
   <div class="art">
@@ -129,10 +128,11 @@
   }
   .poster-card:hover .art,
   .poster-card:focus-within .art {
-    transform: translateY(-6px) scale(1.03);
+    transform: translateY(-4px) scale(1.02);
     box-shadow:
-      0 18px 40px -14px color-mix(in srgb, var(--glow) 70%, transparent),
-      0 0 26px -4px color-mix(in srgb, var(--glow) 45%, transparent);
+      0 0 0 1.5px rgba(167, 139, 250, 0.55),
+      0 14px 32px -10px rgba(3, 4, 10, 0.88),
+      0 0 20px -4px rgba(167, 139, 250, 0.28);
   }
   .hit {
     position: absolute;

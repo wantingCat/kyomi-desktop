@@ -43,7 +43,7 @@
   import PersonModal from "$lib/components/PersonModal.svelte";
   import ShowStorageModal from "$lib/components/ShowStorageModal.svelte";
   import Ja from "$lib/components/Ja.svelte";
-  import { JA, jaEpisode, jaFormat, jaSeason, jaStatus } from "$lib/ja";
+  import { JA, jaEpisode, jaFormat, jaSeason, jaStatus, japaneseTitle } from "$lib/ja";
 
   const JA_SYNOPSIS = "あらすじ";
   const JA_SPECIALS = "特別編";
@@ -542,13 +542,20 @@
     </div>
   </div>
 {:else}
+  {@const showMainTitle = displayTitle(d)}
+  {@const showJaTitle = japaneseTitle(d.titleNative, d.synonyms)}
+  {@const showEyebrow =
+    showJaTitle ??
+    (d.titleNative && d.titleNative.trim().toLowerCase() !== showMainTitle.trim().toLowerCase()
+      ? d.titleNative
+      : null)}
   {#key d.anilistId}
     <div class="detail" style:--cover-accent={d.coverColor || "var(--neon-violet)"}>
       <section class="banner">
         {#if banner}<img src={banner} alt="" class:blur={!d.bannerUrl && !d.bannerPath} />{/if}
         <div class="banner-shade"></div>
         <div class="banner-glow" aria-hidden="true"></div>
-        {#if d.titleNative}<Ja text={d.titleNative} class="tategaki banner-tategaki" />{/if}
+        {#if showJaTitle}<Ja text={showJaTitle} class="tategaki banner-tategaki" />{/if}
         <button class="back" onclick={() => history.back()} id="detail-back" title="Back" aria-label="Back">
           <Icon name="arrow-left" size={18} />
         </button>
@@ -557,10 +564,10 @@
       <div class="page body">
         <header class="head">
           <div class="poster">
-            {#if cover}<img src={cover} alt={`${displayTitle(d)} poster`} />{/if}
+            {#if cover}<img src={cover} alt={`${showMainTitle} poster`} />{/if}
           </div>
           <div class="head-info">
-            {#if d.titleNative}<Ja text={d.titleNative} block class="neon-text native-title" />{/if}
+            {#if showEyebrow}<Ja text={showEyebrow} block class="neon-text native-title" />{/if}
             {#if logo}
               <img class="title-logo" src={logo} alt={displayTitle(d)} onerror={() => (logoFailed = true)} />
               <h1 class="sr-only">{displayTitle(d)}</h1>
@@ -1648,12 +1655,14 @@
     z-index: 2;
     right: var(--page-x);
     top: calc(var(--nav-h) + var(--nav-inset) + 24px);
+    height: fit-content;
     max-height: 55%;
     overflow: hidden;
     padding: 12px 7px;
     border-radius: var(--r-pill);
     background: rgba(8, 9, 16, 0.5);
     font-size: 15px;
+    line-height: 1.25;
     font-weight: 500;
     color: rgba(244, 242, 255, 0.82);
     text-shadow: 0 1px 8px rgba(0, 0, 0, 0.8);

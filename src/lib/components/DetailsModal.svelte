@@ -29,6 +29,7 @@
     jaRemaining,
     jaSeason,
     jaStatus,
+    japaneseTitle,
   } from "$lib/ja";
   import {
     computeNextUp,
@@ -115,6 +116,14 @@
     [...new Set(regular.flatMap((e) => (e.subtitles ?? []).map((s) => s.lang.toUpperCase())))].sort(),
   );
   const accent = $derived(head?.coverColor || "#a78bfa");
+  const mainTitle = $derived(head ? displayTitle(head) : "");
+  const jaVerticalTitle = $derived(head ? japaneseTitle(head.titleNative, head.synonyms) : null);
+  const eyebrowTitle = $derived.by(() => {
+    if (!head) return null;
+    const candidate = jaVerticalTitle ?? head.titleNative;
+    if (!candidate) return null;
+    return candidate.trim().toLowerCase() === mainTitle.trim().toLowerCase() ? null : candidate;
+  });
   const titleId = "dm-title";
 
   const epRanges = $derived.by(() => {
@@ -272,14 +281,14 @@
             <div class="dm-banner-skel skeleton"></div>
           {/if}
           <div class="dm-banner-shade"></div>
-          {#if head?.titleNative}
-            <Ja text={head.titleNative} class="tategaki dm-tategaki" />
+          {#if jaVerticalTitle}
+            <Ja text={jaVerticalTitle} class="tategaki dm-tategaki" />
           {/if}
 
           <div class="dm-hero">
             {#if head}
-              {#if head.titleNative}<Ja text={head.titleNative} block class="neon-text dm-native" />{/if}
-              <h2 id={titleId} class="dm-title">{displayTitle(head)}</h2>
+              {#if eyebrowTitle}<Ja text={eyebrowTitle} block class="neon-text dm-native" />{/if}
+              <h2 id={titleId} class="dm-title">{mainTitle}</h2>
             {:else}
               <h2 id={titleId} class="dm-title sr-only">Loading</h2>
             {/if}
@@ -710,12 +719,14 @@
   }
   .dm-banner :global(.dm-tategaki) {
     position: absolute; right: 24px; top: 72px;
-    max-height: calc(100% - 180px);
+    height: fit-content;
+    max-height: calc(100% - 160px);
     overflow: hidden;
     padding: 12px 7px;
     border-radius: var(--r-pill);
     background: rgba(8, 9, 16, 0.5);
     font-size: 14px;
+    line-height: 1.25;
     color: rgba(244, 242, 255, 0.82);
   }
   .dm-hero {

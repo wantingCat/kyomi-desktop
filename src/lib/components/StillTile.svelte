@@ -20,7 +20,6 @@
   const src = $derived(
     img(item.thumbPath, item.thumbUrl) ?? img(item.bannerPath, item.bannerUrl) ?? img(item.coverPath, item.coverUrl),
   );
-  const glow = $derived(item.coverColor || "var(--neon-violet)");
   const pct = $derived(item.duration > 0 ? Math.min(100, (item.position / item.duration) * 100) : 0);
   const left = $derived(item.position > 0 && item.duration > 0 ? Math.max(0, item.duration - item.position) : 0);
   const minsLeft = $derived(Math.max(1, Math.round(left / 60)));
@@ -39,7 +38,7 @@
 </script>
 
 <article class="tile-wrap">
-  <div class="tile" use:hoverTile style:--glow={glow}>
+  <div class="tile" use:hoverTile>
     <div class="art">
       <button class="hit" onclick={open} aria-label={`${title}, ${epLabel} — more info`}>
         {#if src}<img {src} alt="" loading="lazy" decoding="async" />{/if}
@@ -54,7 +53,7 @@
             disabled={launching}
             aria-label={`${item.position > 0 ? "Resume" : "Play"} ${title} episode ${item.number}`}
           >
-            {#if launching}<span class="spinner spinner-sm"></span>{:else}<Icon name="play" size={15} fill />{/if}
+            {#if launching}<span class="spinner spinner-sm"></span>{:else}<Icon name="play" size={14} fill />{/if}
           </button>
           <div class="facts">
             {#if card?.averageScore}
@@ -122,7 +121,7 @@
   .tile:global(.hot),
   .tile:focus-within {
     z-index: 3;
-    transform: perspective(900px) translateY(-6px) scale(1.06) rotateX(var(--rx)) rotateY(var(--ry));
+    transform: perspective(900px) translateY(-4px) scale(1.04) rotateX(var(--rx)) rotateY(var(--ry));
   }
   .art {
     position: relative;
@@ -136,8 +135,9 @@
   .tile:global(.hot) .art,
   .tile:focus-within .art {
     box-shadow:
-      0 18px 40px -14px color-mix(in srgb, var(--glow) 70%, transparent),
-      0 0 28px -4px color-mix(in srgb, var(--glow) 45%, transparent);
+      0 0 0 1.5px rgba(167, 139, 250, 0.55),
+      0 14px 32px -10px rgba(3, 4, 10, 0.88),
+      0 0 20px -4px rgba(167, 139, 250, 0.28);
   }
   .hit {
     position: absolute;
@@ -207,18 +207,21 @@
     width: 32px;
     height: 32px;
     border-radius: 50%;
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 0;
+    line-height: 0;
     cursor: pointer;
+  }
+  .round :global(svg) {
+    display: block;
+    flex: none;
   }
   .round.play {
     border: 0;
     background: var(--primary);
     color: var(--on-primary);
-  }
-  .round.play :global(svg) {
-    margin-left: 2px;
   }
   .round.ghost {
     border: 1px solid var(--glass-hairline);

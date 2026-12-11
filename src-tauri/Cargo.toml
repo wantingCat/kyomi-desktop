@@ -1,6 +1,6 @@
 [package]
 name = "kyomi"
-version = "1.1.1"
+version = "1.1.2"
 description = "Kyomi Desktop (興味) — Local-first Japanese anime immersion suite"
 authors = ["Kyomi contributors"]
 license = "GPL-3.0-or-later"

@@ -181,6 +181,15 @@
     return (Math.max(0, seconds) / 3600).toFixed(1);
   }
 
+  function formatBarDuration(seconds: number): string {
+    if (seconds <= 0) return "";
+    if (seconds < 60) return "<1m";
+    const mins = Math.round(seconds / 60);
+    if (mins < 60) return `${mins}m`;
+    const hrs = mins / 60;
+    return Number.isInteger(hrs) ? `${hrs}h` : `${hrs.toFixed(1)}h`;
+  }
+
   function toggleReveal(id: number, e?: MouseEvent) {
     e?.stopPropagation();
     const next = new Set(revealedIds);
@@ -475,7 +484,7 @@
         <div class="panel-head">
           <div>
             <h2>Daily Immersion Activity <Ja text={JA.stats.hours} class="ja-sub" /></h2>
-            <p class="panel-sub">Active watch time &amp; dictionary lookups per day</p>
+            <p class="panel-sub">Active watch time per day · hover a bar for dictionary lookups</p>
           </div>
           <div class="seg-toggle">
             <button
@@ -492,33 +501,41 @@
         </div>
 
         <div class="bar-chart-wrap">
-          {#if overview.dailyGoalMinutes * 60 <= maxChartSeconds}
-            {@const goalBottomPct = Math.min(96, ((overview.dailyGoalMinutes * 60) / maxChartSeconds) * 100)}
-            <div class="goal-line" style="bottom: {goalBottomPct}%;">
-              <span>Goal ({overview.dailyGoalMinutes}m)</span>
-            </div>
-          {/if}
-
-          <div class="bars-grid" class:dense={chartDays === 30}>
-            {#each chartPoints as pt (pt.dayKey)}
-              {@const hPct = pt.activeSeconds > 0 ? Math.max(5, Math.min(100, (pt.activeSeconds / maxChartSeconds) * 100)) : 0}
-              {@const metGoal = pt.activeSeconds >= overview.dailyGoalMinutes * 60}
-              <div
-                class="bar-col"
-                title={`${pt.label}: ${formatDuration(pt.activeSeconds)} immersed · ${pt.lookupCount} lookups`}
-              >
-                <div class="bar-track">
-                  {#if pt.lookupCount > 0}
-                    <span class="bar-lookup-pip">{pt.lookupCount}</span>
-                  {/if}
-                  <div
-                    class="bar-fill"
-                    class:met-goal={metGoal}
-                    style="height: {hPct}%;"
-                  ></div>
-                </div>
-                <span class="bar-date">{pt.label.split(" ")[1]}</span>
+          <div class="bars-plot">
+            {#if overview.dailyGoalMinutes * 60 <= maxChartSeconds}
+              {@const goalBottomPct = Math.min(96, ((overview.dailyGoalMinutes * 60) / maxChartSeconds) * 100)}
+              <div class="goal-line" style="bottom: {goalBottomPct}%;">
+                <span>Goal ({overview.dailyGoalMinutes}m)</span>
               </div>
+            {/if}
+
+            <div class="bars-grid" class:dense={chartDays === 30}>
+              {#each chartPoints as pt (pt.dayKey)}
+                {@const hPct = pt.activeSeconds > 0 ? Math.max(4, Math.min(100, (pt.activeSeconds / maxChartSeconds) * 100)) : 0}
+                {@const metGoal = pt.activeSeconds >= overview.dailyGoalMinutes * 60}
+                {@const durLabel = formatBarDuration(pt.activeSeconds)}
+                <div
+                  class="bar-col"
+                  title={`${pt.label}: ${formatDuration(pt.activeSeconds)} immersed · ${pt.lookupCount} lookup${pt.lookupCount === 1 ? "" : "s"}`}
+                >
+                  <div class="bar-track">
+                    {#if durLabel && chartDays === 14}
+                      <span class="bar-val-label" class:met-goal={metGoal}>{durLabel}</span>
+                    {/if}
+                    <div
+                      class="bar-fill"
+                      class:met-goal={metGoal}
+                      style="height: {hPct}%;"
+                    ></div>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </div>
+
+          <div class="bars-dates" class:dense={chartDays === 30}>
+            {#each chartPoints as pt (pt.dayKey)}
+              <span class="bar-date">{pt.label.split(" ")[1]}</span>
             {/each}
           </div>
         </div>
@@ -616,7 +633,7 @@
             <Icon name="search" size={14} />
             <input
               type="text"
-              placeholder="Search kanji, reading, or meaning..."
+              placeholder="Search kanji, kana, or meaning…"
               aria-label="Search words by kanji, reading or meaning"
               bind:value={searchQuery}
             />
@@ -1107,9 +1124,10 @@
   }
   .im-header {
     position: relative;
-    overflow: hidden;
+    overflow: visible;
     isolation: isolate;
-    padding-top: 12px;
+    padding: 14px 0 12px;
+    min-height: 100px;
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
@@ -1171,10 +1189,15 @@
   }
   .im-btn.primary {
     background: var(--cta);
+    background-origin: border-box;
+    background-clip: border-box;
+    border-color: transparent;
     color: var(--on-cta);
   }
   .im-btn.primary:hover {
     background: var(--cta-hover);
+    background-origin: border-box;
+    background-clip: border-box;
     box-shadow: var(--neon-glow);
   }
   .im-loading {
@@ -1312,13 +1335,14 @@
 
   .im-analytics-row {
     display: grid;
-    grid-template-columns: 1.65fr 1fr;
+    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
     gap: 16px;
   }
   @media (max-width: 1024px) {
-    .im-analytics-row { grid-template-columns: 1fr; }
+    .im-analytics-row { grid-template-columns: minmax(0, 1fr); }
   }
   .im-panel {
+    min-width: 0;
     background: var(--bg-card);
     border-radius: var(--r-md);
     box-shadow: var(--shadow-sm);
@@ -1366,12 +1390,19 @@
   }
 
   .bar-chart-wrap {
-    position: relative;
-    height: 175px;
-    padding-top: 18px;
+    flex: 1;
+    min-height: 220px;
+    padding-top: 22px;
     display: flex;
     flex-direction: column;
-    justify-content: flex-end;
+    gap: 8px;
+  }
+  .bars-plot {
+    position: relative;
+    flex: 1;
+    min-height: 170px;
+    display: flex;
+    align-items: stretch;
   }
   .goal-line {
     position: absolute;
@@ -1384,7 +1415,7 @@
   .goal-line span {
     position: absolute;
     right: 0;
-    top: -16px;
+    top: -18px;
     font-size: 10px;
     font-weight: 700;
     color: var(--neon-pink);
@@ -1392,14 +1423,18 @@
     padding: 1px 5px;
     border-radius: 4px;
   }
-  .bars-grid {
+  .bars-grid,
+  .bars-dates {
+    width: 100%;
     display: grid;
     grid-template-columns: repeat(14, minmax(0, 1fr));
     gap: 8px;
-    height: 100%;
-    align-items: end;
   }
-  .bars-grid.dense {
+  .bars-grid {
+    align-items: stretch;
+  }
+  .bars-grid.dense,
+  .bars-dates.dense {
     grid-template-columns: repeat(30, minmax(0, 1fr));
     gap: 4px;
   }
@@ -1409,13 +1444,12 @@
     flex-direction: column;
     align-items: center;
     justify-content: flex-end;
-    gap: 6px;
   }
   .bar-track {
     width: 100%;
-    max-width: 24px;
-    height: 128px;
-    background: rgba(255, 255, 255, 0.03);
+    max-width: 26px;
+    height: 100%;
+    background: rgba(255, 255, 255, 0.035);
     border-radius: 6px;
     display: flex;
     flex-direction: column;
@@ -1426,20 +1460,26 @@
   .bar-fill {
     width: 100%;
     border-radius: 5px;
-    background: linear-gradient(180deg, rgba(244, 114, 182, 0.55), rgba(139, 92, 246, 0.45));
+    background: linear-gradient(180deg, rgba(244, 114, 182, 0.6), rgba(139, 92, 246, 0.5));
     transition: height 220ms ease;
   }
   .bar-fill.met-goal {
     background: linear-gradient(180deg, var(--neon-pink), var(--neon-violet));
     box-shadow: 0 0 12px rgba(244, 114, 182, 0.45);
   }
-  .bar-lookup-pip {
+  .bar-val-label {
     font-size: 9.5px;
-    font-weight: 800;
+    font-weight: 700;
     color: var(--fg-muted);
-    margin-bottom: 3px;
+    margin-bottom: 4px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-val-label.met-goal {
+    color: var(--neon-pink);
   }
   .bar-date {
+    text-align: center;
     font-size: 10px;
     font-weight: 600;
     color: var(--fg-subtle);
@@ -1492,7 +1532,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .ta-meta { font-size: 11.5px; color: var(--fg-muted); margin-top: 2px; }
+  .ta-meta { font-size: 11.5px; color: #b4b7d4; margin-top: 2px; }
   .ta-time {
     font-size: 13px;
     font-weight: 800;
@@ -1577,7 +1617,7 @@
     border: 1px solid var(--border-strong);
     border-radius: 9px;
     padding: 6px 11px;
-    min-width: 240px;
+    min-width: 270px;
     color: var(--fg-muted);
   }
   .search-box input {
@@ -1621,14 +1661,15 @@
 
   .vocab-split-layout {
     display: grid;
-    grid-template-columns: 1.25fr 1fr;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
     gap: 16px;
     align-items: start;
   }
   @media (max-width: 1080px) {
-    .vocab-split-layout { grid-template-columns: 1fr; }
+    .vocab-split-layout { grid-template-columns: minmax(0, 1fr); }
   }
   .vocab-list {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1639,6 +1680,8 @@
     padding-top: 6px;
   }
   .vocab-row {
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 14px;
@@ -1705,10 +1748,14 @@
   }
   .vr-meaning {
     font-size: 13px;
+    line-height: 1.45;
     color: var(--fg-muted);
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
   .reveal-meaning-btn {
     align-self: flex-start;
@@ -1763,8 +1810,9 @@
   }
 
   .vocab-inspector {
+    min-width: 0;
     position: sticky;
-    top: 20px;
+    top: calc(var(--nav-h) + var(--nav-inset) + 14px);
     background: var(--bg-card);
     border: 1px solid var(--border-strong);
     border-radius: 14px;

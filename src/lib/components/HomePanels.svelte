@@ -3,7 +3,7 @@
   import { app } from "$lib/app.svelte";
   import { detailsModal } from "$lib/detailsModal.svelte";
   import { clock, displayTitle, formatLabel, groupCards, seasonLabel, type LibraryItem } from "$lib/format";
-  import { JA, jaEpisodeCount, jaFormat, jaGenre, jaSeason } from "$lib/ja";
+  import { JA, jaEpisodeCount, jaFormat, jaGenre, jaSeason, japaneseTitle } from "$lib/ja";
   import Icon from "./Icon.svelte";
   import Ja from "./Ja.svelte";
   import PosterTile, { score10 } from "./PosterTile.svelte";
@@ -171,13 +171,17 @@
     <div class="hero-shade" aria-hidden="true"></div>
 
     {#key c.anilistId}
+      {@const heroTitle = displayTitle(c)}
+      {@const heroJaTitle = japaneseTitle(c.titleNative, c.synonyms)}
+      {@const heroNativeEyebrow =
+        heroJaTitle ?? (c.titleNative && c.titleNative.trim().toLowerCase() !== heroTitle.trim().toLowerCase() ? c.titleNative : null)}
       <div class="hero-body">
-        {#if c.titleNative}
-          <Ja text={c.titleNative} class="tategaki hero-tategaki" />
+        {#if heroJaTitle}
+          <Ja text={heroJaTitle} class="tategaki hero-tategaki" />
         {/if}
         <div class="hero-text">
           <p class="hero-kicker">
-            {#if c.titleNative}<Ja text={c.titleNative} class="neon-text native" />{/if}
+            {#if heroNativeEyebrow}<Ja text={heroNativeEyebrow} class="neon-text native" />{/if}
             <span class="tn-label">{h.kicker}</span>
           </p>
           {#if logo(c)}

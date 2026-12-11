@@ -248,6 +248,33 @@ export function isMoraHigh(moraIndex: number, downstep: number): boolean {
   return moraIndex > 0 && moraIndex < downstep;
 }
 
+const HAS_JAPANESE_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
+
+/**
+ * Returns true if the text contains at least one Japanese kana or kanji character.
+ */
+export function hasJapaneseChars(text: string | null | undefined): boolean {
+  return !!text && HAS_JAPANESE_RE.test(text);
+}
+
+/**
+ * Picks the best Japanese title (containing kana/kanji) for vertical tategaki display:
+ * prefers `titleNative`, falls back to the first Japanese entry in `synonyms`, and
+ * returns `null` when a show only has Latin/English titles (e.g. "WIND BREAKER").
+ */
+export function japaneseTitle(
+  titleNative: string | null | undefined,
+  synonyms?: readonly string[] | null,
+): string | null {
+  if (hasJapaneseChars(titleNative)) return titleNative!.trim();
+  if (synonyms) {
+    for (const syn of synonyms) {
+      if (hasJapaneseChars(syn)) return syn.trim();
+    }
+  }
+  return null;
+}
+
 export function speakJapanese(text: string, e?: Event): void {
   e?.stopPropagation();
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   JA,
   enWeekdayShort,
+  hasJapaneseChars,
   isMoraHigh,
   jaEpisode,
   jaEpisodeCount,
@@ -11,6 +12,7 @@ import {
   jaSeason,
   jaStatus,
   jaWeekday,
+  japaneseTitle,
   splitMoras,
 } from "../ja";
 
@@ -46,5 +48,14 @@ describe("Kyomi Japanese helpers & pitch-accent mora tools", () => {
     expect(jaFormat("MOVIE")).toBe("劇場版");
     expect(jaStatus("RELEASING")).toBe("放送中");
     expect(jaGenre("Slice of Life")).toBe("日常");
+  });
+
+  it("picks Japanese titles for tategaki and hides pure-English titles", () => {
+    expect(hasJapaneseChars("WIND BREAKER")).toBe(false);
+    expect(hasJapaneseChars("ウィンドブレイカー")).toBe(true);
+    expect(japaneseTitle("中二病でも恋がしたい！")).toBe("中二病でも恋がしたい！");
+    expect(japaneseTitle("WIND BREAKER", ["Wind Breaker", "ウィンドブレイカー"])).toBe("ウィンドブレイカー");
+    expect(japaneseTitle("WIND BREAKER", ["Wind Breaker"])).toBeNull();
+    expect(japaneseTitle(null, [])).toBeNull();
   });
 });

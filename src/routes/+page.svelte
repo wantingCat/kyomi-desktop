@@ -470,7 +470,7 @@
   .page { padding-left: var(--gutter); padding-right: var(--gutter); max-width: none; }
   .page.after-hero { padding-top: 28px; }
   .page.top-pad { padding-top: calc(var(--nav-h) + var(--nav-inset) + 28px); }
-  .page-head { position: relative; overflow: hidden; isolation: isolate; padding: 36px 0 28px; margin-bottom: 8px; }
+  .page-head { position: relative; overflow: visible; isolation: isolate; padding: 28px 0 22px; min-height: 108px; margin-bottom: 8px; }
   .page-head h1 { position: relative; z-index: 1; font-size: clamp(32px, 3.4vw, 48px); font-weight: 800; }
   .lib-heading { font-size: 20px; font-weight: 700; margin-bottom: 14px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 28px 18px; }

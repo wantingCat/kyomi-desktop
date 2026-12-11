@@ -16,10 +16,43 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.2",
+    title: "UI Polish & Cleaner Airing Calendar",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "A cleaner day-by-day Seasonal Airing Calendar, easier-to-read Immersion stats and vocabulary cards, and fixes for visual and layering bugs across the app.",
+    items: [
+      {
+        type: "improvement",
+        text: "Redesigned the Seasonal Airing Calendar with a clean day-by-day schedule and spacious broadcast cards, plus a Week toggle for the full 7-day view.",
+      },
+      {
+        type: "improvement",
+        text: "Replaced bright cover-colored poster hover glows with a cleaner, consistent dark violet highlight.",
+      },
+      {
+        type: "fix",
+        text: "Fixed vocabulary cards on the Immersion page stretching off the right edge of the window and hiding the word details panel.",
+      },
+      {
+        type: "fix",
+        text: "Fixed Daily Immersion Activity bar labels so they display watch time matching each bar's height, and widened the Vocabulary Bank search box so its placeholder text isn't cut off.",
+      },
+      {
+        type: "fix",
+        text: "Fixed Voice Actor and other popup dialogs appearing behind the top navigation bar, grouped duplicate anime credits onto a single card, and moved the In Library badge off poster thumbnails.",
+      },
+      {
+        type: "fix",
+        text: "Centered the hover play and details icons on poster cards, removed edge color bleed on gradient buttons, hid awkward vertical stacks on English-only anime titles, and prevented background kanji headers from getting cut off.",
+      },
+    ],
+  },
+  {
     version: "1.1.1",
     title: "Faster Player Launch & Menu Fix",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "Episodes now open faster and more consistently in Kyomi Player, and a visual overlap bug on anime pages has been fixed.",
     items: [

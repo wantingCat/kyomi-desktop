@@ -231,10 +231,11 @@
   }
   .head {
     position: relative;
-    overflow: hidden;
+    overflow: visible;
     isolation: isolate;
-    margin: 0 0 32px;
-    padding-top: 12px;
+    margin: 0 0 28px;
+    padding: 14px 0 12px;
+    min-height: 100px;
   }
   .head > h1, .head > p {
     position: relative;

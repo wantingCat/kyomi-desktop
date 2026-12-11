@@ -104,7 +104,6 @@
 
   const title = $derived(displayTitle(m));
   const src = $derived(img(m.coverPath, m.coverUrl));
-  const glow = $derived(m.coverColor || "var(--neon-violet)");
   const genres = $derived(m.genres.slice(0, 3));
   const launching = $derived(item ? app.isLaunching(item.anilistId, item.epKey) : false);
 
@@ -121,7 +120,7 @@
   {#if rank !== null}
     <span class="rank-num" aria-hidden="true">{rank}</span>
   {/if}
-  <div class="tile" use:hoverTile style:--glow={glow}>
+  <div class="tile" use:hoverTile>
     <div class="art">
       <button
         class="hit"
@@ -145,7 +144,7 @@
             disabled={launching}
             aria-label={item ? `Play ${title} episode ${item.number}` : `Open ${title}`}
           >
-            {#if launching}<span class="spinner spinner-sm"></span>{:else}<Icon name="play" size={13} fill />{/if}
+            {#if launching}<span class="spinner spinner-sm"></span>{:else}<Icon name="play" size={12} fill />{/if}
           </button>
           <span class="facts">
             {#if m.averageScore}
@@ -154,7 +153,7 @@
             {#if m.episodes}<span class="eps">{m.episodes} EP</span>{/if}
           </span>
           <button class="round ghost more" onclick={open} aria-label={`More info about ${title}`}>
-            <Icon name="chevron-down" size={16} />
+            <Icon name="chevron-down" size={14} />
           </button>
         </div>
         {#if genres.length}
@@ -217,7 +216,7 @@
   .tile:global(.hot),
   .tile:focus-within {
     z-index: 3;
-    transform: perspective(800px) translateY(-6px) scale(1.06) rotateX(var(--rx)) rotateY(var(--ry));
+    transform: perspective(800px) translateY(-4px) scale(1.04) rotateX(var(--rx)) rotateY(var(--ry));
   }
   .art {
     position: relative;
@@ -231,8 +230,9 @@
   .tile:global(.hot) .art,
   .tile:focus-within .art {
     box-shadow:
-      0 18px 40px -14px color-mix(in srgb, var(--glow) 70%, transparent),
-      0 0 28px -4px color-mix(in srgb, var(--glow) 45%, transparent);
+      0 0 0 1.5px rgba(167, 139, 250, 0.55),
+      0 14px 32px -10px rgba(3, 4, 10, 0.88),
+      0 0 20px -4px rgba(167, 139, 250, 0.28);
   }
   .hit {
     position: absolute;
@@ -324,18 +324,21 @@
     width: 28px;
     height: 28px;
     border-radius: 50%;
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 0;
+    line-height: 0;
     cursor: pointer;
+  }
+  .round :global(svg) {
+    display: block;
+    flex: none;
   }
   .round.play {
     border: 0;
     background: var(--primary);
     color: var(--on-primary);
-  }
-  .round.play :global(svg) {
-    margin-left: 2px;
   }
   .round.ghost {
     border: 1px solid var(--glass-hairline);

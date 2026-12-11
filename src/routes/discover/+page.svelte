@@ -446,7 +446,7 @@
 
 <style>
   .discover-page { display: flex; flex-direction: column; gap: 20px; padding-bottom: 48px; padding-top: calc(var(--nav-h) + var(--nav-inset) + 24px); }
-  .disc-head { position: relative; overflow: hidden; isolation: isolate; padding-top: 12px; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .disc-head { position: relative; overflow: visible; isolation: isolate; padding: 14px 0 12px; min-height: 100px; display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
   .title-block, .tab-switch { position: relative; z-index: 1; }
   .title-block h1 { font-size: 34px; font-weight: 700; }
   .tab-switch { display: inline-flex; gap: 4px; padding: 4px; background: var(--surface); border-radius: var(--r-pill); }

@@ -153,11 +153,11 @@
     inset: 0;
     background: rgba(0, 0, 0, 0.68);
     backdrop-filter: blur(4px);
-    z-index: 50;
+    z-index: 950;
   }
   .dialog {
     position: fixed;
-    z-index: 51;
+    z-index: 951;
     top: 8vh;
     left: 50%;
     transform: translateX(-50%);

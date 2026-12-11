@@ -102,7 +102,7 @@
 
 <style>
   .review-page { padding-top: calc(var(--nav-h) + var(--nav-inset) + 24px); }
-  .head { position: relative; overflow: hidden; isolation: isolate; margin: 0 0 32px; padding-top: 12px; }
+  .head { position: relative; overflow: visible; isolation: isolate; margin: 0 0 28px; padding: 14px 0 12px; min-height: 100px; }
   .head h1 { font-size: 34px; font-weight: 700; position: relative; z-index: 1; }
   .head p { margin-top: 6px; max-width: 640px; position: relative; z-index: 1; }
   .block { margin-bottom: 36px; }
