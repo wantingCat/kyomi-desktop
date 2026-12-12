@@ -1,4 +1,5 @@
 pub mod anilist_sync;
+pub mod anki;
 pub mod audio;
 pub mod backup;
 pub mod commands;
@@ -420,6 +421,19 @@ pub fn run() {
             commands::study::submit_study_score,
             commands::study::get_study_leaderboard,
             commands::study::get_study_personal_bests,
+            // AnkiConnect Mining & Post-Session Recap
+            commands::anki::anki_status,
+            commands::anki::anki_install_ffmpeg,
+            commands::anki::anki_create_kyomi_template,
+            commands::anki::anki_get_model_fields,
+            commands::anki::anki_mine_word,
+            commands::anki::anki_get_session_recap,
+            commands::anki::anki_get_recent_mined,
+            commands::anki::anki_get_media_data_url,
+            commands::anki::anki_update_mined_card,
+            commands::anki::anki_delete_mined_card,
+            commands::anki::anki_mark_recap_reviewed,
+            commands::anki::anki_open_in_browser,
             // Storage Management
             commands::storage::get_storage_overview,
             commands::storage::get_show_storage,

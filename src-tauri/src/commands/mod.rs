@@ -1,5 +1,6 @@
 //! Modular Tauri command layer for Kyomi Desktop (`興味`).
 
+pub mod anki;
 pub mod catalog;
 pub mod downloader;
 pub mod immersion;
