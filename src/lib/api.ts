@@ -1038,6 +1038,11 @@ export interface ArtworkCacheClearReport {
   freedBytes: number;
 }
 
+export interface JapaneseAudioResult {
+  path: string;
+  source: "cache" | "native" | "tts" | string;
+}
+
 export interface StorageAutoDeleteEvent {
   anilistId: number;
   showTitle: string;
@@ -1264,6 +1269,10 @@ export const api = {
     invoke<number>("mobile_transfer_dictionaries", { baseUrl }),
   mobileSyncState: (baseUrl: string) =>
     invoke<MobileSyncStateReport>("mobile_sync_state", { baseUrl }),
+
+  // Study Hub & Pronunciation Audio
+  getJapaneseAudio: (text: string, reading?: string | null) =>
+    invoke<JapaneseAudioResult>("get_japanese_audio", { text, reading: reading ?? null }),
 
   // Storage Management
   getStorageOverview: () => invoke<StorageOverview>("get_storage_overview"),

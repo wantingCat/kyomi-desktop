@@ -1,4 +1,5 @@
 pub mod anilist_sync;
+pub mod audio;
 pub mod backup;
 pub mod commands;
 pub mod db;
@@ -212,6 +213,10 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&images_dir);
             let _ = app.asset_protocol_scope().allow_directory(&images_dir, true);
 
+            let audio_cache_dir = audio::audio_cache_dir(&data_dir);
+            let _ = std::fs::create_dir_all(&audio_cache_dir);
+            let _ = app.asset_protocol_scope().allow_directory(&audio_cache_dir, true);
+
             let conn = db::open(&data_dir.join("kyomi.db"))?;
             let _ = subtitles::cleanup_watched_subtitles(&conn, &data_dir);
             let (watcher, reload_rx) = watcher::WatcherHandle::new();
@@ -409,6 +414,8 @@ pub fn run() {
             commands::mobile::mobile_transfer_episodes,
             commands::mobile::mobile_transfer_dictionaries,
             commands::mobile::mobile_sync_state,
+            // Study Hub & Japanese Pronunciation Audio
+            commands::study::get_japanese_audio,
             // Storage Management
             commands::storage::get_storage_overview,
             commands::storage::get_show_storage,

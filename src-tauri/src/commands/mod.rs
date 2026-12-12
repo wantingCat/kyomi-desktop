@@ -7,6 +7,7 @@ pub mod library;
 pub mod mobile;
 pub mod settings;
 pub mod storage;
+pub mod study;
 pub mod subtitles;
 
 use crate::service::AppState;
