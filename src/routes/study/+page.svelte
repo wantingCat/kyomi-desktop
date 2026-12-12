@@ -9,6 +9,7 @@
   import VocabBankTab from "$lib/components/study/VocabBankTab.svelte";
   import SelfTestTab from "$lib/components/study/SelfTestTab.svelte";
   import KanaPracticeTab from "$lib/components/study/KanaPracticeTab.svelte";
+  import KotobaRushTab from "$lib/components/study/KotobaRushTab.svelte";
   import { JA } from "$lib/ja";
 
   type StudyTab = "vocab" | "test" | "kana" | "rush";
@@ -144,11 +145,7 @@
   {:else if activeTab === "kana"}
     <KanaPracticeTab />
   {:else if activeTab === "rush"}
-    <div class="sd-placeholder">
-      <Icon name="flame" size={28} />
-      <h3>Kotoba Rush</h3>
-      <p>Shinjuku skyline typing defense coming next.</p>
-    </div>
+    <KotobaRushTab {overview} />
   {/if}
 </div>
 
@@ -271,18 +268,4 @@
     color: var(--text-2);
     font-size: 14px;
   }
-  .sd-placeholder {
-    background: var(--surface);
-    border: 1px dashed var(--border-strong);
-    border-radius: 16px;
-    padding: 64px 24px;
-    text-align: center;
-    color: var(--text-2);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-  }
-  .sd-placeholder h3 { margin: 4px 0 0; color: var(--text); }
-  .sd-placeholder p { margin: 0; font-size: 13.5px; }
 </style>
