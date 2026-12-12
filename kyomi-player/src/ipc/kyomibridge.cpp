@@ -248,6 +248,7 @@ KyomiBridge::KyomiBridge(
             0.5,
             1.0
         );
+        m_ankiEnabled = qset.value(QStringLiteral("ankiEnabled"), false).toBool();
         qset.endGroup();
     }
     connect(
@@ -357,6 +358,11 @@ double KyomiBridge::watchedThreshold() const noexcept
     return m_watchedThreshold;
 }
 
+bool KyomiBridge::ankiEnabled() const noexcept
+{
+    return m_ankiEnabled;
+}
+
 QString KyomiBridge::makeTermKey(
     const QString &expression,
     const QString &reading)
@@ -388,6 +394,115 @@ int KyomiBridge::lookupCount(const Term *term, int rev) const
         makeTermKey(term->expression(), term->reading())
     );
     return it != m_wordStates.constEnd() ? it->lookupCount : 0;
+}
+
+double KyomiBridge::ankiNoteId(const Term *term, int rev) const
+{
+    Q_UNUSED(rev);
+    if (!term)
+    {
+        return 0.0;
+    }
+    const auto it = m_wordStates.constFind(
+        makeTermKey(term->expression(), term->reading())
+    );
+    return it != m_wordStates.constEnd()
+        ? static_cast<double>(it->ankiNoteId)
+        : 0.0;
+}
+
+bool KyomiBridge::isMiningAnki(const Term *term, int rev) const
+{
+    Q_UNUSED(rev);
+    if (!term)
+    {
+        return false;
+    }
+    const auto it = m_wordStates.constFind(
+        makeTermKey(term->expression(), term->reading())
+    );
+    return it != m_wordStates.constEnd() && it->ankiMining;
+}
+
+void KyomiBridge::updatePlaybackSnapshot(
+    const QString &videoPath,
+    double posSec,
+    double subStartSec,
+    double subEndSec,
+    qint64 audioTrackIdx)
+{
+    if (!videoPath.isEmpty())
+    {
+        m_lastVideoPath = videoPath;
+    }
+    if (posSec >= 0.0)
+    {
+        m_lastPosSec = posSec;
+    }
+    m_lastSubStartSec = subStartSec;
+    m_lastSubEndSec = subEndSec;
+    if (audioTrackIdx > 0)
+    {
+        m_lastAudioTrackIdx = audioTrackIdx;
+    }
+}
+
+void KyomiBridge::mineToAnki(const Term *term, const QString &sentence)
+{
+    if (!term || !connected() || !m_ankiEnabled || term->expression().isEmpty())
+    {
+        return;
+    }
+
+    const QString key = makeTermKey(term->expression(), term->reading());
+    WordEntryState &local = m_wordStates[key];
+    if (local.ankiMining)
+    {
+        return;
+    }
+    local.ankiMining = true;
+    ++m_revision;
+    emit wordStatusesChanged();
+
+    const QString matched = term->clozeBody().isEmpty()
+        ? term->expression()
+        : term->clozeBody();
+
+    QJsonObject msg;
+    msg.insert(QStringLiteral("event"), QStringLiteral("mine_to_anki"));
+    msg.insert(QStringLiteral("requestId"), m_nextRequestId++);
+    msg.insert(QStringLiteral("expression"), term->expression());
+    msg.insert(QStringLiteral("reading"), term->reading());
+    msg.insert(QStringLiteral("matched"), matched);
+    msg.insert(QStringLiteral("sentence"), sentence);
+    msg.insert(QStringLiteral("videoPath"), m_lastVideoPath);
+    msg.insert(QStringLiteral("posSec"), m_lastPosSec);
+    if (m_lastSubStartSec >= 0.0)
+    {
+        msg.insert(QStringLiteral("subStartSec"), m_lastSubStartSec);
+    }
+    if (m_lastSubEndSec > 0.0)
+    {
+        msg.insert(QStringLiteral("subEndSec"), m_lastSubEndSec);
+    }
+    if (m_lastAudioTrackIdx > 0)
+    {
+        msg.insert(QStringLiteral("audioTrackIdx"), m_lastAudioTrackIdx);
+    }
+    msg.insert(QStringLiteral("furigana"), serializeFurigana(term));
+    msg.insert(QStringLiteral("glossaries"), serializeGlossaries(term));
+    msg.insert(QStringLiteral("pitches"), serializePitches(term));
+    msg.insert(QStringLiteral("frequencies"), serializeFrequencies(term));
+    msg.insert(QStringLiteral("posTags"), serializePosTags(term));
+    if (m_anilistId > 0)
+    {
+        msg.insert(QStringLiteral("anilistId"), m_anilistId);
+    }
+    if (!m_epKey.isEmpty())
+    {
+        msg.insert(QStringLiteral("epKey"), m_epKey);
+    }
+    sendJsonMessage(msg);
 }
 
 void KyomiBridge::recordLookup(
@@ -431,6 +546,18 @@ void KyomiBridge::recordLookup(
     msg.insert(QStringLiteral("matched"), matched);
     msg.insert(QStringLiteral("sentence"), sentence);
     msg.insert(QStringLiteral("posSec"), posSec);
+    if (m_lastSubStartSec >= 0.0)
+    {
+        msg.insert(QStringLiteral("subStartSec"), m_lastSubStartSec);
+    }
+    if (m_lastSubEndSec > 0.0)
+    {
+        msg.insert(QStringLiteral("subEndSec"), m_lastSubEndSec);
+    }
+    if (m_lastAudioTrackIdx > 0)
+    {
+        msg.insert(QStringLiteral("audioTrackIdx"), m_lastAudioTrackIdx);
+    }
     msg.insert(QStringLiteral("furigana"), serializeFurigana(term));
     msg.insert(QStringLiteral("glossaries"), serializeGlossaries(term));
     msg.insert(QStringLiteral("pitches"), serializePitches(term));
@@ -483,6 +610,18 @@ void KyomiBridge::setWordStatus(
     msg.insert(QStringLiteral("matched"), matched);
     msg.insert(QStringLiteral("sentence"), sentence);
     msg.insert(QStringLiteral("posSec"), effectivePos);
+    if (m_lastSubStartSec >= 0.0)
+    {
+        msg.insert(QStringLiteral("subStartSec"), m_lastSubStartSec);
+    }
+    if (m_lastSubEndSec > 0.0)
+    {
+        msg.insert(QStringLiteral("subEndSec"), m_lastSubEndSec);
+    }
+    if (m_lastAudioTrackIdx > 0)
+    {
+        msg.insert(QStringLiteral("audioTrackIdx"), m_lastAudioTrackIdx);
+    }
     msg.insert(QStringLiteral("furigana"), serializeFurigana(term));
     msg.insert(QStringLiteral("glossaries"), serializeGlossaries(term));
     msg.insert(QStringLiteral("pitches"), serializePitches(term));
@@ -587,6 +726,20 @@ void KyomiBridge::applyPlayerSettings(const QJsonObject &s)
             qset.setValue(QStringLiteral("watchedThreshold"), m_watchedThreshold);
             qset.endGroup();
             emit watchedThresholdChanged();
+        }
+    }
+
+    if (s.contains(QStringLiteral("ankiEnabled")))
+    {
+        const bool v = s.value(QStringLiteral("ankiEnabled")).toBool(false);
+        if (m_ankiEnabled != v)
+        {
+            m_ankiEnabled = v;
+            QSettings qset;
+            qset.beginGroup(QStringLiteral("kyomi"));
+            qset.setValue(QStringLiteral("ankiEnabled"), m_ankiEnabled);
+            qset.endGroup();
+            emit ankiSettingsChanged();
         }
     }
 
@@ -940,6 +1093,30 @@ void KyomiBridge::processJsonLine(const QByteArray &line)
                 emit trackedFormsChanged();
             }
         }
+
+        if (obj.contains(QStringLiteral("ankiMinedMap")))
+        {
+            const QJsonObject mined = obj.value(QStringLiteral("ankiMinedMap")).toObject();
+            bool anyUpdated = false;
+            for (auto it = mined.constBegin(); it != mined.constEnd(); ++it)
+            {
+                const qint64 noteId = static_cast<qint64>(it.value().toInteger(0));
+                if (noteId > 0)
+                {
+                    WordEntryState &st = m_wordStates[it.key()];
+                    if (st.ankiNoteId != noteId)
+                    {
+                        st.ankiNoteId = noteId;
+                        anyUpdated = true;
+                    }
+                }
+            }
+            if (anyUpdated)
+            {
+                ++m_revision;
+                emit wordStatusesChanged();
+            }
+        }
     }
     else if (type == QStringLiteral("update_settings"))
     {
@@ -959,12 +1136,11 @@ void KyomiBridge::processJsonLine(const QByteArray &line)
         const QString read = obj.value(QStringLiteral("reading")).toString();
         if (!expr.isEmpty())
         {
-            WordEntryState state;
+            WordEntryState &state = m_wordStates[makeTermKey(expr, read)];
             state.status = obj.value(QStringLiteral("status")).toString();
             state.lookupCount = obj.value(
                 QStringLiteral("lookupCount")
             ).toInt(0);
-            m_wordStates.insert(makeTermKey(expr, read), state);
             ++m_revision;
             emit wordStatusesChanged();
         }
@@ -1022,6 +1198,31 @@ void KyomiBridge::processJsonLine(const QByteArray &line)
         {
             m_trackedForms = std::move(forms);
             emit trackedFormsChanged();
+        }
+    }
+    else if (type == QStringLiteral("anki_mine_result"))
+    {
+        const QString expr = obj.value(QStringLiteral("expression")).toString();
+        const QString read = obj.value(QStringLiteral("reading")).toString();
+        const bool ok = obj.value(QStringLiteral("ok")).toBool(false);
+        const qint64 noteId = static_cast<qint64>(
+            obj.value(QStringLiteral("noteId")).toInteger(0)
+        );
+        const QString toast = obj.value(QStringLiteral("toast")).toString();
+        if (!expr.isEmpty())
+        {
+            WordEntryState &state = m_wordStates[makeTermKey(expr, read)];
+            state.ankiMining = false;
+            if (ok && noteId > 0)
+            {
+                state.ankiNoteId = noteId;
+            }
+            ++m_revision;
+            emit wordStatusesChanged();
+        }
+        if (!toast.isEmpty())
+        {
+            emit osdToastRequested(toast);
         }
     }
 }

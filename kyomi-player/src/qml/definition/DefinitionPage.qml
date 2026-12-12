@@ -30,6 +30,16 @@ Page {
         onTriggered: stackView.currentItem.trackCurrentTerm()
     }
 
+    Action {
+        id: mineAnkiAction
+        enabled: KyomiBridge.connected &&
+                 KyomiBridge.ankiEnabled &&
+                 stackView.currentItem &&
+                 stackView.currentItem.count > 0
+        shortcut: "E"
+        onTriggered: stackView.currentItem.mineCurrentTerm()
+    }
+
     Connections {
         target: root.search
 

@@ -3029,6 +3029,25 @@ async fn track(
         }
     }
     emit(&app, "stopped", p.kind, &ep, pos, dur, None);
+    let recap_enabled = db::get_setting(&st.db_read(), "pref.anki_recap_after_session")
+        .ok()
+        .flatten()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if recap_enabled {
+        let unreviewed = crate::anki::count_unreviewed_session_cards(&st.db_read(), session as i64);
+        if unreviewed > 0 {
+            let _ = app.emit(
+                "anki-session-recap",
+                serde_json::json!({
+                    "sessionId": session as i64,
+                    "anilistId": ep.anilist_id,
+                    "epKey": ep.ep_key,
+                    "count": unreviewed,
+                }),
+            );
+        }
+    }
     let _ = app.emit("library-changed", ());
 }
 

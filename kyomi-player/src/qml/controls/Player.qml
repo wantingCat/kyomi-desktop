@@ -143,6 +143,12 @@ MpvPlayer {
             root.autoSkippedOp = false;
             root.autoSkippedEd = false;
         }
+        function onOsdToastRequested(text) {
+            if (text && text.length > 0)
+            {
+                root.controller.showText(text);
+            }
+        }
     }
 
     /* One-shot auto-skip when enabled in Kyomi Settings */
@@ -763,6 +769,20 @@ MpvPlayer {
                 definitionPopup.updateSelection();
                 if (dictionarySearch.terms.length > 0)
                 {
+                    const subDelay = root.state.subtitle ? root.state.subtitle.delay : 0.0;
+                    const subStart = root.state.subtitle && root.state.subtitle.startTime >= 0
+                        ? (root.state.subtitle.startTime + subDelay)
+                        : -1.0;
+                    const subEnd = root.state.subtitle && root.state.subtitle.endTime > 0
+                        ? (root.state.subtitle.endTime + subDelay)
+                        : -1.0;
+                    KyomiBridge.updatePlaybackSnapshot(
+                        root.state.path,
+                        root.state.timePosition,
+                        subStart,
+                        subEnd,
+                        root.state.aid
+                    );
                     KyomiBridge.recordLookup(
                         dictionarySearch.terms[0],
                         subtitleText.text,

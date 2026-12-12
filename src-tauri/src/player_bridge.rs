@@ -118,7 +118,29 @@ pub fn build_player_settings_json(conn: &rusqlite::Connection) -> Value {
         "oscDuration": get_i64("player_osc_duration", 2000).clamp(750, 6000),
         "autoFit": get_bool("player_auto_fit", false),
         "watchedThreshold": (get_f64("watched_threshold", 85.0) / 100.0).clamp(0.5, 1.0),
+        "ankiEnabled": get_bool("anki_enabled", false),
     })
+}
+
+fn get_anki_mined_map_conn(conn: &rusqlite::Connection) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT expression, reading, anki_note_id FROM immersion_words WHERE anki_note_id IS NOT NULL",
+    ) else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        for (expr, read, note_id) in rows.flatten() {
+            map.insert(format!("{expr}|{read}"), Value::from(note_id));
+        }
+    }
+    map
 }
 
 pub fn push_player_settings_live(st: &AppState) -> bool {
@@ -153,6 +175,7 @@ pub fn build_session_init_json_opts(
     activate_window: bool,
 ) -> Value {
     let tracked = get_tracked_surface_forms_conn(conn).unwrap_or_default();
+    let anki_mined = get_anki_mined_map_conn(conn);
     let show_title: String = conn
         .query_row(
             "SELECT COALESCE(title_english, title_romaji, title_native, '') FROM media WHERE anilist_id = ?1",
@@ -169,6 +192,7 @@ pub fn build_session_init_json_opts(
         "hasNextEpisode": has_next_episode,
         "activateWindow": activate_window,
         "trackedForms": tracked,
+        "ankiMinedMap": anki_mined,
         "playerSettings": player_settings,
     })
 }
@@ -501,6 +525,117 @@ where
                     continue;
                 }
 
+                if event_name == "mine_to_anki" {
+                    let request_id = msg.get("requestId").cloned().unwrap_or(Value::Null);
+                    let expression = msg.get("expression").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let reading = msg.get("reading").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let matched_surface = msg
+                        .get("matched")
+                        .or_else(|| msg.get("matchedText"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let sentence = msg.get("sentence").and_then(|v| v.as_str()).map(String::from);
+                    let video_path = msg
+                        .get("videoPath")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from);
+                    let pos_sec = msg
+                        .get("posSec")
+                        .or_else(|| msg.get("positionSec"))
+                        .and_then(|v| v.as_f64());
+                    let sub_start_sec = msg
+                        .get("subStartSec")
+                        .and_then(|v| v.as_f64())
+                        .filter(|&v| v >= 0.0);
+                    let sub_end_sec = msg
+                        .get("subEndSec")
+                        .and_then(|v| v.as_f64())
+                        .filter(|&v| v > 0.0);
+                    let audio_track_idx = msg
+                        .get("audioTrackIdx")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&v| v > 0);
+                    let furigana = msg
+                        .get("furigana")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let glossaries = msg
+                        .get("glossaries")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let pitches = msg
+                        .get("pitches")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let frequencies = msg
+                        .get("frequencies")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+
+                    let req = crate::anki::MineCardRequest {
+                        word_id: None,
+                        session_id: Some(session as i64),
+                        expression: expression.clone(),
+                        reading: reading.clone(),
+                        matched_surface,
+                        furigana,
+                        glossaries,
+                        pitches,
+                        frequencies,
+                        sentence,
+                        anilist_id: (cur_anilist_id > 0).then_some(cur_anilist_id),
+                        ep_key: (!cur_ep_key.is_empty()).then_some(cur_ep_key.clone()),
+                        show_title: None,
+                        video_path,
+                        position_sec: pos_sec,
+                        sub_start_sec,
+                        sub_end_sec,
+                        audio_track_idx,
+                        card_style_override: None,
+                        is_test_card: false,
+                    };
+
+                    let st_bg = st.clone();
+                    let app_bg = app.clone();
+                    tokio::spawn(async move {
+                        match crate::anki::mine_card_pipeline(&st_bg, req).await {
+                            Ok(res) => {
+                                let toast = if res.duplicate {
+                                    format!("Kyomi · {expression} is already in Anki")
+                                } else {
+                                    format!("Kyomi · Added {expression} to Anki ✓")
+                                };
+                                st_bg.push_rpc_json(&json!({
+                                    "type": "anki_mine_result",
+                                    "ok": true,
+                                    "requestId": request_id,
+                                    "expression": expression,
+                                    "reading": reading,
+                                    "noteId": res.note_id,
+                                    "duplicate": res.duplicate,
+                                    "toast": toast,
+                                }));
+                                if let Some(ref app_h) = app_bg {
+                                    let _ = app_h.emit("immersion-changed", ());
+                                }
+                            }
+                            Err(e) => {
+                                st_bg.push_rpc_json(&json!({
+                                    "type": "anki_mine_result",
+                                    "ok": false,
+                                    "requestId": request_id,
+                                    "expression": expression,
+                                    "reading": reading,
+                                    "error": e.to_string(),
+                                    "toast": format!("Kyomi · Anki mining failed: {e}"),
+                                }));
+                            }
+                        }
+                    });
+                    continue;
+                }
+
                 let reply = {
                     let conn = st.db();
                     handle_rpc_message(&conn, cur_anilist_id, &cur_ep_key, &msg)
@@ -693,8 +828,10 @@ mod tests {
         assert_eq!(init_json["anilistId"], 154587);
         assert_eq!(init_json["hasNextEpisode"], true);
         assert!((init_json["playerSettings"]["watchedThreshold"].as_f64().unwrap() - 0.85).abs() < 1e-6);
+        assert_eq!(init_json["playerSettings"]["ankiEnabled"], false);
+        assert!(init_json["ankiMinedMap"].is_object());
 
-        // 2. Send two hovered `word_lookup` events -> lookupCount goes 1 -> 2
+        // 2. Send two hovered `word_lookup` events -> lookupCount goes 1 -> 2 and subtitle timing persists
         let lookup1 = json!({
             "event": "word_lookup",
             "requestId": 101,
@@ -703,6 +840,9 @@ mod tests {
             "matched": "魔法",
             "sentence": "新しい魔法を探す旅。",
             "posSec": 142.5,
+            "subStartSec": 141.2,
+            "subEndSec": 144.8,
+            "audioTrackIdx": 2,
             "glossaries": ["magic", "sorcery"]
         });
         tx.write_all(format!("{lookup1}\n").as_bytes()).await.unwrap();
@@ -710,6 +850,17 @@ mod tests {
         let rep1: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(rep1["status"], "learning");
         assert_eq!(rep1["lookupCount"], 1);
+        let (s_start, s_end, s_aid): (Option<f64>, Option<f64>, Option<i64>) = st
+            .db_read()
+            .query_row(
+                "SELECT sub_start_sec, sub_end_sec, audio_track_idx FROM immersion_contexts LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(s_start, Some(141.2));
+        assert_eq!(s_end, Some(144.8));
+        assert_eq!(s_aid, Some(2));
 
         let lookup2 = json!({
             "event": "word_lookup",

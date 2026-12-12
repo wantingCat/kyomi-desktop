@@ -49,7 +49,10 @@ pub async fn set_pref(app: AppHandle, st: St<'_>, key: String, value: String) ->
         } else {
             player::warm_standby_delayed(app.clone(), st.inner().clone(), 400);
         }
-    } else if clean_key.starts_with("player_") || clean_key == "watched_threshold" {
+    } else if clean_key.starts_with("player_")
+        || clean_key == "watched_threshold"
+        || clean_key == "anki_enabled"
+    {
         crate::player_bridge::push_player_settings_live(&st);
     } else if clean_key == "quick_dict_corner" || clean_key == "quick_dict_hide_on_blur" {
         crate::quick_dict::refresh_visible_popup(&app);
