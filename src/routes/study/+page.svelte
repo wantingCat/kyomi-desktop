@@ -7,6 +7,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
   import VocabBankTab from "$lib/components/study/VocabBankTab.svelte";
+  import SelfTestTab from "$lib/components/study/SelfTestTab.svelte";
   import { JA } from "$lib/ja";
 
   type StudyTab = "vocab" | "test" | "kana" | "rush";
@@ -132,18 +133,13 @@
       onRefresh={() => loadOverview(true)}
       onTestWords={launchTestWithWords}
     />
-  {:else if activeTab === "test"}
-    <div class="sd-placeholder">
-      <Icon name="sparkles" size={28} />
-      <h3>Self-Test SRS</h3>
-      <p>
-        {#if customTestPool}
-          {customTestPool.length} words queued for Self-Test.
-        {:else}
-          Focused Vocab &amp; Sentence card recall deck coming next.
-        {/if}
-      </p>
-    </div>
+  {:else if activeTab === "test" && overview}
+    <SelfTestTab
+      {overview}
+      customPool={customTestPool}
+      onClearCustomPool={() => (customTestPool = null)}
+      onRefresh={() => loadOverview(true)}
+    />
   {:else if activeTab === "kana"}
     <div class="sd-placeholder">
       <Icon name="languages" size={28} />

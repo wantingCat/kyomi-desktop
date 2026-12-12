@@ -44,6 +44,11 @@ export interface StoragePrefs {
   deleteMode: "trash" | "permanent";
 }
 
+export interface StudyPrefs {
+  includeAnkiInSelfTest: boolean;
+  cardStyle: "vocab" | "sentence";
+}
+
 interface LaunchingEpisode {
   anilistId: number;
   epKey: string;
@@ -226,6 +231,11 @@ class AppStore {
     autoDeleteWatched: false,
     autoDeleteDelay: "immediate",
     deleteMode: "trash",
+  });
+
+  studyPrefs = $state<StudyPrefs>({
+    includeAnkiInSelfTest: false,
+    cardStyle: "vocab",
   });
 
   launching = $state<LaunchingEpisode | null>(null);
@@ -473,6 +483,10 @@ class AppStore {
             ? prefs.storage_auto_delete_delay
             : "immediate",
         deleteMode: prefs.storage_delete_mode === "permanent" ? "permanent" : "trash",
+      };
+      this.studyPrefs = {
+        includeAnkiInSelfTest: prefs.study_include_anki_in_selftest === "1",
+        cardStyle: prefs.study_card_style === "sentence" ? "sentence" : "vocab",
       };
     } catch {
       /* keep defaults */
@@ -797,6 +811,16 @@ class AppStore {
     this.onboardingDone = true;
     this.onboardingModalOpen = false;
     await api.setPref("onboarding_done", "1");
+  }
+
+  async setStudyIncludeAnki(on: boolean) {
+    this.studyPrefs = { ...this.studyPrefs, includeAnkiInSelfTest: on };
+    await api.setPref("study_include_anki_in_selftest", on ? "1" : "0");
+  }
+
+  async setStudyCardStyle(style: "vocab" | "sentence") {
+    this.studyPrefs = { ...this.studyPrefs, cardStyle: style };
+    await api.setPref("study_card_style", style);
   }
 
   openOnboardingGuide() {
