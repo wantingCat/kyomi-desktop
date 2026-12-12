@@ -15,6 +15,8 @@ export const JA = {
     discover: { ja: "発見", en: "Discover" },
     calendar: { ja: "放送", en: "Calendar" },
     immersion: { ja: "没入", en: "Immersion" },
+    stats: { ja: "統計", en: "Stats" },
+    study: { ja: "学習", en: "Study" },
     review: { ja: "確認", en: "Review" },
     settings: { ja: "設定", en: "Settings" },
   },

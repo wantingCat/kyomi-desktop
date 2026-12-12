@@ -32,18 +32,20 @@
   const formatParam = $derived(page.url.searchParams.get("format"));
   const watchParam = $derived(page.url.searchParams.get("watch"));
 
-  type NavKey = "home" | "series" | "movies" | "myList" | "discover" | "immersion";
+  type NavKey = "home" | "series" | "movies" | "myList" | "discover" | "stats" | "study";
   const LINKS: { key: NavKey; href: string; label: string }[] = [
     { key: "home", href: "/", label: "Home" },
     { key: "series", href: "/?format=series", label: "Series" },
     { key: "movies", href: "/?format=movie", label: "Movies" },
     { key: "myList", href: "/?watch=planning", label: "My List" },
     { key: "discover", href: "/discover", label: "Discover" },
-    { key: "immersion", href: "/immersion", label: "Immersion" },
+    { key: "stats", href: "/stats", label: "Stats" },
+    { key: "study", href: "/study", label: "Study" },
   ];
   const activeKey = $derived.by((): NavKey | null => {
     if (path.startsWith("/discover")) return "discover";
-    if (path.startsWith("/immersion")) return "immersion";
+    if (path.startsWith("/stats") || path.startsWith("/immersion")) return "stats";
+    if (path.startsWith("/study")) return "study";
     if (path !== "/") return null;
     if (watchParam === "planning") return "myList";
     if (formatParam === "series") return "series";
@@ -221,7 +223,8 @@
   const menuItems = [
     { href: "/discover", label: "Discover", ja: JA.pages.discover.ja, icon: "sparkles", id: "nav-menu-discover" },
     { href: "/calendar", label: "Calendar", ja: JA.pages.calendar.ja, icon: "calendar", id: "nav-calendar" },
-    { href: "/immersion", label: "Immersion", ja: JA.pages.immersion.ja, icon: "book-open", id: "nav-menu-immersion" },
+    { href: "/stats", label: "Stats", ja: JA.pages.stats.ja, icon: "clock", id: "nav-menu-stats" },
+    { href: "/study", label: "Study", ja: JA.pages.study.ja, icon: "book-open", id: "nav-menu-study" },
     { href: "/review", label: "Review", ja: JA.pages.review.ja, icon: "alert", id: "nav-review" },
     { href: "/settings", label: "Settings", ja: JA.pages.settings.ja, icon: "settings", id: "nav-settings" },
   ];
