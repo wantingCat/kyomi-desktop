@@ -469,7 +469,6 @@ void MpvPlayer::initializeMpvCore()
     );
 
     m_coreInitialized = true;
-    emit coreInitialized();
 }
 
 void MpvPlayer::initializeMpv()
@@ -666,6 +665,12 @@ void MpvPlayer::handleMpvEvent(mpv_event *event)
         break;
     }
 
+    case MPV_EVENT_START_FILE:
+    {
+        emit fileLoadingStarted();
+        break;
+    }
+
     case MPV_EVENT_FILE_LOADED:
     {
         int64_t w = 0;
@@ -673,6 +678,17 @@ void MpvPlayer::handleMpvEvent(mpv_event *event)
         int64_t h = 0;
         ::mpv_get_property(handle(), "video-params/h", MPV_FORMAT_INT64, &h);
         emit fileLoaded(w, h);
+        break;
+    }
+
+    case MPV_EVENT_END_FILE:
+    {
+        mpv_event_end_file *end =
+            reinterpret_cast<mpv_event_end_file *>(event->data);
+        if (!end || end->reason != MPV_END_FILE_REASON_REDIRECT)
+        {
+            emit fileLoadEnded();
+        }
         break;
     }
 

@@ -54,6 +54,7 @@ class KyomiBridge : public QObject
     Q_PROPERTY(bool skipOpedButton READ skipOpedButton NOTIFY skipSettingsChanged)
     Q_PROPERTY(bool autoSkipOped READ autoSkipOped NOTIFY skipSettingsChanged)
     Q_PROPERTY(double watchedThreshold READ watchedThreshold NOTIFY watchedThresholdChanged)
+    Q_PROPERTY(bool ankiEnabled READ ankiEnabled NOTIFY ankiSettingsChanged)
 
 public:
     explicit KyomiBridge(
@@ -78,6 +79,7 @@ public:
     [[nodiscard]] bool skipOpedButton() const noexcept;
     [[nodiscard]] bool autoSkipOped() const noexcept;
     [[nodiscard]] double watchedThreshold() const noexcept;
+    [[nodiscard]] bool ankiEnabled() const noexcept;
 
     /**
      * @brief Get the Kyomi status ("learning", "known", "ignored", or "")
@@ -90,6 +92,32 @@ public:
      * @brief Get the recorded lookup count for a dictionary Term.
      */
     Q_INVOKABLE int lookupCount(const Term *term, int rev = 0) const;
+
+    /**
+     * @brief Get the linked Anki note ID (> 0 if already mined) for a Term.
+     */
+    Q_INVOKABLE double ankiNoteId(const Term *term, int rev = 0) const;
+
+    /**
+     * @brief Whether a background Anki mine request is currently in-flight for a Term.
+     */
+    Q_INVOKABLE bool isMiningAnki(const Term *term, int rev = 0) const;
+
+    /**
+     * @brief Capture the latest playback & subtitle cue timing snapshot right before
+     * a lookup or Anki mine so Kyomi Desktop can clip exact scene screenshots & audio.
+     */
+    Q_INVOKABLE void updatePlaybackSnapshot(
+        const QString &videoPath,
+        double posSec,
+        double subStartSec,
+        double subEndSec,
+        qint64 audioTrackIdx);
+
+    /**
+     * @brief Trigger 1-click asynchronous background Anki card mining via Kyomi Desktop.
+     */
+    Q_INVOKABLE void mineToAnki(const Term *term, const QString &sentence);
 
     /**
      * @brief Record an automatic word lookup when a subtitle word is hovered.
@@ -134,6 +162,8 @@ signals:
     void skipTimesChanged();
     void skipSettingsChanged();
     void watchedThresholdChanged();
+    void ankiSettingsChanged();
+    void osdToastRequested(const QString &text);
 
 private slots:
     void tryConnectRpc();
@@ -146,6 +176,8 @@ private:
     {
         QString status;
         int lookupCount{0};
+        qint64 ankiNoteId{0};
+        bool ankiMining{false};
     };
 
     void parseCliArguments(DictionaryController *dictController);
@@ -177,10 +209,15 @@ private:
     bool m_skipOpedButton{true};
     bool m_autoSkipOped{false};
     double m_watchedThreshold{0.85};
+    bool m_ankiEnabled{false};
 
     QHash<QString, WordEntryState> m_wordStates;
     int m_revision{0};
+    QString m_lastVideoPath;
     double m_lastPosSec{0.0};
+    double m_lastSubStartSec{-1.0};
+    double m_lastSubEndSec{-1.0};
+    qint64 m_lastAudioTrackIdx{0};
 
     QString m_lastLookupDedupKey;
     QElapsedTimer m_lastLookupTimer;

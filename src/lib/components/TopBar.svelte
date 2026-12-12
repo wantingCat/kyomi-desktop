@@ -12,6 +12,8 @@
   import { JA } from "$lib/ja";
   import Icon from "./Icon.svelte";
   import Ja from "./Ja.svelte";
+  import KyomiLogo from "./KyomiLogo.svelte";
+  import KyomiSecondaryLogo from "./KyomiSecondaryLogo.svelte";
 
   const PHASES: Record<string, string> = {
     discover: "Scanning folders",
@@ -32,18 +34,20 @@
   const formatParam = $derived(page.url.searchParams.get("format"));
   const watchParam = $derived(page.url.searchParams.get("watch"));
 
-  type NavKey = "home" | "series" | "movies" | "myList" | "discover" | "immersion";
+  type NavKey = "home" | "series" | "movies" | "myList" | "discover" | "stats" | "study";
   const LINKS: { key: NavKey; href: string; label: string }[] = [
     { key: "home", href: "/", label: "Home" },
     { key: "series", href: "/?format=series", label: "Series" },
     { key: "movies", href: "/?format=movie", label: "Movies" },
     { key: "myList", href: "/?watch=planning", label: "My List" },
     { key: "discover", href: "/discover", label: "Discover" },
-    { key: "immersion", href: "/immersion", label: "Immersion" },
+    { key: "stats", href: "/stats", label: "Stats" },
+    { key: "study", href: "/study", label: "Study" },
   ];
   const activeKey = $derived.by((): NavKey | null => {
     if (path.startsWith("/discover")) return "discover";
-    if (path.startsWith("/immersion")) return "immersion";
+    if (path.startsWith("/stats") || path.startsWith("/immersion")) return "stats";
+    if (path.startsWith("/study")) return "study";
     if (path !== "/") return null;
     if (watchParam === "planning") return "myList";
     if (formatParam === "series") return "series";
@@ -221,7 +225,8 @@
   const menuItems = [
     { href: "/discover", label: "Discover", ja: JA.pages.discover.ja, icon: "sparkles", id: "nav-menu-discover" },
     { href: "/calendar", label: "Calendar", ja: JA.pages.calendar.ja, icon: "calendar", id: "nav-calendar" },
-    { href: "/immersion", label: "Immersion", ja: JA.pages.immersion.ja, icon: "book-open", id: "nav-menu-immersion" },
+    { href: "/stats", label: "Stats", ja: JA.pages.stats.ja, icon: "clock", id: "nav-menu-stats" },
+    { href: "/study", label: "Study", ja: JA.pages.study.ja, icon: "book-open", id: "nav-menu-study" },
     { href: "/review", label: "Review", ja: JA.pages.review.ja, icon: "alert", id: "nav-review" },
     { href: "/settings", label: "Settings", ja: JA.pages.settings.ja, icon: "settings", id: "nav-settings" },
   ];
@@ -323,11 +328,9 @@
     aria-label="Kyomi home"
     onclick={() => (app.query = "")}
   >
-    <span class="brand-mark" aria-hidden="true">
-      <span class="brand-lockup" lang="ja">
-        <span class="br-open">「</span><svg class="br-play" width="12" height="13" viewBox="0 0 14 15" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="kyomi-nav-play" x1="1" y1="1.5" x2="13" y2="13.5" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#A78BFA"/><stop offset="55%" stop-color="#7AA2F7"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient></defs><path d="M2 2.4C2 1.25 3.26 0.54 4.25 1.15L12.5 6.23C13.43 6.81 13.43 8.19 12.5 8.77L4.25 13.85C3.26 14.46 2 13.75 2 12.6V2.4Z" fill="url(#kyomi-nav-play)"/></svg><span class="br-kanji">{JA.brandMark}</span><span class="br-close">」</span>
-      </span>
-      <span class="brand-word">KYOMI</span>
+    <span class="brand-visual" aria-hidden="true">
+      <KyomiSecondaryLogo height={36} class="brand-full" />
+      <KyomiLogo size={34} mode="static" class="brand-compact" />
     </span>
   </a>
 
@@ -544,7 +547,7 @@
         title={`${PHASES[app.progress.phase] ?? app.progress.phase}: ${app.progress.message}`}
       >
         {#if app.scanning}
-          <span class="spinner spinner-xs" aria-hidden="true"></span>
+          <KyomiLogo size={20} mode="loading" />
           {#if pct !== null}<span class="chip-num">{Math.round(pct)}%</span>{/if}
         {:else}
           <span class="ok-dot" aria-hidden="true"><Icon name="check" size={11} stroke={3} /></span>
@@ -772,63 +775,27 @@
     border-radius: 11px;
     text-decoration: none;
   }
-  .brand-mark {
+  .brand-visual {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    height: 36px;
-    padding: 0 11px 0 9px;
-    border-radius: 10px;
-    background: linear-gradient(135deg, #0d101d 0%, #172038 100%);
-    border: 1px solid rgba(122, 162, 247, 0.28);
-    color: #f8fafc;
-    line-height: 1;
-    box-shadow:
-      0 6px 18px -6px rgba(10, 12, 20, 0.85),
-      inset 0 1px 0 rgba(255, 255, 255, 0.05);
-    transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+    border-radius: 9px;
+    filter: drop-shadow(0 6px 16px rgba(10, 12, 20, 0.72));
+    transition: filter var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
   }
-  .brand:hover .brand-mark {
-    border-color: rgba(167, 139, 250, 0.52);
-    box-shadow:
-      0 8px 20px -5px rgba(122, 162, 247, 0.35),
-      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  .brand:hover .brand-visual {
+    filter: drop-shadow(0 8px 20px rgba(122, 162, 247, 0.35));
+    transform: translateY(-0.5px);
   }
-  .brand-lockup {
-    display: inline-flex;
-    align-items: center;
-    font-family: var(--font-jp);
-    font-size: 15.5px;
-    font-weight: 800;
-    letter-spacing: 0.03em;
-    white-space: nowrap;
+  .brand:focus-visible {
+    outline: 2px solid var(--neon-violet);
+    outline-offset: 3px;
   }
-  .br-open {
-    color: #f8fafc;
-    margin-right: 1px;
-  }
-  .br-play {
-    flex: none;
-    margin: 0 4px 0 1px;
-    filter: drop-shadow(0 0 6px rgba(122, 162, 247, 0.35));
-  }
-  .br-kanji {
-    color: #f8fafc;
-  }
-  .br-close {
-    color: #fb7185;
-    margin-left: 1px;
-  }
-  .brand-word {
-    color: #94a3b8;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.07em;
-    white-space: nowrap;
+  .brand-visual :global(.brand-compact) {
+    display: none;
   }
   @media (max-width: 860px) {
-    .brand-word { display: none; }
-    .brand-mark { padding: 0 9px; }
+    .brand-visual :global(.brand-full) { display: none; }
+    .brand-visual :global(.brand-compact) { display: inline-flex; }
   }
   .links {
     display: flex;
@@ -990,7 +957,8 @@
   .chip-num { font-variant-numeric: tabular-nums; color: var(--text); }
   .chip-pill.playing { border-color: rgba(244, 114, 182, 0.4); color: var(--neon-pink); }
   .chip-pill.qbit { border-color: rgba(167, 139, 250, 0.4); color: var(--neon-violet); }
-  .chip-pill.scan.done { color: var(--ok); }
+  .chip-pill.scan { padding: 0 10px 0 7px; }
+  .chip-pill.scan.done { padding: 0 11px; color: var(--ok); }
   .ok-dot { display: grid; place-items: center; color: var(--ok); }
   .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
   .eq i { width: 2.5px; height: 100%; border-radius: 1px; background: currentColor; animation: eq-pulse 0.7s ease-in-out infinite alternate; }

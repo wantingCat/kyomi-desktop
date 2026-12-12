@@ -21,6 +21,10 @@ set(
     images/kana.svg
     images/kanji.svg
     images/keyboard.svg
+    images/kyomi-logo-bg.svg
+    images/kyomi-logo-close.svg
+    images/kyomi-logo-open.svg
+    images/kyomi-logo-play.svg
     images/list.svg
     images/menu.svg
     images/note-stack.svg

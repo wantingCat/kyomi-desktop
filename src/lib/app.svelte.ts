@@ -2,6 +2,7 @@ import {
   api,
   events,
   type AnilistAccount,
+  type AnkiSessionRecapEvent,
   type IndexerRow,
   type Library,
   type MediaCard,
@@ -43,6 +44,34 @@ export interface StoragePrefs {
   autoDeleteDelay: "immediate" | "24h" | "7d";
   deleteMode: "trash" | "permanent";
 }
+
+export interface StudyPrefs {
+  includeAnkiInSelfTest: boolean;
+  cardStyle: "vocab" | "sentence";
+}
+
+export interface AnkiPrefs {
+  enabled: boolean;
+  url: string;
+  apiKey: string;
+  deck: string;
+  model: string;
+  cardStyle: "vocab" | "sentence";
+  fieldMap: Record<string, string>;
+  tags: string;
+  allowDuplicates: boolean;
+  includeScreenshot: boolean;
+  includeSentenceAudio: boolean;
+  includeWordAudio: boolean;
+  audioPadMs: number;
+  screenshotWidth: number;
+  ffmpegPath: string;
+  recapAfterSession: boolean;
+}
+
+export type AnkiRecapModalTarget =
+  | { mode: "session"; sessionId: number; anilistId?: number; epKey?: string; count?: number }
+  | { mode: "recent" };
 
 interface LaunchingEpisode {
   anilistId: number;
@@ -228,10 +257,35 @@ class AppStore {
     deleteMode: "trash",
   });
 
+  studyPrefs = $state<StudyPrefs>({
+    includeAnkiInSelfTest: false,
+    cardStyle: "vocab",
+  });
+
+  anki = $state<AnkiPrefs>({
+    enabled: false,
+    url: "http://127.0.0.1:8765",
+    apiKey: "",
+    deck: "Kyomi Mining",
+    model: "Kyomi Anime Card",
+    cardStyle: "vocab",
+    fieldMap: {},
+    tags: "kyomi anime",
+    allowDuplicates: false,
+    includeScreenshot: true,
+    includeSentenceAudio: true,
+    includeWordAudio: true,
+    audioPadMs: 200,
+    screenshotWidth: 1280,
+    ffmpegPath: "",
+    recapAfterSession: true,
+  });
+
   launching = $state<LaunchingEpisode | null>(null);
   nowPlaying = $state<PlaybackEvent | null>(null);
   downloadTarget = $state<DownloadModalTarget | null>(null);
   mobileTarget = $state<MobileModalTarget | null>(null);
+  ankiRecapTarget = $state<AnkiRecapModalTarget | null>(null);
   toasts = $state<Toast[]>([]);
   alerts = $state<AppAlert[]>([]);
 
@@ -280,6 +334,9 @@ class AppStore {
     });
     await events.onPrefsChanged(() => {
       void this.loadPrefs();
+    });
+    await events.onAnkiSessionRecap((ev: AnkiSessionRecapEvent) => {
+      this.openAnkiRecapSession(ev);
     });
     await events.onScanProgress((p) => {
       this.scanning = p.phase !== "done";
@@ -474,6 +531,35 @@ class AppStore {
             : "immediate",
         deleteMode: prefs.storage_delete_mode === "permanent" ? "permanent" : "trash",
       };
+      this.studyPrefs = {
+        includeAnkiInSelfTest: prefs.study_include_anki_in_selftest === "1",
+        cardStyle: prefs.study_card_style === "sentence" ? "sentence" : "vocab",
+      };
+      let parsedFieldMap: Record<string, string> = {};
+      try {
+        const fm = JSON.parse(prefs.anki_field_map || "{}");
+        if (fm && typeof fm === "object" && !Array.isArray(fm)) {
+          parsedFieldMap = fm as Record<string, string>;
+        }
+      } catch {}
+      this.anki = {
+        enabled: prefs.anki_enabled === "1",
+        url: prefs.anki_url?.trim() || "http://127.0.0.1:8765",
+        apiKey: prefs.anki_api_key ?? "",
+        deck: prefs.anki_deck || "Kyomi Mining",
+        model: prefs.anki_model || "Kyomi Anime Card",
+        cardStyle: prefs.anki_card_style === "sentence" ? "sentence" : "vocab",
+        fieldMap: parsedFieldMap,
+        tags: prefs.anki_tags ?? "kyomi anime",
+        allowDuplicates: prefs.anki_allow_duplicates === "1",
+        includeScreenshot: prefs.anki_include_screenshot !== "0",
+        includeSentenceAudio: prefs.anki_include_sentence_audio !== "0",
+        includeWordAudio: prefs.anki_include_word_audio !== "0",
+        audioPadMs: Math.min(1000, Math.max(0, num(prefs.anki_audio_pad_ms, 200))),
+        screenshotWidth: Math.min(1920, Math.max(480, num(prefs.anki_screenshot_width, 1280))),
+        ffmpegPath: prefs.anki_ffmpeg_path ?? "",
+        recapAfterSession: prefs.anki_recap_after_session !== "0",
+      };
     } catch {
       /* keep defaults */
     }
@@ -629,6 +715,24 @@ class AppStore {
 
   closeMobileModal() {
     this.mobileTarget = null;
+  }
+
+  openAnkiRecapSession(ev: AnkiSessionRecapEvent) {
+    this.ankiRecapTarget = {
+      mode: "session",
+      sessionId: ev.sessionId,
+      anilistId: ev.anilistId,
+      epKey: ev.epKey,
+      count: ev.count,
+    };
+  }
+
+  openAnkiRecentMined() {
+    this.ankiRecapTarget = { mode: "recent" };
+  }
+
+  closeAnkiRecap() {
+    this.ankiRecapTarget = null;
   }
 
   scheduleRefresh() {
@@ -797,6 +901,47 @@ class AppStore {
     this.onboardingDone = true;
     this.onboardingModalOpen = false;
     await api.setPref("onboarding_done", "1");
+  }
+
+  async setStudyIncludeAnki(on: boolean) {
+    this.studyPrefs = { ...this.studyPrefs, includeAnkiInSelfTest: on };
+    await api.setPref("study_include_anki_in_selftest", on ? "1" : "0");
+  }
+
+  async setStudyCardStyle(style: "vocab" | "sentence") {
+    this.studyPrefs = { ...this.studyPrefs, cardStyle: style };
+    await api.setPref("study_card_style", style);
+  }
+
+  async setAnki<K extends keyof AnkiPrefs>(key: K, value: AnkiPrefs[K]) {
+    this.anki = { ...this.anki, [key]: value };
+    const names: Record<keyof AnkiPrefs, string> = {
+      enabled: "anki_enabled",
+      url: "anki_url",
+      apiKey: "anki_api_key",
+      deck: "anki_deck",
+      model: "anki_model",
+      cardStyle: "anki_card_style",
+      fieldMap: "anki_field_map",
+      tags: "anki_tags",
+      allowDuplicates: "anki_allow_duplicates",
+      includeScreenshot: "anki_include_screenshot",
+      includeSentenceAudio: "anki_include_sentence_audio",
+      includeWordAudio: "anki_include_word_audio",
+      audioPadMs: "anki_audio_pad_ms",
+      screenshotWidth: "anki_screenshot_width",
+      ffmpegPath: "anki_ffmpeg_path",
+      recapAfterSession: "anki_recap_after_session",
+    };
+    const serialized =
+      key === "fieldMap"
+        ? JSON.stringify(value)
+        : typeof value === "boolean"
+          ? value
+            ? "1"
+            : "0"
+          : String(value);
+    await api.setPref(names[key], serialized);
   }
 
   openOnboardingGuide() {

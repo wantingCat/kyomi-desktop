@@ -15,6 +15,7 @@
   import DetailsModal from "$lib/components/DetailsModal.svelte";
   import DownloadModal from "$lib/components/DownloadModal.svelte";
   import MobileTransferModal from "$lib/components/MobileTransferModal.svelte";
+  import AnkiSessionRecapModal from "$lib/components/AnkiSessionRecapModal.svelte";
   import OnboardingWizard from "$lib/components/OnboardingWizard.svelte";
   import ChangelogModal from "$lib/components/ChangelogModal.svelte";
   import { changelogModal } from "$lib/changelogModal.svelte";
@@ -89,6 +90,13 @@
     detail={app.mobileTarget.detail}
     title={app.mobileTarget.title}
     onclose={() => app.closeMobileModal()}
+  />
+{/if}
+
+{#if app.ankiRecapTarget}
+  <AnkiSessionRecapModal
+    target={app.ankiRecapTarget}
+    onclose={() => app.closeAnkiRecap()}
   />
 {/if}
 

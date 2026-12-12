@@ -45,6 +45,7 @@
     { keys: "F / Double-click", desc: "Toggle fullscreen" },
     { keys: "T", desc: "Toggle Transcript sidebar" },
     { keys: "Ctrl + F", desc: "Manual dictionary search" },
+    { keys: "E", desc: "Mine hovered word to Anki (when popup is open)" },
   ];
 
   async function resetDefaults() {

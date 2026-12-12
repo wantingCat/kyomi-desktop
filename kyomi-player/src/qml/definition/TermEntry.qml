@@ -14,6 +14,8 @@ Item {
 
     readonly property string kyomiStatus: KyomiBridge.wordStatus(root.term, KyomiBridge.revision)
     readonly property int kyomiLookups: KyomiBridge.lookupCount(root.term, KyomiBridge.revision)
+    readonly property double kyomiAnkiNoteId: KyomiBridge.ankiNoteId(root.term, KyomiBridge.revision)
+    readonly property bool kyomiAnkiMining: KyomiBridge.isMiningAnki(root.term, KyomiBridge.revision)
     readonly property string contextSentence: {
         if (!root.term)
         {
@@ -36,6 +38,18 @@ Item {
 
     function trackTerm() {
         root.setStatus("learning");
+    }
+
+    function mineTerm() {
+        if (!root.term || !KyomiBridge.connected || !KyomiBridge.ankiEnabled)
+        {
+            return;
+        }
+        if (root.kyomiAnkiMining || root.kyomiAnkiNoteId > 0)
+        {
+            return;
+        }
+        KyomiBridge.mineToAnki(root.term, root.contextSentence);
     }
 
     AudioFiles {
@@ -143,6 +157,48 @@ Item {
                             font.pixelSize: 11
                             font.bold: true
                             color: MementoPalette.accent
+                        }
+                    }
+
+                    /* Kyomi 1-Click Background Anki Mining Pill (`+ Anki` / `Mining…` / `Anki ✓`) */
+                    Rectangle {
+                        id: ankiPill
+                        visible: KyomiBridge.connected && KyomiBridge.ankiEnabled
+                        readonly property bool isMined: root.kyomiAnkiNoteId > 0
+                        readonly property bool isMining: root.kyomiAnkiMining
+
+                        implicitHeight: 24
+                        implicitWidth: ankiPillLabel.implicitWidth + 14
+                        radius: 12
+                        color: isMined ? "#15362D" :
+                               (isMining ? "#2B2444" :
+                                (ankiHover.hovered ? "#253A5E" : "#18243A"))
+                        border.width: 1
+                        border.color: isMined ? "#34D399" :
+                                      (isMining ? "#A78BFA" : "#38BDF8")
+
+                        Label {
+                            id: ankiPillLabel
+                            anchors.centerIn: parent
+                            text: ankiPill.isMined ? "Anki ✓" :
+                                  (ankiPill.isMining ? "Mining…" : "+ Anki")
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                            color: ankiPill.isMined ? "#6EE7B7" :
+                                   (ankiPill.isMining ? "#DDD6FE" : "#BAE6FD")
+                        }
+
+                        HoverHandler {
+                            id: ankiHover
+                            cursorShape: (ankiPill.isMined || ankiPill.isMining) ?
+                                         Qt.ArrowCursor : Qt.PointingHandCursor
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !ankiPill.isMined && !ankiPill.isMining
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: root.mineTerm()
                         }
                     }
 

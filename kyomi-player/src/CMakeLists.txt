@@ -47,6 +47,7 @@ qt_add_qml_module(
     VERSION 1.0
     QML_FILES
         qml/controls/CenteredFlow.qml
+        qml/controls/KyomiLoadingLogo.qml
         qml/controls/ManualSearchPage.qml
         qml/controls/Player.qml
         qml/controls/PlayerControls.qml

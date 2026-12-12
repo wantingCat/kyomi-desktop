@@ -1396,11 +1396,12 @@ pub async fn play_episode(
     anilist_id: i64,
     ep_key: String,
     path: String,
+    start_sec: Option<f64>,
 ) -> CmdResult<()> {
     let st_arc = st.inner().clone();
     tokio::task::spawn_blocking(move || -> CmdResult<()> {
         known_file(&st_arc, &path)?;
-        player::play(
+        player::play_from(
             app,
             st_arc,
             player::Ep {
@@ -1408,6 +1409,7 @@ pub async fn play_episode(
                 ep_key,
                 path,
             },
+            start_sec,
         )
         .map_err(|e| {
             crate::klog!("[kyomi] play failed: {e:#}");

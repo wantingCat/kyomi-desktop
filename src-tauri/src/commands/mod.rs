@@ -1,5 +1,6 @@
 //! Modular Tauri command layer for Kyomi Desktop (`興味`).
 
+pub mod anki;
 pub mod catalog;
 pub mod downloader;
 pub mod immersion;
@@ -7,6 +8,7 @@ pub mod library;
 pub mod mobile;
 pub mod settings;
 pub mod storage;
+pub mod study;
 pub mod subtitles;
 
 use crate::service::AppState;

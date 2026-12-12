@@ -16,10 +16,59 @@ export interface ChangelogRelease {
 
 export const CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.2.0",
+    title: "Study Hub, Kana Practice, Kotoba Rush & Full Anki Mining",
+    date: "December 2026",
+    badge: "Latest",
+    summary:
+      "A dedicated Study tab with spaced-repetition Self-Test, Kana Practice, Kotoba Rush, reliable Japanese pronunciation audio, and full 1-click Anki mining with anime screenshots and dialogue audio.",
+    items: [
+      {
+        type: "new",
+        text: "Split Immersion into a dedicated Stats page for your watch analytics and a new Study tab housing your Vocabulary Bank, Self-Test, Kana Practice, and Kotoba Rush.",
+      },
+      {
+        type: "new",
+        text: "Added full Anki mining from Kyomi Player, your Vocabulary Bank, and Quick Dictionary with automatic scene screenshots, anime dialogue audio clips, word pronunciation, and a post-episode recap sheet to preview or edit cards.",
+      },
+      {
+        type: "new",
+        text: "Added 1-click Animecards setup in Settings and first-time onboarding, letting you choose between Vocab Cards and Sentence Cards or map your own Anki deck and note type.",
+      },
+      {
+        type: "new",
+        text: "Redesigned Self-Test into a focused spaced-repetition study mode with Vocab and Sentence card styles, flashcard and type-the-reading modes, Jump to Scene playback, and automatic skipping for words already mined to Anki.",
+      },
+      {
+        type: "new",
+        text: "Added Kana Practice to drill Hiragana, Katakana, or both by row with instant typing feedback, Full-Set and 60-second Time Attack modes, weakest-kana drills, and personal highscore leaderboards.",
+      },
+      {
+        type: "new",
+        text: "Added Kotoba Rush, a fast-paced typing defense game for kana and your own anime vocabulary with combo multipliers, escalating waves, and Top-10 highscores.",
+      },
+      {
+        type: "improvement",
+        text: "Refreshed Kyomi Desktop, Kyomi Player, and the Windows installer with new hand-crafted logos and a smooth animated logo loader.",
+      },
+      {
+        type: "fix",
+        text: "Fixed Japanese pronunciation buttons across the Study tab and Quick Dictionary so words and kana play clearly even without a Windows Japanese voice pack installed.",
+      },
+      {
+        type: "fix",
+        text: "Fixed an issue where Kyomi Player could open episodes with a black screen while audio and subtitles kept playing.",
+      },
+      {
+        type: "fix",
+        text: "Fixed the Home Spotlight banner by removing the cut-off vertical title on the left edge, adding a direct Play button for library shows, and improving contrast on the Spotlight badge.",
+      },
+    ],
+  },
+  {
     version: "1.1.2",
     title: "UI Polish & Cleaner Airing Calendar",
     date: "December 2026",
-    badge: "Latest",
     summary:
       "A cleaner day-by-day Seasonal Airing Calendar, easier-to-read Immersion stats and vocabulary cards, and fixes for visual and layering bugs across the app.",
     items: [

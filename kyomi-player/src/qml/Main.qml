@@ -106,6 +106,10 @@ ApplicationWindow {
     Connections {
         target: KyomiBridge
         function onActivateWindowRequested() {
+            if (!player.fileReady)
+            {
+                player.loadingMedia = true;
+            }
             root.visible = true;
             root.showNormal();
             root.raise();
@@ -168,38 +172,65 @@ ApplicationWindow {
             onTogglePinRequested: root.pinnedOnTop = !root.pinnedOnTop
 
             property bool renderReady: false
-            property bool pendingPlay: false
-            property bool initialLoadTriggered: false
+            property bool fileReady: false
+            property var pendingFiles: []
+            property bool loadingMedia: hasCliMediaArgs()
 
-            function triggerInitialLoad() {
-                if (initialLoadTriggered)
+            loadingOverlayVisible: root.visible && loadingMedia
+
+            function hasCliMediaArgs() {
+                const args = Qt.application.arguments;
+                for (let i = 1; i < args.length; ++i)
                 {
-                    return;
+                    const a = args[i];
+                    if (a && a.length > 0 && !a.startsWith("--"))
+                    {
+                        return true;
+                    }
                 }
-                initialLoadTriggered = true;
+                return false;
+            }
+
+            onInitialized: {
+                renderReady = true;
+                const queued = pendingFiles;
+                pendingFiles = [];
                 const files = FileOpenHandler.takePendingFiles();
-                if (files.length > 0)
+                if (queued.length > 0)
                 {
+                    loadingMedia = true;
+                    player.controller.loadFile(queued);
+                }
+                else if (files.length > 0)
+                {
+                    loadingMedia = true;
                     player.controller.loadFile(files);
+                }
+                else if (hasCliMediaArgs())
+                {
+                    loadingMedia = true;
+                    player.controller.loadArgs(Qt.application.arguments);
                 }
                 else
                 {
                     player.controller.loadArgs(Qt.application.arguments);
-                }
-            }
-
-            onCoreInitialized: triggerInitialLoad()
-            onInitialized: {
-                renderReady = true;
-                triggerInitialLoad();
-                if (pendingPlay)
-                {
-                    pendingPlay = false;
-                    player.controller.play();
+                    loadingMedia = false;
                 }
             }
             onShutdown: Qt.quit()
+            onFileLoadingStarted: {
+                fileReady = false;
+                loadingMedia = true;
+            }
+            onFileLoadEnded: {
+                if (!fileReady)
+                {
+                    loadingMedia = false;
+                }
+            }
             onFileLoaded: function(w, h) {
+                fileReady = true;
+                loadingMedia = false;
                 if (!root.visible)
                 {
                     root.visible = true;
@@ -217,14 +248,7 @@ ApplicationWindow {
                     MementoSettings.recentFilesAdd(player.state.path);
                 }
 
-                if (renderReady)
-                {
-                    player.controller.play();
-                }
-                else
-                {
-                    pendingPlay = true;
-                }
+                player.controller.play();
             }
             onAuxiliarySearchRequested: function(text) {
                 MementoSettings.windowSearch = true;
@@ -238,14 +262,28 @@ ApplicationWindow {
             Connections {
                 target: FileOpenHandler
                 function onFilesOpened(files) {
-                    player.controller.loadFile(files);
+                    if (player.renderReady)
+                    {
+                        player.controller.loadFile(files);
+                    }
+                    else
+                    {
+                        player.pendingFiles = files;
+                    }
                 }
             }
 
             DropArea {
                 anchors.fill: parent
                 onDropped: function(event) {
-                    player.controller.loadFile(event.text);
+                    if (player.renderReady)
+                    {
+                        player.controller.loadFile(event.text);
+                    }
+                    else
+                    {
+                        player.pendingFiles = [event.text];
+                    }
                 }
             }
         }

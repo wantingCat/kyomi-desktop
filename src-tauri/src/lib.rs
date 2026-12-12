@@ -1,4 +1,6 @@
 pub mod anilist_sync;
+pub mod anki;
+pub mod audio;
 pub mod backup;
 pub mod commands;
 pub mod db;
@@ -212,6 +214,10 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&images_dir);
             let _ = app.asset_protocol_scope().allow_directory(&images_dir, true);
 
+            let audio_cache_dir = audio::audio_cache_dir(&data_dir);
+            let _ = std::fs::create_dir_all(&audio_cache_dir);
+            let _ = app.asset_protocol_scope().allow_directory(&audio_cache_dir, true);
+
             let conn = db::open(&data_dir.join("kyomi.db"))?;
             let _ = subtitles::cleanup_watched_subtitles(&conn, &data_dir);
             let (watcher, reload_rx) = watcher::WatcherHandle::new();
@@ -409,6 +415,25 @@ pub fn run() {
             commands::mobile::mobile_transfer_episodes,
             commands::mobile::mobile_transfer_dictionaries,
             commands::mobile::mobile_sync_state,
+            // Study Hub & Japanese Pronunciation Audio
+            commands::study::get_japanese_audio,
+            commands::study::record_word_review,
+            commands::study::submit_study_score,
+            commands::study::get_study_leaderboard,
+            commands::study::get_study_personal_bests,
+            // AnkiConnect Mining & Post-Session Recap
+            commands::anki::anki_status,
+            commands::anki::anki_install_ffmpeg,
+            commands::anki::anki_create_kyomi_template,
+            commands::anki::anki_get_model_fields,
+            commands::anki::anki_mine_word,
+            commands::anki::anki_get_session_recap,
+            commands::anki::anki_get_recent_mined,
+            commands::anki::anki_get_media_data_url,
+            commands::anki::anki_update_mined_card,
+            commands::anki::anki_delete_mined_card,
+            commands::anki::anki_mark_recap_reviewed,
+            commands::anki::anki_open_in_browser,
             // Storage Management
             commands::storage::get_storage_overview,
             commands::storage::get_show_storage,

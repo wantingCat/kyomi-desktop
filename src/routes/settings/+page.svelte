@@ -9,10 +9,11 @@
   import PlayerSettings from "./PlayerSettings.svelte";
   import DownloaderSettings from "./DownloaderSettings.svelte";
   import SubtitlesDictSettings from "./SubtitlesDictSettings.svelte";
+  import AnkiSettings from "./AnkiSettings.svelte";
   import IntegrationsSettings from "./IntegrationsSettings.svelte";
   import BackupSettings from "./BackupSettings.svelte";
 
-  type CatId = "library" | "storage" | "player" | "downloader" | "subtitles" | "integrations" | "backup";
+  type CatId = "library" | "storage" | "player" | "downloader" | "subtitles" | "anki" | "integrations" | "backup";
 
   const CATEGORIES: { id: CatId; label: string; ja: string; icon: string }[] = [
     { id: "library", label: "Library", ja: JA.settings.library, icon: "library" },
@@ -20,6 +21,7 @@
     { id: "player", label: "Kyomi Player", ja: JA.settings.playback, icon: "play" },
     { id: "downloader", label: "Downloader & RSS", ja: "ダウンロード", icon: "download" },
     { id: "subtitles", label: "Subtitles & Dicts", ja: "字幕・辞書", icon: "subtitles" },
+    { id: "anki", label: "Anki Mining", ja: "暗記", icon: "layers" },
     { id: "integrations", label: "Sync & Mobile", ja: "連携・モバイル", icon: "smartphone" },
     { id: "backup", label: "Backup & About", ja: JA.settings.about, icon: "archive" },
   ];
@@ -72,6 +74,11 @@
     { cat: "subtitles", label: "Jimaku Japanese sidecars", hint: "API key, portable .ja.srt/.ja.ass sidecars & airing retries", target: "set-jimaku", kw: "jimaku japanese subtitle sidecar srt ass alass retime" },
     { cat: "subtitles", label: "Shared Yomitan dictionaries", hint: "1-click JMdict + KANJIDIC or custom .zip import", target: "set-yomitan", kw: "yomitan dictionary jmdict kanjidic pitch furigana zip" },
     { cat: "subtitles", label: "Audio & subtitle priority", hint: "Default Japanese audio & subtitle fallback languages", target: "set-tracks", kw: "audio subtitle language track jpn eng" },
+    { cat: "anki", label: "AnkiConnect mining bridge", hint: "Enable 1-click Anki mining, AnkiConnect URL & add-on status", target: "set-anki-connect", kw: "anki ankiconnect mine card 2055492159" },
+    { cat: "anki", label: "Scene media extractor (ffmpeg)", hint: "1-click ffmpeg install for anime screenshots & dialogue audio", target: "set-anki-ffmpeg", kw: "ffmpeg screenshot audio clip extract anki media" },
+    { cat: "anki", label: "Animecards Vocab vs Sentence Card", hint: "1-click Kyomi Anime Card template & default card style", target: "set-anki-template", kw: "animecards vocab sentence card template kyomi model style" },
+    { cat: "anki", label: "Anki deck & field mapping", hint: "Choose target deck, note type (Lapis/Kaishi) & auto-guess fields", target: "set-anki-mapping", kw: "deck model field map lapis kaishi tags duplicate" },
+    { cat: "anki", label: "Anki media & post-session recap", hint: "Audio padding, screenshot toggle & post-episode recap sheet", target: "set-anki-media", kw: "recap audio padding screenshot word audio review" },
     { cat: "integrations", label: "AniList two-way sync", hint: "OAuth sign-in, offline scrobble queue & Immersion list", target: "set-anilist", kw: "anilist oauth sync scrobble list immersion" },
     { cat: "integrations", label: "Kyomi Mobile Wi-Fi sync", hint: "Discover mobile app on LAN (:8080) & send Yomitan dictionaries", target: "set-ipad", kw: "mobile phone tablet ipad wifi lan sync transfer dictionaries" },
     { cat: "integrations", label: "Discord Rich Presence & Fanart.tv", hint: "Discord activity status and ClearLogo API key", target: "set-discord", kw: "discord rpc spoiler fanart clearlogo" },
@@ -212,6 +219,8 @@
               <DownloaderSettings />
             {:else if active === "subtitles"}
               <SubtitlesDictSettings />
+            {:else if active === "anki"}
+              <AnkiSettings />
             {:else if active === "integrations"}
               <IntegrationsSettings />
             {:else if active === "backup"}

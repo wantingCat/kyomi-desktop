@@ -1,3 +1,6 @@
+import { convertFileSrc, isTauri } from "@tauri-apps/api/core";
+import { api } from "./api";
+
 /**
  * Japanese accent layer (日本語アクセント) & pitch-accent / TTS utilities for Kyomi's Tokyo Night UI.
  */
@@ -12,6 +15,8 @@ export const JA = {
     discover: { ja: "発見", en: "Discover" },
     calendar: { ja: "放送", en: "Calendar" },
     immersion: { ja: "没入", en: "Immersion" },
+    stats: { ja: "統計", en: "Stats" },
+    study: { ja: "学習", en: "Study" },
     review: { ja: "確認", en: "Review" },
     settings: { ja: "設定", en: "Settings" },
   },
@@ -275,8 +280,10 @@ export function japaneseTitle(
   return null;
 }
 
-export function speakJapanese(text: string, e?: Event): void {
-  e?.stopPropagation();
+let activeAudioEl: HTMLAudioElement | null = null;
+let speakSeq = 0;
+
+function fallbackSpeechSynthesis(text: string): void {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
   try {
     window.speechSynthesis.cancel();
@@ -287,4 +294,45 @@ export function speakJapanese(text: string, e?: Event): void {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Play Japanese pronunciation using Kyomi's cached native/neural audio backend
+ * (`$APPDATA/audio_cache/`), falling back to Web Speech only when offline & uncached.
+ */
+export function speakJapanese(text: string, e?: Event, reading?: string | null): void {
+  e?.stopPropagation();
+  const clean = text.trim();
+  if (!clean || typeof window === "undefined") return;
+
+  const seq = ++speakSeq;
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+    } catch {
+      // ignore
+    }
+    activeAudioEl = null;
+  }
+
+  if (!isTauri()) {
+    fallbackSpeechSynthesis(reading?.trim() || clean);
+    return;
+  }
+
+  void api
+    .getJapaneseAudio(clean, reading ?? null)
+    .then((res) => {
+      if (seq !== speakSeq) return;
+      const src = convertFileSrc(res.path);
+      const audio = new Audio(src);
+      activeAudioEl = audio;
+      audio.play().catch(() => {
+        if (seq === speakSeq) fallbackSpeechSynthesis(reading?.trim() || clean);
+      });
+    })
+    .catch(() => {
+      if (seq === speakSeq) fallbackSpeechSynthesis(reading?.trim() || clean);
+    });
 }

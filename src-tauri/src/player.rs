@@ -2416,7 +2416,12 @@ fn spawn_player_process(
 
 /// Start playing an episode with the configured player. Returns immediately; tracking runs in the background.
 pub fn play(app: AppHandle, st: Arc<AppState>, ep: Ep) -> Result<()> {
-    play_with_extra_subs(app, st, ep, Vec::new())
+    play_with_extra_subs_from(app, st, ep, Vec::new(), None)
+}
+
+/// Start playing an episode from an explicit timestamp (e.g. Jump to Scene from Study Hub).
+pub fn play_from(app: AppHandle, st: Arc<AppState>, ep: Ep, start_override: Option<f64>) -> Result<()> {
+    play_with_extra_subs_from(app, st, ep, Vec::new(), start_override)
 }
 
 /// Start playing an episode (local file, localhost torrent stream, or proxied web stream) with optional
@@ -2429,10 +2434,26 @@ pub fn play_with_extra_subs(
     ep: Ep,
     extra_subs: Vec<String>,
 ) -> Result<()> {
+    play_with_extra_subs_from(app, st, ep, extra_subs, None)
+}
+
+pub fn play_with_extra_subs_from(
+    app: AppHandle,
+    st: Arc<AppState>,
+    ep: Ep,
+    extra_subs: Vec<String>,
+    start_override: Option<f64>,
+) -> Result<()> {
     let (p, start, track_prefs, mut linked_subs) = {
         let conn = st.db_read();
         let p = prefs(&conn);
-        let start = if p.resume { resume_point(saved_progress(&conn, ep.anilist_id, &ep.ep_key), p.threshold) } else { 0.0 };
+        let start = if let Some(override_sec) = start_override {
+            override_sec.max(0.0)
+        } else if p.resume {
+            resume_point(saved_progress(&conn, ep.anilist_id, &ep.ep_key), p.threshold)
+        } else {
+            0.0
+        };
         let track_prefs = effective_track_prefs(&conn, ep.anilist_id);
         let mut linked_subs = crate::subtitles::episode_subtitle_paths_for_pref(
             &conn,
@@ -3008,6 +3029,25 @@ async fn track(
         }
     }
     emit(&app, "stopped", p.kind, &ep, pos, dur, None);
+    let recap_enabled = db::get_setting(&st.db_read(), "pref.anki_recap_after_session")
+        .ok()
+        .flatten()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    if recap_enabled {
+        let unreviewed = crate::anki::count_unreviewed_session_cards(&st.db_read(), session as i64);
+        if unreviewed > 0 {
+            let _ = app.emit(
+                "anki-session-recap",
+                serde_json::json!({
+                    "sessionId": session as i64,
+                    "anilistId": ep.anilist_id,
+                    "epKey": ep.ep_key,
+                    "count": unreviewed,
+                }),
+            );
+        }
+    }
     let _ = app.emit("library-changed", ());
 }
 

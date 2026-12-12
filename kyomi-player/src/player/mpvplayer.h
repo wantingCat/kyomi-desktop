@@ -120,13 +120,9 @@ public:
 
 signals:
     /**
-     * @brief Emitted as soon as mpv_initialize() succeeds (before D3D11 render
-     * context creation), allowing file demuxing/loading to overlap with GPU setup.
-     */
-    void coreInitialized();
-
-    /**
-     * @brief Emitted when the player finishes initialization (including render context).
+     * @brief Emitted when the player finishes initialization (including the
+     * platform D3D11/Metal/OpenGL render context). Files must not be loaded
+     * before this signal, otherwise vo=libmpv fails with "No render context set".
      */
     void initialized();
 
@@ -136,12 +132,22 @@ signals:
     void mpvEvent();
 
     /**
+     * @brief Emitted when mpv begins opening/loading a media file.
+     */
+    void fileLoadingStarted();
+
+    /**
      * @brief Emitted when a new file is loaded.
      *
      * @param width The width of the video content in pixels.
      * @param height The height of the video content in pixels.
      */
     void fileLoaded(int64_t width, int64_t height);
+
+    /**
+     * @brief Emitted when playback or loading of the current file ends.
+     */
+    void fileLoadEnded();
 
     /**
      * @brief Emitted when the mpv instance has shutdown.

@@ -28,6 +28,18 @@ ListView {
         }
     }
 
+    function mineCurrentTerm() {
+        let index = root.indexAt(0, root.contentY);
+        if (index >= 0)
+        {
+            let termEntry = root.itemAt(0, root.contentY);
+            if (termEntry)
+            {
+                termEntry.mineTerm();
+            }
+        }
+    }
+
     function scrollToNext() {
         let index = root.indexAt(0, root.contentY);
         if (index >= 0)
@@ -131,6 +143,10 @@ ListView {
 
         function trackTerm() {
             termEntry.trackTerm();
+        }
+
+        function mineTerm() {
+            termEntry.mineTerm();
         }
 
         width: scrollBarVertical.visible ?
