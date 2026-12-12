@@ -4,6 +4,7 @@
   import { detailsModal } from "$lib/detailsModal.svelte";
   import { clock, displayTitle, formatLabel, groupCards, seasonLabel, type LibraryItem } from "$lib/format";
   import { JA, jaEpisodeCount, jaFormat, jaGenre, jaSeason, japaneseTitle } from "$lib/ja";
+  import { computeNextUp, getCachedMediaDetail, setCachedMediaDetail } from "$lib/mediaDetail.svelte";
   import Icon from "./Icon.svelte";
   import Ja from "./Ja.svelte";
   import PosterTile, { score10 } from "./PosterTile.svelte";
@@ -18,6 +19,7 @@
   let hovered = $state(false);
   let focused = $state(false);
   let reducedMotion = $state(false);
+  let heroLaunchingId = $state<number | null>(null);
 
   $effect(() => {
     void app.version;
@@ -96,8 +98,33 @@
       .replace(/\s+/g, " ")
       .trim();
 
-  function playHero(h: Hero) {
-    if (h.item) app.play(h.item.anilistId, h.item.epKey, h.item.path);
+  async function playHero(h: Hero) {
+    if (h.item) {
+      await app.play(h.item.anilistId, h.item.epKey, h.item.path);
+      return;
+    }
+    if (heroLaunchingId === h.card.anilistId) return;
+    heroLaunchingId = h.card.anilistId;
+    try {
+      let detail = getCachedMediaDetail(h.card.anilistId);
+      if (!detail) {
+        detail = await api.getMediaDetail(h.card.anilistId);
+        setCachedMediaDetail(detail);
+      }
+      const next =
+        computeNextUp(detail, false) ??
+        detail.episodeList.find((e) => !e.isSpecial && e.files.length > 0) ??
+        detail.episodeList.find((e) => e.files.length > 0);
+      if (next && next.files[0]) {
+        await app.play(h.card.anilistId, next.epKey, next.files[0].path);
+      } else {
+        detailsModal.open(h.card.anilistId);
+      }
+    } catch (e) {
+      app.toast(`Failed to launch episode: ${e}`, "error");
+    } finally {
+      if (heroLaunchingId === h.card.anilistId) heroLaunchingId = null;
+    }
   }
 
   function onFocusOut(e: FocusEvent) {
@@ -141,8 +168,9 @@
 {#if hero}
   {@const h = hero}
   {@const c = h.card}
-  {@const launching = h.item ? app.isLaunching(h.item.anilistId, h.item.epKey) : false}
-  {@const playing = h.item ? app.isPlaying(h.item.anilistId, h.item.epKey) : false}
+  {@const launching = h.item ? app.isLaunching(h.item.anilistId, h.item.epKey) : heroLaunchingId === c.anilistId}
+  {@const playing = h.item ? app.isPlaying(h.item.anilistId, h.item.epKey) : app.nowPlaying?.anilistId === c.anilistId}
+  {@const canPlayHero = !!h.item || c.ownedCount > 0}
   {@const synopsis = plain(c.description)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <section
@@ -176,9 +204,6 @@
       {@const heroNativeEyebrow =
         heroJaTitle ?? (c.titleNative && c.titleNative.trim().toLowerCase() !== heroTitle.trim().toLowerCase() ? c.titleNative : null)}
       <div class="hero-body">
-        {#if heroJaTitle}
-          <Ja text={heroJaTitle} class="tategaki hero-tategaki" />
-        {/if}
         <div class="hero-text">
           <p class="hero-kicker">
             {#if heroNativeEyebrow}<Ja text={heroNativeEyebrow} class="neon-text native" />{/if}
@@ -226,7 +251,7 @@
           {/if}
 
           <div class="hero-actions">
-            {#if h.item}
+            {#if canPlayHero}
               <button
                 class="btn btn-cta btn-lg"
                 class:launching
@@ -239,9 +264,12 @@
                 {:else if playing}
                   <span class="eq-bars"><span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span></span>
                   Now playing
-                {:else}
+                {:else if h.item}
                   <Icon name="play" size={16} fill />
                   {h.item.position > 0 ? `Resume ${ep2(h.item)} · ${clock(h.item.position)}` : `Play ${ep2(h.item)}`}
+                {:else}
+                  <Icon name="play" size={16} fill />
+                  {c.format === "MOVIE" ? "Play Movie" : c.watchedCount > 0 ? "Continue" : "Play"}
                 {/if}
               </button>
             {/if}
@@ -394,18 +422,7 @@
     width: min(680px, 58%);
     display: flex;
     align-items: flex-end;
-    gap: 22px;
     animation: fade-up 560ms var(--ease) both;
-  }
-  .hero-body :global(.hero-tategaki) {
-    align-self: stretch;
-    max-height: 300px;
-    overflow: hidden;
-    padding-right: 14px;
-    border-right: 1px solid color-mix(in srgb, var(--neon-violet) 35%, transparent);
-    color: color-mix(in srgb, var(--neon-violet) 50%, transparent);
-    font-size: 13px;
-    font-weight: 600;
   }
   .hero-text {
     min-width: 0;
@@ -529,6 +546,16 @@
     align-items: flex-end;
     gap: 10px;
   }
+  .spot-label {
+    padding: 3px 10px;
+    border-radius: var(--r-pill);
+    background: rgba(8, 9, 16, 0.62);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: rgba(244, 242, 255, 0.9);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+  }
   .spotlight ul {
     display: flex;
     flex-direction: column;
@@ -572,9 +599,6 @@
   .rows.no-hero {
     margin-top: 0;
     padding-top: calc(var(--nav-h) + var(--nav-inset) + 16px);
-  }
-  @media (max-width: 1100px) {
-    .hero-body :global(.hero-tategaki) { display: none; }
   }
   @media (max-width: 720px) {
     .spotlight { display: none; }
