@@ -8,6 +8,7 @@
   import Ja from "$lib/components/Ja.svelte";
   import VocabBankTab from "$lib/components/study/VocabBankTab.svelte";
   import SelfTestTab from "$lib/components/study/SelfTestTab.svelte";
+  import KanaPracticeTab from "$lib/components/study/KanaPracticeTab.svelte";
   import { JA } from "$lib/ja";
 
   type StudyTab = "vocab" | "test" | "kana" | "rush";
@@ -141,11 +142,7 @@
       onRefresh={() => loadOverview(true)}
     />
   {:else if activeTab === "kana"}
-    <div class="sd-placeholder">
-      <Icon name="languages" size={28} />
-      <h3>Kana Practice</h3>
-      <p>Hiragana, Katakana &amp; Mixed speed trainer coming next.</p>
-    </div>
+    <KanaPracticeTab />
   {:else if activeTab === "rush"}
     <div class="sd-placeholder">
       <Icon name="flame" size={28} />
