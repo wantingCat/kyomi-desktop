@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { api, events, type LookupResult, type QuickDictOpenPayload, type TermHit } from "$lib/api";
+  import { speakJapanese } from "$lib/ja";
   import { hasJapanese, romajiToHiragana, shouldConvertRomaji } from "$lib/romaji";
   import Icon from "$lib/components/Icon.svelte";
 
@@ -16,6 +17,11 @@
   let result = $state<LookupResult | null>(null);
   let dictCount = $state<number | null>(null);
   let statusBusyKey = $state<string | null>(null);
+  let ankiEnabled = $state(false);
+  let ankiBusyKey = $state<string | null>(null);
+  let minedKeys = $state<Record<string, boolean>>({});
+  let popupNotice = $state<{ text: string; kind: "ok" | "err" } | null>(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   let isComposing = false;
   let lastCompositionEndAt = 0;
@@ -126,6 +132,48 @@
     return `${t.expression}|${t.reading}`;
   }
 
+  function showNotice(text: string, kind: "ok" | "err" = "ok") {
+    popupNotice = { text, kind };
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      popupNotice = null;
+    }, 3200);
+  }
+
+  async function mineQuickTerm(term: TermHit) {
+    const key = termKey(term);
+    if (ankiBusyKey === key) return;
+    ankiBusyKey = key;
+    try {
+      const sentence =
+        hasJapanese(rawQuery) && rawQuery.trim().length > term.expression.length
+          ? rawQuery.trim()
+          : null;
+      const res = await api.ankiMineWord({
+        expression: term.expression,
+        reading: term.reading,
+        matchedSurface: term.matchedText || term.expression,
+        furigana: term.furigana,
+        glossaries: term.glossaries,
+        pitches: term.pitches,
+        frequencies: term.frequencies,
+        sentence,
+        showTitle: "Quick Dictionary",
+      });
+      minedKeys = { ...minedKeys, [key]: true };
+      showNotice(
+        res.duplicate
+          ? `"${term.expression}" is already in Anki`
+          : `Added "${term.expression}" to ${res.deckName}!`,
+        "ok",
+      );
+    } catch (e) {
+      showNotice(String(e), "err");
+    } finally {
+      ankiBusyKey = null;
+    }
+  }
+
   async function setStatus(term: TermHit, status: "learning" | "known" | "ignored") {
     const key = termKey(term);
     if (statusBusyKey === key) return;
@@ -172,6 +220,7 @@
         if (disposed) return;
         if (prefs.quick_dict_shortcut?.trim()) shortcutLabel = prefs.quick_dict_shortcut.trim();
         hideOnBlur = prefs.quick_dict_hide_on_blur !== "0";
+        ankiEnabled = prefs.anki_enabled === "1";
       })
       .catch(() => {});
 
@@ -190,6 +239,12 @@
           .listDictionaries()
           .then((list) => {
             if (!disposed) dictCount = list.length;
+          })
+          .catch(() => {});
+        api
+          .getPrefs()
+          .then((prefs) => {
+            if (!disposed) ankiEnabled = prefs.anki_enabled === "1";
           })
           .catch(() => {});
       });
@@ -337,6 +392,27 @@
                 <div class="status-pills">
                   <button
                     type="button"
+                    class="st-pill speak-pill"
+                    onclick={(e) => speakJapanese(term.expression, e, term.reading)}
+                    title="Hear Japanese pronunciation"
+                    aria-label="Hear pronunciation"
+                  >
+                    <Icon name="volume" size={12} />
+                  </button>
+                  {#if ankiEnabled}
+                    <button
+                      type="button"
+                      class="st-pill anki-pill"
+                      class:on-anki={!!minedKeys[key]}
+                      disabled={ankiBusyKey === key || !!minedKeys[key]}
+                      onclick={() => mineQuickTerm(term)}
+                      title="Mine word to Anki"
+                    >
+                      {minedKeys[key] ? "Anki ✓" : ankiBusyKey === key ? "…" : "+ Anki"}
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
                     class="st-pill"
                     class:on-learning={term.wordStatus === "learning"}
                     disabled={statusBusyKey === key}
@@ -438,10 +514,17 @@
       </div>
     {/if}
   </div>
+
+  {#if popupNotice}
+    <div class="popup-notice" class:err={popupNotice.kind === "err"}>
+      {popupNotice.text}
+    </div>
+  {/if}
 </div>
 
 <style>
   .popup-shell {
+    position: relative;
     display: flex;
     flex-direction: column;
     width: 100vw;
@@ -884,5 +967,42 @@
   }
   .kanji-readings strong {
     color: #7c87ae;
+  }
+  .speak-pill {
+    padding: 3px 6px !important;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .anki-pill {
+    border-color: rgba(56, 189, 248, 0.4) !important;
+    color: #bae6fd !important;
+  }
+  .anki-pill:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.16) !important;
+  }
+  .anki-pill.on-anki {
+    background: rgba(52, 211, 153, 0.2) !important;
+    border-color: rgba(52, 211, 153, 0.55) !important;
+    color: #a7f3d0 !important;
+  }
+  .popup-notice {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    padding: 7px 11px;
+    border-radius: 9px;
+    background: rgba(16, 185, 129, 0.92);
+    color: #05130f;
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+  .popup-notice.err {
+    background: rgba(239, 68, 68, 0.94);
+    color: #ffffff;
   }
 </style>

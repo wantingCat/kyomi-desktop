@@ -1121,6 +1121,131 @@ export interface StorageAutoDeleteEvent {
   deleteMode: "trash" | "permanent" | string;
 }
 
+export interface AnkiConfig {
+  enabled: boolean;
+  url: string;
+  apiKey: string;
+  deck: string;
+  model: string;
+  cardStyle: "vocab" | "sentence" | string;
+  fieldMap: Record<string, string>;
+  tags: string;
+  allowDuplicates: boolean;
+  includeScreenshot: boolean;
+  includeSentenceAudio: boolean;
+  includeWordAudio: boolean;
+  audioPadMs: number;
+  screenshotWidth: number;
+  ffmpegPath: string;
+  recapAfterSession: boolean;
+}
+
+export interface FfmpegInfo {
+  path: string | null;
+  source: "custom" | "managed" | "system" | "missing" | string;
+  version: string | null;
+}
+
+export interface FfmpegProgressPayload {
+  percent: number;
+  downloadedMb: number;
+  totalMb: number;
+  stage: string;
+}
+
+export interface AnkiStatus {
+  connected: boolean;
+  version: number | null;
+  error: string | null;
+  decks: string[];
+  models: string[];
+  modelFields: string[];
+  hasKyomiModel: boolean;
+  ffmpeg: FfmpegInfo;
+  config: AnkiConfig;
+}
+
+export interface MineCardRequest {
+  wordId?: number | null;
+  sessionId?: number | null;
+  expression: string;
+  reading: string;
+  matchedSurface?: string | null;
+  furigana?: FuriganaSegment[];
+  glossaries?: string[];
+  pitches?: PitchAccent[];
+  frequencies?: string[];
+  sentence?: string | null;
+  anilistId?: number | null;
+  epKey?: string | null;
+  showTitle?: string | null;
+  videoPath?: string | null;
+  positionSec?: number | null;
+  subStartSec?: number | null;
+  subEndSec?: number | null;
+  audioTrackIdx?: number | null;
+  cardStyleOverride?: "vocab" | "sentence" | null;
+  isTestCard?: boolean;
+}
+
+export interface MineCardResult {
+  noteId: number;
+  cardId: number;
+  duplicate: boolean;
+  cardStyle: "vocab" | "sentence" | string;
+  deckName: string;
+  modelName: string;
+  hasScreenshot: boolean;
+  hasSentenceAudio: boolean;
+  hasWordAudio: boolean;
+  warning: string | null;
+}
+
+export interface AnkiMinedCardItem {
+  id: number;
+  sessionId: number;
+  wordId: number | null;
+  ankiNoteId: number;
+  deckName: string;
+  modelName: string;
+  cardStyle: "vocab" | "sentence" | string;
+  expression: string;
+  reading: string;
+  sentence: string;
+  meaning: string;
+  anilistId: number | null;
+  epKey: string | null;
+  showTitle: string;
+  screenshotFile: string | null;
+  sentenceAudioFile: string | null;
+  wordAudioFile: string | null;
+  reviewed: boolean;
+  createdAt: number;
+}
+
+export interface UpdateMinedCardInput {
+  cardId: number;
+  expression: string;
+  reading: string;
+  sentence: string;
+  meaning: string;
+  cardStyle: "vocab" | "sentence";
+}
+
+export interface CreateTemplateResult {
+  deck: string;
+  model: string;
+  createdModel: boolean;
+  fieldMap: Record<string, string>;
+}
+
+export interface AnkiSessionRecapEvent {
+  sessionId: number;
+  anilistId: number;
+  epKey: string;
+  count: number;
+}
+
 // ---------------------------------------------------------------------------
 // Image helper
 // ---------------------------------------------------------------------------
@@ -1352,6 +1477,28 @@ export const api = {
   getStudyPersonalBests: (gameMode?: StudyGameMode | null) =>
     invoke<StudyPersonalBest[]>("get_study_personal_bests", { gameMode: gameMode ?? null }),
 
+  // AnkiConnect Mining & Post-Session Recap
+  ankiStatus: () => invoke<AnkiStatus>("anki_status"),
+  ankiInstallFfmpeg: () => invoke<FfmpegInfo>("anki_install_ffmpeg"),
+  ankiCreateKyomiTemplate: (cardStyle?: "vocab" | "sentence" | null) =>
+    invoke<CreateTemplateResult>("anki_create_kyomi_template", { cardStyle: cardStyle ?? null }),
+  ankiGetModelFields: (modelName: string) =>
+    invoke<[string[], Record<string, string>]>("anki_get_model_fields", { modelName }),
+  ankiMineWord: (req: MineCardRequest) => invoke<MineCardResult>("anki_mine_word", { req }),
+  ankiGetSessionRecap: (sessionId: number) =>
+    invoke<AnkiMinedCardItem[]>("anki_get_session_recap", { sessionId }),
+  ankiGetRecentMined: (limit = 30) =>
+    invoke<AnkiMinedCardItem[]>("anki_get_recent_mined", { limit }),
+  ankiGetMediaDataUrl: (filename: string) =>
+    invoke<string | null>("anki_get_media_data_url", { filename }),
+  ankiUpdateMinedCard: (input: UpdateMinedCardInput) =>
+    invoke<AnkiMinedCardItem>("anki_update_mined_card", { input }),
+  ankiDeleteMinedCard: (cardId: number) =>
+    invoke<void>("anki_delete_mined_card", { cardId }),
+  ankiMarkRecapReviewed: (sessionId: number) =>
+    invoke<void>("anki_mark_recap_reviewed", { sessionId }),
+  ankiOpenInBrowser: (query: string) => invoke<void>("anki_open_in_browser", { query }),
+
   // Storage Management
   getStorageOverview: () => invoke<StorageOverview>("get_storage_overview"),
   getShowStorage: (anilistId: number) => invoke<ShowStorageDetail>("get_show_storage", { anilistId }),
@@ -1404,4 +1551,8 @@ export const events = {
   onQuickDictBlur: (cb: () => void) => safeListen<void>("quick-dict-blur", cb),
   onStorageAutoDeleted: (cb: (e: StorageAutoDeleteEvent) => void) =>
     safeListen<StorageAutoDeleteEvent>("storage-auto-deleted", cb),
+  onAnkiSessionRecap: (cb: (e: AnkiSessionRecapEvent) => void) =>
+    safeListen<AnkiSessionRecapEvent>("anki-session-recap", cb),
+  onAnkiFfmpegProgress: (cb: (e: FfmpegProgressPayload) => void) =>
+    safeListen<FfmpegProgressPayload>("anki-ffmpeg-progress", cb),
 };

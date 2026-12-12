@@ -6,10 +6,13 @@
     api,
     events,
     type AnilistAccount,
+    type AnkiStatus,
     type DictionaryInfo,
+    type FfmpegProgressPayload,
     type QbitStatus,
   } from "$lib/api";
   import { app } from "$lib/app.svelte";
+  import { CARD_STYLE_DESCRIPTIONS, type StudyCardStyle } from "$lib/srs";
   import Icon from "./Icon.svelte";
   import Ja from "./Ja.svelte";
   import NewLibraryForm from "./NewLibraryForm.svelte";
@@ -22,14 +25,15 @@
     onfinish?: () => void;
   } = $props();
 
-  type StepId = 1 | 2 | 3 | 4 | 5;
+  type StepId = 1 | 2 | 3 | 4 | 5 | 6;
 
   const STEPS: { id: StepId; label: string; ja: string; optional?: boolean }[] = [
     { id: 1, label: "Library", ja: "フォルダ" },
     { id: 2, label: "JP Subtitles", ja: "日本語字幕", optional: true },
     { id: 3, label: "Yomitan Dicts", ja: "辞書", optional: true },
     { id: 4, label: "qBittorrent", ja: "ダウンロード", optional: true },
-    { id: 5, label: "AniList & Finish", ja: "完了", optional: true },
+    { id: 5, label: "Anki Mining", ja: "暗記", optional: true },
+    { id: 6, label: "AniList & Finish", ja: "完了", optional: true },
   ];
 
   let step = $state<StepId>(1);
@@ -60,7 +64,15 @@
   let idxApiKey = $state("");
   let savingIdx = $state(false);
 
-  // Step 5: AniList
+  // Step 5: Anki Mining (Optional)
+  let ankiStatus = $state<AnkiStatus | null>(null);
+  let ankiBusy = $state(false);
+  let ffmpegBusy = $state(false);
+  let ffmpegProg = $state<FfmpegProgressPayload | null>(null);
+  let ankiTip = $state<StudyCardStyle | null>(null);
+  let unsubFfmpeg: (() => void) | null = null;
+
+  // Step 6: AniList
   let anilist = $state<AnilistAccount | null>(app.anilist);
   let anilistConnecting = $state(false);
   let anilistPoll: ReturnType<typeof setInterval> | null = null;
@@ -83,19 +95,25 @@
     // If user already created a library previously and reopened the guide, still start on Step 1
     // or jump to first unconfigured step if desired — starting at Step 1 gives clear overview.
     try {
-      const [dicts, qb, acct] = await Promise.all([
+      const [dicts, qb, acct, ankiSt] = await Promise.all([
         api.listDictionaries().catch(() => [] as DictionaryInfo[]),
         api.qbitStatus().catch(() => null),
         api.getAnilistAccount().catch(() => null),
+        api.ankiStatus().catch(() => null),
         app.refreshIndexers(),
       ]);
       dictionaries = dicts;
       qbit = qb;
+      ankiStatus = ankiSt;
       if (acct) {
         anilist = acct;
         app.anilist = acct;
       }
     } catch {}
+
+    unsubFfmpeg = await events.onAnkiFfmpegProgress((p) => {
+      ffmpegProg = p;
+    }).catch(() => null);
 
     unsubDict = await events.onDictionaryProgress((p) => {
       dictMsg = p.message;
@@ -115,7 +133,43 @@
     stopAnilistPoll();
     unsubDict?.();
     unsubAnilist?.();
+    unsubFfmpeg?.();
   });
+
+  async function refreshWizAnki() {
+    ankiStatus = await api.ankiStatus().catch(() => ankiStatus);
+  }
+
+  async function wizInstallFfmpeg() {
+    if (ffmpegBusy) return;
+    ffmpegBusy = true;
+    ffmpegProg = { percent: 4, downloadedMb: 0, totalMb: 0, stage: "Starting download…" };
+    try {
+      await api.ankiInstallFfmpeg();
+      await refreshWizAnki();
+      app.toast("Installed ffmpeg for Anki screenshots & dialogue audio!", "info", 4500);
+    } catch (e) {
+      app.toast(`ffmpeg install failed: ${e}`, "error", 6500);
+    } finally {
+      ffmpegBusy = false;
+      ffmpegProg = null;
+    }
+  }
+
+  async function wizCreateAnkiTemplate() {
+    if (ankiBusy) return;
+    ankiBusy = true;
+    try {
+      const res = await api.ankiCreateKyomiTemplate(app.anki.cardStyle);
+      await app.loadPrefs();
+      await refreshWizAnki();
+      app.toast(`Ready! Created "${res.model}" in deck "${res.deck}".`, "info", 4500);
+    } catch (e) {
+      app.toast(String(e), "error", 6500);
+    } finally {
+      ankiBusy = false;
+    }
+  }
 
   async function addFolderToExistingLibrary() {
     const lib = app.libraries[0];
@@ -359,7 +413,8 @@
           (s.id === 2 && (!!app.jimakuApiKey || app.localSubtitleFolders.length > 0)) ||
           (s.id === 3 && dictionaries.length > 0) ||
           (s.id === 4 && (!!qbit?.reachable || app.indexers.length > 0)) ||
-          (s.id === 5 && !!anilist?.connected)}
+          (s.id === 5 && app.anki.enabled && !!ankiStatus?.connected) ||
+          (s.id === 6 && !!anilist?.connected)}
         <button
           type="button"
           class="step-pill"
@@ -429,7 +484,7 @@
       {:else if step === 2}
         <div class="step-head">
           <div class="opt-pill-row">
-            <span class="badge badge-accent">Step 2 of 5</span>
+            <span class="badge badge-accent">Step 2 of 6</span>
             <span class="badge">Optional · Recommended</span>
           </div>
           <h1>Automatic Japanese Subtitles <span class="hl">(Local + Jimaku)</span></h1>
@@ -532,7 +587,7 @@
       {:else if step === 3}
         <div class="step-head">
           <div class="opt-pill-row">
-            <span class="badge badge-accent">Step 3 of 5</span>
+            <span class="badge badge-accent">Step 3 of 6</span>
             <span class="badge">Recommended for Kyomi Player</span>
           </div>
           <h1>Set up <span class="hl">Yomitan Dictionaries</span></h1>
@@ -592,7 +647,7 @@
       {:else if step === 4}
         <div class="step-head">
           <div class="opt-pill-row">
-            <span class="badge badge-accent">Step 4 of 5</span>
+            <span class="badge badge-accent">Step 4 of 6</span>
             <span class="badge">100% Optional</span>
           </div>
           <h1>qBittorrent &amp; RSS <span class="hl">(Optional)</span></h1>
@@ -717,7 +772,133 @@
       {:else if step === 5}
         <div class="step-head">
           <div class="opt-pill-row">
-            <span class="badge badge-accent">Step 5 of 5</span>
+            <span class="badge badge-accent">Step 5 of 6</span>
+            <span class="badge">100% Optional</span>
+          </div>
+          <h1>Anki Sentence &amp; Vocab Mining <span class="hl">(Optional)</span></h1>
+          <p class="muted">
+            Use <strong>Anki</strong>? Connect AnkiConnect in 1 click to mine cards straight from Kyomi Player with HD screenshots, anime dialogue audio, and Tokyo Night Animecards styling. <em>Don't use Anki? Skip this — Kyomi also has built-in SRS in the Study tab!</em>
+          </p>
+        </div>
+
+        <div class="inner-box" style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="qbit-row" class:ok={!!ankiStatus?.connected}>
+            <div class="cfg-info">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <strong>
+                  {ankiStatus?.connected
+                    ? `AnkiConnect v${ankiStatus.version ?? 6} Connected`
+                    : "AnkiConnect Not Detected"}
+                </strong>
+                <span class="badge" class:badge-ok={!!ankiStatus?.connected}>
+                  {ankiStatus?.connected ? "Ready" : "Code 2055492159"}
+                </span>
+              </div>
+              <small class="faint">
+                {ankiStatus?.connected
+                  ? "Anki is running locally — ready to create your Animecards deck."
+                  : "Open Anki → Tools → Add-ons → Get Add-ons → enter code 2055492159, then click Refresh."}
+              </small>
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick={refreshWizAnki}>
+              <Icon name="refresh" size={13} /> Refresh
+            </button>
+          </div>
+
+          <div class="qbit-row" class:ok={!!ankiStatus?.ffmpeg.path}>
+            <div class="cfg-info">
+              <strong>
+                {ankiStatus?.ffmpeg.path ? "ffmpeg Ready (Screenshots & Dialogue Audio)" : "Install ffmpeg for Screenshots & Audio Clips"}
+              </strong>
+              <small class="faint">
+                {ankiStatus?.ffmpeg.path
+                  ? `${ankiStatus.ffmpeg.source === "managed" ? "Kyomi Managed" : "Detected"} · ${ankiStatus.ffmpeg.path}`
+                  : "1-click download into Kyomi's app folder so mined cards automatically include scene screenshots & anime dialogue clips."}
+              </small>
+            </div>
+            {#if ankiStatus?.ffmpeg.path}
+              <span class="badge badge-ok">Ready</span>
+            {:else}
+              <button class="btn btn-primary btn-sm" onclick={wizInstallFfmpeg} disabled={ffmpegBusy}>
+                {#if ffmpegBusy}<span class="spinner"></span> Installing…{:else}<Icon name="download" size={14} /> 1-Click Install ffmpeg{/if}
+              </button>
+            {/if}
+          </div>
+
+          {#if ffmpegBusy && ffmpegProg}
+            <div class="dict-status">
+              <span>{ffmpegProg.stage} ({Math.round(ffmpegProg.percent)}%)</span>
+              <div class="neon-progress" style="margin-top: 6px;">
+                <span style:width={`${Math.max(5, ffmpegProg.percent)}%`}></span>
+              </div>
+            </div>
+          {/if}
+
+          <div class="wiz-style-wrap">
+            <span class="wiz-label">Choose Your Default Animecards Style</span>
+            <div class="wiz-style-grid">
+              {#each (["vocab", "sentence"] as StudyCardStyle[]) as st}
+                {@const info = CARD_STYLE_DESCRIPTIONS[st]}
+                <div class="wiz-style-opt" class:active={app.anki.cardStyle === st}>
+                  <button
+                    type="button"
+                    class="wiz-style-btn"
+                    onclick={() => app.setAnki("cardStyle", st)}
+                  >
+                    <strong>
+                      {info.label}
+                      {#if info.badge}<span class="wiz-rec">{info.badge}</span>{/if}
+                    </strong>
+                    <small>{info.summary}</small>
+                  </button>
+                  <button
+                    type="button"
+                    class="wiz-tip-btn"
+                    onclick={() => (ankiTip = ankiTip === st ? null : st)}
+                    aria-label={`Explain ${info.label}`}
+                    title="Explain this card style"
+                  >
+                    <Icon name="help" size={14} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+            {#if ankiTip}
+              {@const tip = CARD_STYLE_DESCRIPTIONS[ankiTip]}
+              <div class="wiz-tip-box">
+                <strong>{tip.label}:</strong> {tip.tooltip}
+              </div>
+            {/if}
+          </div>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <small class="faint">Creates <code>Kyomi Mining</code> deck &amp; <code>Kyomi Anime Card</code> template and turns on mining.</small>
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={wizCreateAnkiTemplate}
+              disabled={!ankiStatus?.connected || ankiBusy}
+            >
+              {#if ankiBusy}<span class="spinner"></span> Creating…{:else}<Icon name="sparkles" size={14} /> 1-Click Set Up Animecards Template{/if}
+            </button>
+          </div>
+        </div>
+
+        <div class="step-foot">
+          <button class="btn btn-ghost" onclick={() => (step = 4)}>
+            <Icon name="arrow-left" size={14} /> Back
+          </button>
+          <div class="foot-right">
+            <button class="btn btn-ghost" onclick={() => (step = 6)}>Skip — I don't use Anki</button>
+            <button class="btn btn-primary" onclick={() => (step = 6)}>
+              Continue <Icon name="chevron-right" size={15} />
+            </button>
+          </div>
+        </div>
+
+      {:else if step === 6}
+        <div class="step-head">
+          <div class="opt-pill-row">
+            <span class="badge badge-accent">Step 6 of 6</span>
             <span class="badge">Ready to Immerse</span>
           </div>
           <h1>AniList Sync &amp; <span class="hl">All Set!</span></h1>
@@ -764,11 +945,15 @@
               <Icon name={qbit?.reachable ? "check" : "download"} size={15} />
               <span>qBittorrent: <strong>{qbit?.reachable ? "Connected" : "Optional"}</strong></span>
             </div>
+            <div class="sum-item" class:ready={app.anki.enabled && !!ankiStatus?.connected}>
+              <Icon name={app.anki.enabled && ankiStatus?.connected ? "check" : "layers"} size={15} />
+              <span>Anki Mining: <strong>{app.anki.enabled ? (ankiStatus?.connected ? "Ready" : "Enabled") : "Optional"}</strong></span>
+            </div>
           </div>
         </div>
 
         <div class="step-foot">
-          <button class="btn btn-ghost" onclick={() => (step = 4)}>
+          <button class="btn btn-ghost" onclick={() => (step = 5)}>
             <Icon name="arrow-left" size={14} /> Back
           </button>
           <button class="btn btn-cta" onclick={finishSetup} id="btn-finish-setup">
@@ -851,7 +1036,7 @@
   }
   .stepper {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
   }
   .step-pill {
@@ -1095,6 +1280,73 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .wiz-style-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .wiz-style-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .wiz-style-opt {
+    display: flex;
+    align-items: stretch;
+    border-radius: var(--r-md);
+    border: 1px solid var(--line);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .wiz-style-opt.active {
+    border-color: var(--neon-violet);
+    background: rgba(167, 139, 250, 0.14);
+  }
+  .wiz-style-btn {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    padding: 9px 11px;
+    cursor: pointer;
+    font-family: inherit;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12.5px;
+  }
+  .wiz-style-btn small { color: var(--text-3); font-size: 11px; line-height: 1.35; }
+  .wiz-rec {
+    margin-left: 5px;
+    font-size: 9.5px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: rgba(52, 211, 153, 0.2);
+    color: #6ee7b7;
+    text-transform: uppercase;
+  }
+  .wiz-tip-btn {
+    width: 32px;
+    border: none;
+    border-left: 1px solid var(--line);
+    background: transparent;
+    color: var(--text-3);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .wiz-tip-btn:hover { color: var(--text); background: rgba(167, 139, 250, 0.14); }
+  .wiz-tip-box {
+    padding: 9px 12px;
+    border-radius: var(--r-md);
+    background: rgba(167, 139, 250, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.32);
+    font-size: 12px;
+    color: var(--text-2);
+    line-height: 1.45;
   }
   @media (max-width: 680px) {
     .stepper {

@@ -30,6 +30,7 @@
   let overview = $state<ImmersionOverview | null>(null);
   let loading = $state(true);
   let customTestPool = $state<ImmersionWordItem[] | null>(null);
+  let miningWordId = $state<number | null>(null);
 
   $effect(() => {
     const param = page.url.searchParams.get("tab");
@@ -79,6 +80,56 @@
   function launchTestWithWords(words: ImmersionWordItem[]) {
     customTestPool = words;
     switchTab("test");
+  }
+
+  async function handleMineWord(word: ImmersionWordItem) {
+    if (miningWordId !== null) return;
+    miningWordId = word.id;
+    try {
+      const ctx = word.contexts[0] ?? null;
+      const res = await api.ankiMineWord({
+        wordId: word.id,
+        expression: word.expression,
+        reading: word.reading,
+        matchedSurface: ctx?.matchedSurface || word.matchedForms[0] || word.expression,
+        furigana: word.furigana,
+        glossaries: word.glossaries,
+        pitches: word.pitches,
+        frequencies: word.frequencies,
+        sentence: ctx?.sentence ?? null,
+        anilistId: ctx?.anilistId ?? null,
+        epKey: ctx?.epKey ?? null,
+        showTitle: ctx?.animeTitle
+          ? ctx.epKey
+            ? `${ctx.animeTitle} · Ep ${ctx.epKey}`
+            : ctx.animeTitle
+          : null,
+        videoPath: ctx?.videoPath ?? null,
+        positionSec: ctx?.positionSec ?? null,
+        subStartSec: ctx?.subStartSec ?? null,
+        subEndSec: ctx?.subEndSec ?? null,
+        audioTrackIdx: ctx?.audioTrackIdx ?? null,
+      });
+
+      if (res.duplicate) {
+        app.toast(`"${word.expression}" is already in your Anki deck "${res.deckName}".`, "info", 4000);
+      } else {
+        const extras: string[] = [];
+        if (res.hasScreenshot) extras.push("screenshot");
+        if (res.hasSentenceAudio) extras.push("dialogue audio");
+        if (res.hasWordAudio) extras.push("word audio");
+        const suffix = extras.length > 0 ? ` (${extras.join(" + ")})` : "";
+        app.toast(`Added "${word.expression}" to Anki${suffix}!`, "info", 4500);
+        if (res.warning) {
+          app.toast(res.warning, "warn", 5500);
+        }
+      }
+      await loadOverview(true);
+    } catch (e) {
+      app.toast(`Anki mining failed: ${e}`, "error", 6500);
+    } finally {
+      miningWordId = null;
+    }
   }
 </script>
 
@@ -134,6 +185,10 @@
       {overview}
       onRefresh={() => loadOverview(true)}
       onTestWords={launchTestWithWords}
+      ankiEnabled={app.anki.enabled}
+      onMineWord={handleMineWord}
+      onOpenRecentMined={() => app.openAnkiRecentMined()}
+      {miningWordId}
     />
   {:else if activeTab === "test" && overview}
     <SelfTestTab
@@ -141,11 +196,19 @@
       customPool={customTestPool}
       onClearCustomPool={() => (customTestPool = null)}
       onRefresh={() => loadOverview(true)}
+      ankiEnabled={app.anki.enabled}
+      onMineWord={handleMineWord}
+      {miningWordId}
     />
   {:else if activeTab === "kana"}
     <KanaPracticeTab />
   {:else if activeTab === "rush"}
-    <KotobaRushTab {overview} />
+    <KotobaRushTab
+      {overview}
+      ankiEnabled={app.anki.enabled}
+      {miningWordId}
+      onMineWord={handleMineWord}
+    />
   {/if}
 </div>
 
