@@ -374,6 +374,7 @@
               <button
                 type="button"
                 class="help-tip-btn"
+                class:open={tooltipOpen === styleKey}
                 aria-label={`Explain ${meta.label}`}
                 title={meta.tooltip}
                 onclick={(e) => {
@@ -381,7 +382,7 @@
                   tooltipOpen = tooltipOpen === styleKey ? null : styleKey;
                 }}
               >
-                <Icon name="help" size={14} />
+                <Icon name="help" size={16} />
               </button>
               {#if tooltipOpen === styleKey}
                 <div class="tip-popover" role="tooltip">
@@ -938,7 +939,7 @@
   .style-card {
     width: 100%;
     text-align: left;
-    padding: 14px 40px 14px 16px;
+    padding: 15px 46px 15px 16px;
     border-radius: 12px;
     border: 1px solid var(--border-strong);
     background: var(--bg);
@@ -968,19 +969,29 @@
   .sc-desc { font-size: 12px; color: var(--text-2); line-height: 1.45; }
   .help-tip-btn {
     position: absolute;
-    top: 12px;
-    right: 10px;
-    width: 24px;
-    height: 24px;
+    top: 50%;
+    right: 12px;
+    transform: translateY(-50%);
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    line-height: 0;
     border-radius: 50%;
-    border: 1px solid var(--border-strong);
-    background: var(--surface-2);
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--text-2);
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+    transition: color 130ms ease, background 130ms ease, border-color 130ms ease;
   }
-  .help-tip-btn:hover { color: var(--text); border-color: var(--neon-violet); }
+  .help-tip-btn:hover,
+  .help-tip-btn.open {
+    color: #e9d5ff;
+    background: rgba(167, 139, 250, 0.16);
+    border-color: rgba(167, 139, 250, 0.45);
+  }
   .tip-popover {
     position: absolute;
     top: calc(100% + 6px);

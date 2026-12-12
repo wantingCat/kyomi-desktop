@@ -655,7 +655,13 @@
     }
   }
 
-  function handleTyping(val: string) {
+  function clearTypedInput(el?: HTMLInputElement | null) {
+    typed = "";
+    if (el) el.value = "";
+    if (inputEl) inputEl.value = "";
+  }
+
+  function handleTyping(val: string, el?: HTMLInputElement | null) {
     if (phase !== "playing" || paused) return;
     typed = val;
     const match = findLockedTile(val);
@@ -664,7 +670,7 @@
       const cw = rect?.width ?? 900;
       const ch = rect?.height ?? 480;
       destroyTile(match.tile, cw, ch - 78);
-      typed = "";
+      clearTypedInput(el);
     }
   }
 
@@ -683,7 +689,7 @@
       if (!match) {
         missedInputs += 1;
         combo = 0;
-        typed = "";
+        clearTypedInput(e.currentTarget as HTMLInputElement);
       }
     }
   }
@@ -1347,7 +1353,7 @@
           type="text"
           class="rush-input"
           value={typed}
-          oninput={(e) => handleTyping((e.currentTarget as HTMLInputElement).value)}
+          oninput={(e) => handleTyping(e.currentTarget.value, e.currentTarget)}
           onkeydown={handleInputKeydown}
           placeholder={source === "vocab"
             ? "Type reading (romaji or Japanese IME) to lock on & zap..."
@@ -1363,7 +1369,7 @@
             type="button"
             class="clear-btn"
             onclick={() => {
-              typed = "";
+              clearTypedInput();
               inputEl?.focus();
             }}
           >

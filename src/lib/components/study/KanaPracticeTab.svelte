@@ -261,6 +261,11 @@
     };
   }
 
+  function clearInput() {
+    typed = "";
+    if (inputEl) inputEl.value = "";
+  }
+
   function advanceToNext() {
     if (revealTimeout) {
       clearTimeout(revealTimeout);
@@ -268,7 +273,7 @@
     }
     revealAnswer = "";
     revealAlt = [];
-    typed = "";
+    clearInput();
 
     const lastId = currentItem?.id;
     const nextIdx = queueIdx + 1;
@@ -300,16 +305,20 @@
     }
   }
 
-  function handleInputChange(rawVal: string) {
+  function handleInputChange(rawVal: string, el?: HTMLInputElement | null) {
     if (phase !== "active" || !currentItem) return;
     if (feedback === "revealed") {
       // Typing during the brief reveal immediately skips to next card
+      if (el) el.value = "";
       advanceToNext();
       return;
     }
     // Strip spaces so Space key never lands inside the romaji buffer
     const cleaned = rawVal.replace(/\s+/g, "").toLowerCase();
     typed = cleaned;
+    if (el && el.value !== cleaned) {
+      el.value = cleaned;
+    }
 
     const status = evaluateKanaInput(cleaned, currentItem.romaji);
     if (status === "empty" || status === "prefix") {
@@ -325,6 +334,7 @@
       feedbackTimeout = setTimeout(() => {
         if (feedback === "correct") feedback = "idle";
       }, 220);
+      if (el) el.value = "";
       advanceToNext();
       return;
     }
@@ -333,7 +343,8 @@
     wrongCount += 1;
     streak = 0;
     recordMiss(currentItem);
-    typed = "";
+    clearInput();
+    if (el) el.value = "";
     feedback = "wrong";
     wrongFlashNonce += 1;
     if (feedbackTimeout) clearTimeout(feedbackTimeout);
@@ -351,7 +362,7 @@
     revealedCount += 1;
     streak = 0;
     recordMiss(currentItem);
-    typed = "";
+    clearInput();
     revealAnswer = currentItem.displayRomaji;
     revealAlt = currentItem.romaji.slice(1);
     feedback = "revealed";
@@ -868,7 +879,7 @@
             class="romaji-input"
             class:is-wrong={feedback === "wrong"}
             value={typed}
-            oninput={(e) => handleInputChange((e.currentTarget as HTMLInputElement).value)}
+            oninput={(e) => handleInputChange(e.currentTarget.value, e.currentTarget)}
             onkeydown={handleInputKeydown}
             placeholder="romaji..."
             autocomplete="off"

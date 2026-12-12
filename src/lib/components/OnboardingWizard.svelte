@@ -1328,7 +1328,9 @@
     text-transform: uppercase;
   }
   .wiz-tip-btn {
-    width: 32px;
+    width: 36px;
+    padding: 0;
+    line-height: 0;
     border: none;
     border-left: 1px solid var(--line);
     background: transparent;
