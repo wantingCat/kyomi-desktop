@@ -94,13 +94,29 @@ if (-not $UseMsysMpv) {
             Write-Host "==> Downloading self-contained static libmpv-2.dll (replaces ~148 MSYS2 FFmpeg DLLs)..."
             New-Item -ItemType Directory -Force -Path $StaticMpvCache | Out-Null
             $ArchivePath = Join-Path $StaticMpvCache 'mpv-dev.7z'
-            Invoke-WebRequest -Uri $StaticMpvUrl -OutFile $ArchivePath -UseBasicParsing
+            $PrevProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try {
+                Invoke-WebRequest -Uri $StaticMpvUrl -OutFile $ArchivePath -UseBasicParsing
+            }
+            finally {
+                $ProgressPreference = $PrevProgress
+            }
             $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
             if ($ActualHash -ne $StaticMpvSha256) {
                 Remove-Item -Force $ArchivePath -ErrorAction SilentlyContinue
                 throw "SHA256 mismatch for static libmpv archive (expected $StaticMpvSha256, got $ActualHash)"
             }
-            & tar -xf $ArchivePath -C $StaticMpvCache libmpv-2.dll
+            # Explicitly use Windows built-in bsdtar (System32\tar.exe) rather than MSYS2 GNU tar on PATH,
+            # because GNU tar rejects Windows drive-letter paths ("C:\...") and cannot extract .7z archives.
+            $WinTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+            if (-not (Test-Path $WinTar)) {
+                throw "Windows bsdtar not found at $WinTar"
+            }
+            & $WinTar -xf $ArchivePath -C $StaticMpvCache libmpv-2.dll
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $StaticMpvDll)) {
+                throw "Failed to extract libmpv-2.dll from $ArchivePath (exit code $LASTEXITCODE)"
+            }
             Remove-Item -Force $ArchivePath -ErrorAction SilentlyContinue
         }
         catch {

@@ -168,34 +168,24 @@ ApplicationWindow {
             onTogglePinRequested: root.pinnedOnTop = !root.pinnedOnTop
 
             property bool renderReady: false
-            property bool pendingPlay: false
-            property bool initialLoadTriggered: false
+            property var pendingFiles: []
 
-            function triggerInitialLoad() {
-                if (initialLoadTriggered)
-                {
-                    return;
-                }
-                initialLoadTriggered = true;
+            onInitialized: {
+                renderReady = true;
+                const queued = pendingFiles;
+                pendingFiles = [];
                 const files = FileOpenHandler.takePendingFiles();
-                if (files.length > 0)
+                if (queued.length > 0)
+                {
+                    player.controller.loadFile(queued);
+                }
+                else if (files.length > 0)
                 {
                     player.controller.loadFile(files);
                 }
                 else
                 {
                     player.controller.loadArgs(Qt.application.arguments);
-                }
-            }
-
-            onCoreInitialized: triggerInitialLoad()
-            onInitialized: {
-                renderReady = true;
-                triggerInitialLoad();
-                if (pendingPlay)
-                {
-                    pendingPlay = false;
-                    player.controller.play();
                 }
             }
             onShutdown: Qt.quit()
@@ -217,14 +207,7 @@ ApplicationWindow {
                     MementoSettings.recentFilesAdd(player.state.path);
                 }
 
-                if (renderReady)
-                {
-                    player.controller.play();
-                }
-                else
-                {
-                    pendingPlay = true;
-                }
+                player.controller.play();
             }
             onAuxiliarySearchRequested: function(text) {
                 MementoSettings.windowSearch = true;
@@ -238,14 +221,28 @@ ApplicationWindow {
             Connections {
                 target: FileOpenHandler
                 function onFilesOpened(files) {
-                    player.controller.loadFile(files);
+                    if (player.renderReady)
+                    {
+                        player.controller.loadFile(files);
+                    }
+                    else
+                    {
+                        player.pendingFiles = files;
+                    }
                 }
             }
 
             DropArea {
                 anchors.fill: parent
                 onDropped: function(event) {
-                    player.controller.loadFile(event.text);
+                    if (player.renderReady)
+                    {
+                        player.controller.loadFile(event.text);
+                    }
+                    else
+                    {
+                        player.pendingFiles = [event.text];
+                    }
                 }
             }
         }

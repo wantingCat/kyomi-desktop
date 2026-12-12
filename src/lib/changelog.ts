@@ -53,6 +53,10 @@ export const CHANGELOG: ChangelogRelease[] = [
       },
       {
         type: "fix",
+        text: "Fixed an issue where Kyomi Player could open episodes with a black screen while audio and subtitles kept playing.",
+      },
+      {
+        type: "fix",
         text: "Fixed the Home Spotlight banner by removing the cut-off vertical title on the left edge, adding a direct Play button for library shows, and improving contrast on the Spotlight badge.",
       },
     ],

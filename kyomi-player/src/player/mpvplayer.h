@@ -120,13 +120,9 @@ public:
 
 signals:
     /**
-     * @brief Emitted as soon as mpv_initialize() succeeds (before D3D11 render
-     * context creation), allowing file demuxing/loading to overlap with GPU setup.
-     */
-    void coreInitialized();
-
-    /**
-     * @brief Emitted when the player finishes initialization (including render context).
+     * @brief Emitted when the player finishes initialization (including the
+     * platform D3D11/Metal/OpenGL render context). Files must not be loaded
+     * before this signal, otherwise vo=libmpv fails with "No render context set".
      */
     void initialized();
 
