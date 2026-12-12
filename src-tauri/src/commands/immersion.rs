@@ -26,6 +26,12 @@ pub struct RecordWordLookupInput {
     pub ep_key: Option<String>,
     pub sentence: Option<String>,
     pub position_sec: Option<f64>,
+    #[serde(default)]
+    pub sub_start_sec: Option<f64>,
+    #[serde(default)]
+    pub sub_end_sec: Option<f64>,
+    #[serde(default)]
+    pub audio_track_idx: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,6 +50,12 @@ pub struct SetWordStatusInput {
     pub ep_key: Option<String>,
     pub sentence: Option<String>,
     pub position_sec: Option<f64>,
+    #[serde(default)]
+    pub sub_start_sec: Option<f64>,
+    #[serde(default)]
+    pub sub_end_sec: Option<f64>,
+    #[serde(default)]
+    pub audio_track_idx: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +80,10 @@ pub struct ImmersionContextItem {
     pub sentence: String,
     pub matched_surface: String,
     pub position_sec: Option<f64>,
+    pub sub_start_sec: Option<f64>,
+    pub sub_end_sec: Option<f64>,
+    pub audio_track_idx: Option<i64>,
+    pub video_path: Option<String>,
     pub created_at: i64,
 }
 
@@ -87,6 +103,12 @@ pub struct ImmersionWordItem {
     pub pitches: Vec<crate::dictionary::PitchAccent>,
     pub frequencies: Vec<String>,
     pub pos_tags: String,
+    pub srs_interval_days: f64,
+    pub srs_reps: i64,
+    pub next_review_at: Option<i64>,
+    pub last_reviewed_at: Option<i64>,
+    pub anki_note_id: Option<i64>,
+    pub anki_mined_at: Option<i64>,
     pub contexts: Vec<ImmersionContextItem>,
 }
 
@@ -143,6 +165,8 @@ pub struct ImmersionOverview {
     pub learning_words_count: i64,
     pub known_words_count: i64,
     pub ignored_words_count: i64,
+    pub due_words_count: i64,
+    pub anki_mined_count: i64,
     pub daily_activity: Vec<ImmersionDayPoint>,
     pub top_anime: Vec<ImmersionAnimeSummary>,
     pub recent_sessions: Vec<ImmersionSessionItem>,
@@ -178,6 +202,9 @@ fn save_word_context_if_present(
     sentence: Option<&str>,
     matched_surface: &str,
     position_sec: Option<f64>,
+    sub_start_sec: Option<f64>,
+    sub_end_sec: Option<f64>,
+    audio_track_idx: Option<i64>,
     now_ts: i64,
 ) {
     let Some(sent_raw) = sentence else { return };
@@ -186,15 +213,30 @@ fn save_word_context_if_present(
         return;
     }
     let _ = conn.execute(
-        "INSERT INTO immersion_contexts (word_id, anilist_id, ep_key, sentence, matched_surface, position_sec, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO immersion_contexts
+            (word_id, anilist_id, ep_key, sentence, matched_surface, position_sec, sub_start_sec, sub_end_sec, audio_track_idx, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(word_id, sentence) DO UPDATE SET
             anilist_id = COALESCE(excluded.anilist_id, immersion_contexts.anilist_id),
             ep_key = COALESCE(excluded.ep_key, immersion_contexts.ep_key),
             matched_surface = CASE WHEN excluded.matched_surface != '' THEN excluded.matched_surface ELSE immersion_contexts.matched_surface END,
             position_sec = COALESCE(excluded.position_sec, immersion_contexts.position_sec),
+            sub_start_sec = COALESCE(excluded.sub_start_sec, immersion_contexts.sub_start_sec),
+            sub_end_sec = COALESCE(excluded.sub_end_sec, immersion_contexts.sub_end_sec),
+            audio_track_idx = COALESCE(excluded.audio_track_idx, immersion_contexts.audio_track_idx),
             created_at = excluded.created_at",
-        params![word_id, anilist_id, ep_key, sent, matched_surface, position_sec, now_ts],
+        params![
+            word_id,
+            anilist_id,
+            ep_key,
+            sent,
+            matched_surface,
+            position_sec,
+            sub_start_sec,
+            sub_end_sec,
+            audio_track_idx,
+            now_ts
+        ],
     );
     let _ = conn.execute(
         "DELETE FROM immersion_contexts
@@ -353,6 +395,9 @@ pub fn record_word_lookup_conn(
         input.sentence.as_deref(),
         &surface,
         input.position_sec,
+        input.sub_start_sec,
+        input.sub_end_sec,
+        input.audio_track_idx,
         now_ts,
     );
 
@@ -461,6 +506,9 @@ pub fn set_word_status_conn(conn: &Connection, input: SetWordStatusInput) -> Cmd
         input.sentence.as_deref(),
         &surface,
         input.position_sec,
+        input.sub_start_sec,
+        input.sub_end_sec,
+        input.audio_track_idx,
         now_ts,
     );
 
@@ -936,12 +984,18 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
         let mut contexts_by_word: HashMap<i64, Vec<ImmersionContextItem>> = HashMap::new();
         if let Ok(mut ctx_stmt) = conn.prepare(
             "SELECT id, word_id, anilist_id, ep_key, anime_title, cover_url, cover_path,
-                    sentence, matched_surface, position_sec, created_at
+                    sentence, matched_surface, position_sec, sub_start_sec, sub_end_sec,
+                    audio_track_idx, video_path, created_at
              FROM (
                  SELECT c.id, c.word_id, c.anilist_id, c.ep_key,
                         COALESCE(m.title_english, m.title_romaji, m.title_native) AS anime_title,
                         m.cover_url, m.cover_path,
-                        c.sentence, c.matched_surface, c.position_sec, c.created_at,
+                        c.sentence, c.matched_surface, c.position_sec,
+                        c.sub_start_sec, c.sub_end_sec, c.audio_track_idx,
+                        (SELECT lf.path FROM local_files lf
+                          WHERE lf.anilist_id = c.anilist_id AND lf.ep_key = c.ep_key
+                          ORDER BY lf.path LIMIT 1) AS video_path,
+                        c.created_at,
                         ROW_NUMBER() OVER (PARTITION BY c.word_id ORDER BY c.created_at DESC) AS rn
                  FROM immersion_contexts c
                  LEFT JOIN media m ON m.anilist_id = c.anilist_id
@@ -950,6 +1004,8 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
              ORDER BY word_id, created_at DESC",
         ) {
             if let Ok(rows) = ctx_stmt.query_map([], |r| {
+                let raw_video: Option<String> = r.get(13)?;
+                let verified_video = raw_video.filter(|p| std::path::Path::new(p).is_file());
                 Ok((
                     r.get::<_, i64>(1)?,
                     ImmersionContextItem {
@@ -962,7 +1018,11 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
                         sentence: r.get(7)?,
                         matched_surface: r.get(8)?,
                         position_sec: r.get(9)?,
-                        created_at: r.get(10)?,
+                        sub_start_sec: r.get(10)?,
+                        sub_end_sec: r.get(11)?,
+                        audio_track_idx: r.get(12)?,
+                        video_path: verified_video,
+                        created_at: r.get(14)?,
                     },
                 ))
             }) {
@@ -978,11 +1038,21 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
         let mut learning_words_count = 0i64;
         let mut known_words_count = 0i64;
         let mut ignored_words_count = 0i64;
+        let mut due_words_count = 0i64;
+        let mut anki_mined_count = 0i64;
+        let now_ts = db::now();
+        let include_anki_in_selftest = db::get_setting(&conn, "pref.study_include_anki_in_selftest")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
 
         if let Ok(mut w_stmt) = conn.prepare(
             "SELECT id, expression, reading, matched_forms, status, lookup_count,
                     first_seen_at, last_seen_at, furigana_json, glossary_json,
-                    pitch_json, freq_json, pos_tags
+                    pitch_json, freq_json, pos_tags,
+                    srs_interval_days, srs_reps, next_review_at, last_reviewed_at,
+                    anki_note_id, anki_mined_at
              FROM immersion_words
              ORDER BY lookup_count DESC, last_seen_at DESC",
         ) {
@@ -1015,10 +1085,19 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
                     pitches: serde_json::from_str(&pitch_json).unwrap_or_default(),
                     frequencies: serde_json::from_str(&freq_json).unwrap_or_default(),
                     pos_tags,
+                    srs_interval_days: r.get(13)?,
+                    srs_reps: r.get(14)?,
+                    next_review_at: r.get(15)?,
+                    last_reviewed_at: r.get(16)?,
+                    anki_note_id: r.get(17)?,
+                    anki_mined_at: r.get(18)?,
                     contexts: Vec::new(),
                 })
             }) {
                 for mut item in rows.flatten() {
+                    if item.anki_note_id.is_some() {
+                        anki_mined_count += 1;
+                    }
                     match item.status.as_str() {
                         "known" => {
                             known_words_count += 1;
@@ -1032,6 +1111,10 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
                             learning_words_count += 1;
                             unique_words_count += 1;
                             total_lookups += item.lookup_count;
+                            let eligible = include_anki_in_selftest || item.anki_note_id.is_none();
+                            if eligible && item.next_review_at.map_or(true, |due| due <= now_ts) {
+                                due_words_count += 1;
+                            }
                         }
                     }
                     if let Some(ctxs) = contexts_by_word.remove(&item.id) {
@@ -1056,6 +1139,8 @@ pub async fn get_immersion_overview(st: St<'_>) -> CmdResult<ImmersionOverview> 
             learning_words_count,
             known_words_count,
             ignored_words_count,
+            due_words_count,
+            anki_mined_count,
             daily_activity,
             top_anime,
             recent_sessions,

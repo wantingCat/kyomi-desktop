@@ -755,6 +755,10 @@ export interface ImmersionContextItem {
   sentence: string;
   matchedSurface: string;
   positionSec: number | null;
+  subStartSec: number | null;
+  subEndSec: number | null;
+  audioTrackIdx: number | null;
+  videoPath: string | null;
   createdAt: number;
 }
 
@@ -772,6 +776,12 @@ export interface ImmersionWordItem {
   pitches: PitchAccent[];
   frequencies: string[];
   posTags: string;
+  srsIntervalDays: number;
+  srsReps: number;
+  nextReviewAt: number | null;
+  lastReviewedAt: number | null;
+  ankiNoteId: number | null;
+  ankiMinedAt: number | null;
   contexts: ImmersionContextItem[];
 }
 
@@ -820,6 +830,8 @@ export interface ImmersionOverview {
   learningWordsCount: number;
   knownWordsCount: number;
   ignoredWordsCount: number;
+  dueWordsCount: number;
+  ankiMinedCount: number;
   dailyActivity: ImmersionDayPoint[];
   topAnime: ImmersionAnimeSummary[];
   recentSessions: ImmersionSessionItem[];
@@ -1043,6 +1055,64 @@ export interface JapaneseAudioResult {
   source: "cache" | "native" | "tts" | string;
 }
 
+export interface WordReviewResult {
+  wordId: number;
+  status: "learning" | "known" | string;
+  srsReps: number;
+  srsIntervalDays: number;
+  nextReviewAt: number | null;
+  lastReviewedAt: number;
+}
+
+export type StudyGameMode = "kana_full" | "kana_blitz" | "rush_kana" | "rush_vocab";
+
+export interface SubmitStudyScoreInput {
+  gameMode: StudyGameMode;
+  presetKey: string;
+  script: string;
+  score: number;
+  accuracyPct: number;
+  totalItems: number;
+  wrongCount: number;
+  durationMs: number;
+  avgMs: number;
+  bestStreak?: number;
+  waveReached?: number;
+}
+
+export interface StudyScoreRow {
+  id: number;
+  gameMode: StudyGameMode | string;
+  presetKey: string;
+  script: string;
+  score: number;
+  accuracyPct: number;
+  totalItems: number;
+  wrongCount: number;
+  durationMs: number;
+  avgMs: number;
+  bestStreak: number;
+  waveReached: number;
+  createdAt: number;
+}
+
+export interface SubmitStudyScoreResult {
+  entry: StudyScoreRow;
+  isNewHighScore: boolean;
+  rank: number;
+  previousBest: number | null;
+  leaderboard: StudyScoreRow[];
+}
+
+export interface StudyPersonalBest {
+  gameMode: StudyGameMode | string;
+  presetKey: string;
+  bestScore: number;
+  bestAccuracyPct: number;
+  bestDurationMs: number;
+  plays: number;
+}
+
 export interface StorageAutoDeleteEvent {
   anilistId: number;
   showTitle: string;
@@ -1096,8 +1166,8 @@ export const api = {
   openFile: (path: string) => invoke<void>("open_file", { path }),
   revealFile: (path: string) => invoke<void>("reveal_file", { path }),
   detectPlayers: () => invoke<DetectedPlayer[]>("detect_players"),
-  playEpisode: (anilistId: number, epKey: string, path: string) =>
-    invoke<void>("play_episode", { anilistId, epKey, path }),
+  playEpisode: (anilistId: number, epKey: string, path: string, startSec?: number | null) =>
+    invoke<void>("play_episode", { anilistId, epKey, path, startSec: startSec ?? null }),
   getUpNext: (limit = 14) => invoke<UpNextItem[]>("get_up_next", { limit }),
   getNewEpisodes: (limit = 14) => invoke<UpNextItem[]>("get_new_episodes", { limit }),
 
@@ -1273,6 +1343,14 @@ export const api = {
   // Study Hub & Pronunciation Audio
   getJapaneseAudio: (text: string, reading?: string | null) =>
     invoke<JapaneseAudioResult>("get_japanese_audio", { text, reading: reading ?? null }),
+  recordWordReview: (wordId: number, rating: "again" | "good" | "known") =>
+    invoke<WordReviewResult>("record_word_review", { wordId, rating }),
+  submitStudyScore: (input: SubmitStudyScoreInput) =>
+    invoke<SubmitStudyScoreResult>("submit_study_score", { input }),
+  getStudyLeaderboard: (gameMode: StudyGameMode, presetKey: string, limit = 10) =>
+    invoke<StudyScoreRow[]>("get_study_leaderboard", { gameMode, presetKey, limit }),
+  getStudyPersonalBests: (gameMode?: StudyGameMode | null) =>
+    invoke<StudyPersonalBest[]>("get_study_personal_bests", { gameMode: gameMode ?? null }),
 
   // Storage Management
   getStorageOverview: () => invoke<StorageOverview>("get_storage_overview"),

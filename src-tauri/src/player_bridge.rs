@@ -249,6 +249,9 @@ pub fn handle_rpc_message(
                 ep_key,
                 sentence,
                 position_sec,
+                sub_start_sec: msg.get("subStartSec").and_then(|v| v.as_f64()).filter(|&v| v >= 0.0),
+                sub_end_sec: msg.get("subEndSec").and_then(|v| v.as_f64()).filter(|&v| v > 0.0),
+                audio_track_idx: msg.get("audioTrackIdx").and_then(|v| v.as_i64()).filter(|&v| v > 0),
             };
 
             match record_word_lookup_conn(conn, input, false) {
@@ -312,6 +315,9 @@ pub fn handle_rpc_message(
                 ep_key,
                 sentence,
                 position_sec,
+                sub_start_sec: msg.get("subStartSec").and_then(|v| v.as_f64()).filter(|&v| v >= 0.0),
+                sub_end_sec: msg.get("subEndSec").and_then(|v| v.as_f64()).filter(|&v| v > 0.0),
+                audio_track_idx: msg.get("audioTrackIdx").and_then(|v| v.as_i64()).filter(|&v| v > 0),
             };
 
             match set_word_status_conn(conn, input) {

@@ -416,6 +416,10 @@ pub fn run() {
             commands::mobile::mobile_sync_state,
             // Study Hub & Japanese Pronunciation Audio
             commands::study::get_japanese_audio,
+            commands::study::record_word_review,
+            commands::study::submit_study_score,
+            commands::study::get_study_leaderboard,
+            commands::study::get_study_personal_bests,
             // Storage Management
             commands::storage::get_storage_overview,
             commands::storage::get_show_storage,
