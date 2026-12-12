@@ -106,6 +106,10 @@ ApplicationWindow {
     Connections {
         target: KyomiBridge
         function onActivateWindowRequested() {
+            if (!player.fileReady)
+            {
+                player.loadingMedia = true;
+            }
             root.visible = true;
             root.showNormal();
             root.raise();
@@ -168,7 +172,24 @@ ApplicationWindow {
             onTogglePinRequested: root.pinnedOnTop = !root.pinnedOnTop
 
             property bool renderReady: false
+            property bool fileReady: false
             property var pendingFiles: []
+            property bool loadingMedia: hasCliMediaArgs()
+
+            loadingOverlayVisible: root.visible && loadingMedia
+
+            function hasCliMediaArgs() {
+                const args = Qt.application.arguments;
+                for (let i = 1; i < args.length; ++i)
+                {
+                    const a = args[i];
+                    if (a && a.length > 0 && !a.startsWith("--"))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
 
             onInitialized: {
                 renderReady = true;
@@ -177,19 +198,39 @@ ApplicationWindow {
                 const files = FileOpenHandler.takePendingFiles();
                 if (queued.length > 0)
                 {
+                    loadingMedia = true;
                     player.controller.loadFile(queued);
                 }
                 else if (files.length > 0)
                 {
+                    loadingMedia = true;
                     player.controller.loadFile(files);
+                }
+                else if (hasCliMediaArgs())
+                {
+                    loadingMedia = true;
+                    player.controller.loadArgs(Qt.application.arguments);
                 }
                 else
                 {
                     player.controller.loadArgs(Qt.application.arguments);
+                    loadingMedia = false;
                 }
             }
             onShutdown: Qt.quit()
+            onFileLoadingStarted: {
+                fileReady = false;
+                loadingMedia = true;
+            }
+            onFileLoadEnded: {
+                if (!fileReady)
+                {
+                    loadingMedia = false;
+                }
+            }
             onFileLoaded: function(w, h) {
+                fileReady = true;
+                loadingMedia = false;
                 if (!root.visible)
                 {
                     root.visible = true;

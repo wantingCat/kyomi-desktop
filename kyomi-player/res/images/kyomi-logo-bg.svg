@@ -1,0 +1,11 @@
+<svg width="216" height="216" viewBox="0 0 216 216" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="216" height="216" rx="50" fill="#293050"/>
+  <rect x="4.39024" y="4.39026" width="207.22" height="207.22" rx="46" fill="url(#kyomiBg)"/>
+  <defs>
+    <radialGradient id="kyomiBg" cx="104.488" cy="108" r="94.9481" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#242631"/>
+      <stop offset="0.77914" stop-color="#10121E"/>
+      <stop offset="1" stop-color="#10121E"/>
+    </radialGradient>
+  </defs>
+</svg>

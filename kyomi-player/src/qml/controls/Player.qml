@@ -8,6 +8,7 @@ MpvPlayer {
 
     property bool showSubtitles: true
     property bool pinnedOnTop: false
+    property bool loadingOverlayVisible: false
     property bool autoSkippedOp: false
     property bool autoSkippedEd: false
 
@@ -1151,6 +1152,48 @@ MpvPlayer {
 
         HoverHandler {
             id: controlsHover
+        }
+    }
+
+    /* Animated Kyomi Primary Logo loading overlay (fades out once video renders) */
+    Rectangle {
+        id: loadingOverlay
+        anchors.fill: parent
+        z: 50
+        color: "#090B12"
+        opacity: root.loadingOverlayVisible ? 1.0 : 0.0
+        visible: opacity > 0.01
+
+        Behavior on opacity {
+            NumberAnimation {
+                duration: 180
+                easing.type: Easing.OutCubic
+            }
+        }
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 16
+
+            KyomiLoadingLogo {
+                anchors.horizontalCenter: parent.horizontalCenter
+                size: 96
+                animating: loadingOverlay.visible && root.loadingOverlayVisible
+            }
+
+            Label {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: {
+                    if (KyomiBridge.showTitle.length > 0 && KyomiBridge.epKey.length > 0)
+                    {
+                        return `${KyomiBridge.showTitle} · Ep ${KyomiBridge.epKey}`;
+                    }
+                    return qsTr("Loading episode…");
+                }
+                color: "#A9B1D6"
+                font.pixelSize: 13
+                font.weight: Font.Medium
+            }
         }
     }
 

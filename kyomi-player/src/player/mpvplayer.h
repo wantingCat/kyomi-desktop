@@ -132,12 +132,22 @@ signals:
     void mpvEvent();
 
     /**
+     * @brief Emitted when mpv begins opening/loading a media file.
+     */
+    void fileLoadingStarted();
+
+    /**
      * @brief Emitted when a new file is loaded.
      *
      * @param width The width of the video content in pixels.
      * @param height The height of the video content in pixels.
      */
     void fileLoaded(int64_t width, int64_t height);
+
+    /**
+     * @brief Emitted when playback or loading of the current file ends.
+     */
+    void fileLoadEnded();
 
     /**
      * @brief Emitted when the mpv instance has shutdown.

@@ -1,0 +1,9 @@
+<svg width="216" height="216" viewBox="0 0 216 216" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M152.633 106.262C154.042 107.006 154.057 109.019 152.66 109.785L86.7113 145.905C85.3843 146.631 83.762 145.678 83.7506 144.165L83.216 72.9192C83.2047 71.4062 84.8125 70.429 86.1503 71.1358L152.633 106.262Z" fill="url(#kyomiPlay)"/>
+  <defs>
+    <linearGradient id="kyomiPlay" x1="100.798" y1="54.4485" x2="151.724" y2="119.917" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AB9CFF"/>
+      <stop offset="1" stop-color="#67A6E4"/>
+    </linearGradient>
+  </defs>
+</svg>

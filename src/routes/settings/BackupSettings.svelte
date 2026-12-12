@@ -15,6 +15,7 @@
   import { relativeTime } from "$lib/format";
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
   import { JA } from "$lib/ja";
 
   let safety = $state<SafetyCopy[]>([]);
@@ -344,7 +345,7 @@
   <h2 class="section-title">About &amp; Diagnostics <Ja text={JA.settings.about} class="ja-sub" /></h2>
   <div class="card settings-card">
     <div class="about-hero">
-      <div class="brand-badge">興味</div>
+      <KyomiLogo size={54} mode="interactive" label="Kyomi Desktop" class="about-logo" />
       <div>
         <h3 style="margin: 0; display: flex; align-items: center; gap: 8px;">
           Kyomi Desktop
@@ -528,19 +529,8 @@
     font-weight: 600;
   }
   .about-hero { display: flex; align-items: center; gap: 16px; }
-  .brand-badge {
-    width: 52px;
-    height: 52px;
-    border-radius: 14px;
-    background: linear-gradient(135deg, var(--neon-violet), var(--neon-pink));
-    color: #fff;
-    font-family: var(--font-jp);
-    font-weight: 900;
-    font-size: 18px;
-    display: grid;
-    place-items: center;
-    flex: none;
-    box-shadow: var(--neon-glow);
+  .about-hero :global(.about-logo) {
+    filter: drop-shadow(0 8px 20px rgba(10, 12, 20, 0.65));
   }
   .log-toggle { display: inline-flex; align-items: center; gap: 4px; margin-top: 14px; font-size: 13px; }
   .log-view {

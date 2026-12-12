@@ -4,6 +4,7 @@
   import { speakJapanese } from "$lib/ja";
   import { hasJapanese, romajiToHiragana, shouldConvertRomaji } from "$lib/romaji";
   import Icon from "$lib/components/Icon.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
 
   let inputEl: HTMLInputElement | undefined = $state();
   let resultsEl: HTMLDivElement | undefined = $state();
@@ -360,7 +361,7 @@
       </div>
     {:else if loading && !result}
       <div class="empty-state">
-        <span class="spinner"></span>
+        <KyomiLogo size={44} mode="loading" />
         <p class="empty-sub">Searching dictionaries…</p>
       </div>
     {:else if result && (result.terms.length > 0 || result.kanji.length > 0)}

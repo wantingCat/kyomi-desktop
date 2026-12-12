@@ -15,6 +15,7 @@
   import { CARD_STYLE_DESCRIPTIONS, type StudyCardStyle } from "$lib/srs";
   import Icon from "./Icon.svelte";
   import Ja from "./Ja.svelte";
+  import KyomiSecondaryLogo from "./KyomiSecondaryLogo.svelte";
   import NewLibraryForm from "./NewLibraryForm.svelte";
 
   let {
@@ -396,10 +397,8 @@
   <div class="wiz-card">
     <div class="wiz-topbar">
       <div class="brand-row">
-        <span class="brand-pill" lang="ja">
-          <span class="br-open">「</span><svg class="br-play" width="12" height="13" viewBox="0 0 14 15" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="kyomi-wiz-play" x1="1" y1="1.5" x2="13" y2="13.5" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#A78BFA"/><stop offset="55%" stop-color="#7AA2F7"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient></defs><path d="M2 2.4C2 1.25 3.26 0.54 4.25 1.15L12.5 6.23C13.43 6.81 13.43 8.19 12.5 8.77L4.25 13.85C3.26 14.46 2 13.75 2 12.6V2.4Z" fill="url(#kyomi-wiz-play)"/></svg><span>興味</span><span class="br-close">」</span>
-        </span>
-        <span class="wiz-eyebrow">Kyomi Setup Guide</span>
+        <KyomiSecondaryLogo height={32} class="wiz-logo" />
+        <span class="wiz-eyebrow">Setup Guide</span>
       </div>
       <button class="btn btn-ghost btn-sm" onclick={finishSetup}>
         {modal ? "Close" : "Skip setup"}
@@ -1007,26 +1006,11 @@
   .brand-row {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
   }
-  .brand-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 6px 11px 6px 9px;
-    border-radius: 10px;
-    background: linear-gradient(135deg, #0d101d 0%, #172038 100%);
-    border: 1px solid rgba(122, 162, 247, 0.32);
-    color: #f8fafc;
-    font-family: var(--font-jp);
-    font-weight: 800;
-    font-size: 15.5px;
-    letter-spacing: 0.04em;
-    line-height: 1;
-    box-shadow: 0 6px 18px -6px rgba(10, 12, 20, 0.85);
+  .brand-row :global(.wiz-logo) {
+    filter: drop-shadow(0 6px 16px rgba(10, 12, 20, 0.72));
   }
-  .brand-pill .br-open { color: #f8fafc; margin-right: 1px; }
-  .brand-pill .br-play { flex: none; margin: 0 4px 0 1px; }
-  .brand-pill .br-close { color: #fb7185; margin-left: 1px; }
   .wiz-eyebrow {
     font-size: 12.5px;
     font-weight: 700;

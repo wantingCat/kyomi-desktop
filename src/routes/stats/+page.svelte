@@ -6,6 +6,7 @@
   import { displayTitle, formatDuration } from "$lib/format";
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
   import { JA, jaStreak, jaDuration } from "$lib/ja";
 
   let overview = $state<ImmersionOverview | null>(null);
@@ -208,7 +209,7 @@
 
   {#if loading && !overview}
     <div class="st-loading">
-      <span class="spinner"></span>
+      <KyomiLogo size={48} mode="loading" />
       <span>Loading immersion analytics…</span>
     </div>
   {:else if overview}

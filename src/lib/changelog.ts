@@ -48,6 +48,10 @@ export const CHANGELOG: ChangelogRelease[] = [
         text: "Added Kotoba Rush, a fast-paced typing defense game for kana and your own anime vocabulary with combo multipliers, escalating waves, and Top-10 highscores.",
       },
       {
+        type: "improvement",
+        text: "Refreshed Kyomi Desktop, Kyomi Player, and the Windows installer with new hand-crafted logos and a smooth animated logo loader.",
+      },
+      {
         type: "fix",
         text: "Fixed Japanese pronunciation buttons across the Study tab and Quick Dictionary so words and kana play clearly even without a Windows Japanese voice pack installed.",
       },

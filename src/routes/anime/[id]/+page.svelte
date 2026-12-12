@@ -43,6 +43,7 @@
   import PersonModal from "$lib/components/PersonModal.svelte";
   import ShowStorageModal from "$lib/components/ShowStorageModal.svelte";
   import Ja from "$lib/components/Ja.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
   import { JA, jaEpisode, jaFormat, jaSeason, jaStatus, japaneseTitle } from "$lib/ja";
 
   const JA_SYNOPSIS = "あらすじ";
@@ -524,7 +525,7 @@
         <Icon name="arrow-left" size={16} /> Back
       </button>
       <div class="loading-banner-pill">
-        <span class="spinner"></span>
+        <KyomiLogo size={24} mode="loading" />
         <span>Loading anime details…</span>
         <Ja text={JA.states.loading} class="ja-sub" />
       </div>

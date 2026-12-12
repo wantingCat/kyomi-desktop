@@ -6,6 +6,7 @@
   import { app } from "$lib/app.svelte";
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
   import VocabBankTab from "$lib/components/study/VocabBankTab.svelte";
   import SelfTestTab from "$lib/components/study/SelfTestTab.svelte";
   import KanaPracticeTab from "$lib/components/study/KanaPracticeTab.svelte";
@@ -177,7 +178,7 @@
 
   {#if loading && !overview && (activeTab === "vocab" || activeTab === "test")}
     <div class="sd-loading">
-      <span class="spinner"></span>
+      <KyomiLogo size={48} mode="loading" />
       <span>Loading your vocabulary bank…</span>
     </div>
   {:else if activeTab === "vocab" && overview}
