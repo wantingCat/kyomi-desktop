@@ -260,23 +260,31 @@ CREATE INDEX IF NOT EXISTS idx_immersion_sessions_day ON immersion_sessions(day_
 CREATE INDEX IF NOT EXISTS idx_immersion_sessions_media ON immersion_sessions(anilist_id);
 
 CREATE TABLE IF NOT EXISTS immersion_words (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    expression      TEXT NOT NULL,
-    reading         TEXT NOT NULL,
-    matched_forms   TEXT NOT NULL DEFAULT '[]',
-    status          TEXT NOT NULL DEFAULT 'learning',
-    lookup_count    INTEGER NOT NULL DEFAULT 1,
-    first_seen_at   INTEGER NOT NULL,
-    last_seen_at    INTEGER NOT NULL,
-    furigana_json   TEXT NOT NULL DEFAULT '[]',
-    glossary_json   TEXT NOT NULL DEFAULT '[]',
-    pitch_json      TEXT NOT NULL DEFAULT '[]',
-    freq_json       TEXT NOT NULL DEFAULT '[]',
-    pos_tags        TEXT NOT NULL DEFAULT '',
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    expression        TEXT NOT NULL,
+    reading           TEXT NOT NULL,
+    matched_forms     TEXT NOT NULL DEFAULT '[]',
+    status            TEXT NOT NULL DEFAULT 'learning',
+    lookup_count      INTEGER NOT NULL DEFAULT 1,
+    first_seen_at     INTEGER NOT NULL,
+    last_seen_at      INTEGER NOT NULL,
+    furigana_json     TEXT NOT NULL DEFAULT '[]',
+    glossary_json     TEXT NOT NULL DEFAULT '[]',
+    pitch_json        TEXT NOT NULL DEFAULT '[]',
+    freq_json         TEXT NOT NULL DEFAULT '[]',
+    pos_tags          TEXT NOT NULL DEFAULT '',
+    srs_interval_days REAL NOT NULL DEFAULT 0,
+    srs_reps          INTEGER NOT NULL DEFAULT 0,
+    next_review_at    INTEGER,
+    last_reviewed_at  INTEGER,
+    anki_note_id      INTEGER,
+    anki_mined_at     INTEGER,
     UNIQUE(expression, reading)
 );
 CREATE INDEX IF NOT EXISTS idx_immersion_words_count ON immersion_words(lookup_count DESC, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_immersion_words_status ON immersion_words(status);
+CREATE INDEX IF NOT EXISTS idx_immersion_words_due ON immersion_words(status, next_review_at);
+CREATE INDEX IF NOT EXISTS idx_immersion_words_anki ON immersion_words(anki_note_id);
 
 CREATE TABLE IF NOT EXISTS immersion_contexts (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -286,6 +294,9 @@ CREATE TABLE IF NOT EXISTS immersion_contexts (
     sentence        TEXT NOT NULL,
     matched_surface TEXT NOT NULL DEFAULT '',
     position_sec    REAL,
+    sub_start_sec   REAL,
+    sub_end_sec     REAL,
+    audio_track_idx INTEGER,
     created_at      INTEGER NOT NULL,
     UNIQUE(word_id, sentence)
 );
@@ -361,6 +372,48 @@ CREATE TABLE IF NOT EXISTS storage_auto_delete_queue (
     queued_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_auto_delete_due ON storage_auto_delete_queue(delete_after);
+
+CREATE TABLE IF NOT EXISTS anki_mined_cards (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          INTEGER NOT NULL DEFAULT 0,
+    word_id             INTEGER REFERENCES immersion_words(id) ON DELETE SET NULL,
+    anki_note_id        INTEGER NOT NULL UNIQUE,
+    deck_name           TEXT NOT NULL,
+    model_name          TEXT NOT NULL,
+    card_style          TEXT NOT NULL DEFAULT 'vocab',
+    expression          TEXT NOT NULL,
+    reading             TEXT NOT NULL DEFAULT '',
+    sentence            TEXT NOT NULL DEFAULT '',
+    meaning             TEXT NOT NULL DEFAULT '',
+    anilist_id          INTEGER,
+    ep_key              TEXT,
+    show_title          TEXT NOT NULL DEFAULT '',
+    screenshot_file     TEXT,
+    sentence_audio_file TEXT,
+    word_audio_file     TEXT,
+    reviewed            INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_anki_mined_session ON anki_mined_cards(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_anki_mined_created ON anki_mined_cards(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS study_scores (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    game_mode    TEXT NOT NULL,
+    preset_key   TEXT NOT NULL,
+    script       TEXT NOT NULL,
+    score        INTEGER NOT NULL,
+    accuracy_pct REAL NOT NULL,
+    total_items  INTEGER NOT NULL,
+    wrong_count  INTEGER NOT NULL,
+    duration_ms  INTEGER NOT NULL,
+    avg_ms       INTEGER NOT NULL,
+    best_streak  INTEGER NOT NULL DEFAULT 0,
+    wave_reached INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_study_scores_board
+    ON study_scores(game_mode, preset_key, score DESC, duration_ms ASC);
 "#;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -533,6 +586,26 @@ pub const DEFAULT_PREFS: &[(&str, &str)] = &[
     ("pref.storage_auto_delete_watched", "0"),
     ("pref.storage_auto_delete_delay", "immediate"),
     ("pref.storage_delete_mode", "trash"),
+    // AnkiConnect Mining preferences
+    ("pref.anki_enabled", "0"),
+    ("pref.anki_url", "http://127.0.0.1:8765"),
+    ("pref.anki_api_key", ""),
+    ("pref.anki_deck", "Kyomi Mining"),
+    ("pref.anki_model", "Kyomi Anime Card"),
+    ("pref.anki_card_style", "vocab"),
+    ("pref.anki_field_map", "{}"),
+    ("pref.anki_tags", "kyomi anime"),
+    ("pref.anki_allow_duplicates", "0"),
+    ("pref.anki_include_screenshot", "1"),
+    ("pref.anki_include_sentence_audio", "1"),
+    ("pref.anki_include_word_audio", "1"),
+    ("pref.anki_audio_pad_ms", "200"),
+    ("pref.anki_screenshot_width", "1280"),
+    ("pref.anki_ffmpeg_path", ""),
+    ("pref.anki_recap_after_session", "1"),
+    // Study Hub preferences
+    ("pref.study_include_anki_in_selftest", "0"),
+    ("pref.study_card_style", "vocab"),
 ];
 
 pub fn seed_default_prefs_if_missing(conn: &Connection) -> Result<()> {
@@ -552,7 +625,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 5; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 6; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -640,6 +713,68 @@ fn migrate(conn: &Connection) -> Result<()> {
              );
              CREATE INDEX IF NOT EXISTS idx_auto_delete_due ON storage_auto_delete_queue(delete_after);
              PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    if version < 6 {
+        for ddl in [
+            "ALTER TABLE immersion_words ADD COLUMN srs_interval_days REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE immersion_words ADD COLUMN srs_reps INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE immersion_words ADD COLUMN next_review_at INTEGER",
+            "ALTER TABLE immersion_words ADD COLUMN last_reviewed_at INTEGER",
+            "ALTER TABLE immersion_words ADD COLUMN anki_note_id INTEGER",
+            "ALTER TABLE immersion_words ADD COLUMN anki_mined_at INTEGER",
+            "ALTER TABLE immersion_contexts ADD COLUMN sub_start_sec REAL",
+            "ALTER TABLE immersion_contexts ADD COLUMN sub_end_sec REAL",
+            "ALTER TABLE immersion_contexts ADD COLUMN audio_track_idx INTEGER",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
+        conn.execute_batch(
+            "BEGIN;
+             CREATE INDEX IF NOT EXISTS idx_immersion_words_due ON immersion_words(status, next_review_at);
+             CREATE INDEX IF NOT EXISTS idx_immersion_words_anki ON immersion_words(anki_note_id);
+             CREATE TABLE IF NOT EXISTS anki_mined_cards (
+                 id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id          INTEGER NOT NULL DEFAULT 0,
+                 word_id             INTEGER REFERENCES immersion_words(id) ON DELETE SET NULL,
+                 anki_note_id        INTEGER NOT NULL UNIQUE,
+                 deck_name           TEXT NOT NULL,
+                 model_name          TEXT NOT NULL,
+                 card_style          TEXT NOT NULL DEFAULT 'vocab',
+                 expression          TEXT NOT NULL,
+                 reading             TEXT NOT NULL DEFAULT '',
+                 sentence            TEXT NOT NULL DEFAULT '',
+                 meaning             TEXT NOT NULL DEFAULT '',
+                 anilist_id          INTEGER,
+                 ep_key              TEXT,
+                 show_title          TEXT NOT NULL DEFAULT '',
+                 screenshot_file     TEXT,
+                 sentence_audio_file TEXT,
+                 word_audio_file     TEXT,
+                 reviewed            INTEGER NOT NULL DEFAULT 0,
+                 created_at          INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_anki_mined_session ON anki_mined_cards(session_id, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_anki_mined_created ON anki_mined_cards(created_at DESC);
+             CREATE TABLE IF NOT EXISTS study_scores (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 game_mode    TEXT NOT NULL,
+                 preset_key   TEXT NOT NULL,
+                 script       TEXT NOT NULL,
+                 score        INTEGER NOT NULL,
+                 accuracy_pct REAL NOT NULL,
+                 total_items  INTEGER NOT NULL,
+                 wrong_count  INTEGER NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 avg_ms       INTEGER NOT NULL,
+                 best_streak  INTEGER NOT NULL DEFAULT 0,
+                 wave_reached INTEGER NOT NULL DEFAULT 1,
+                 created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_study_scores_board
+                 ON study_scores(game_mode, preset_key, score DESC, duration_ms ASC);
+             PRAGMA user_version = 6;
              COMMIT;",
         )?;
     }
@@ -1014,5 +1149,90 @@ mod tests {
         assert_eq!(lib_name, "Anime");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migrates_v5_to_v6_preserving_words_and_creating_study_anki_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate an existing v5 database with pre-v6 immersion_words and immersion_contexts
+        conn.execute_batch(
+            "CREATE TABLE immersion_words (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 expression      TEXT NOT NULL,
+                 reading         TEXT NOT NULL,
+                 matched_forms   TEXT NOT NULL DEFAULT '[]',
+                 status          TEXT NOT NULL DEFAULT 'learning',
+                 lookup_count    INTEGER NOT NULL DEFAULT 1,
+                 first_seen_at   INTEGER NOT NULL,
+                 last_seen_at    INTEGER NOT NULL,
+                 furigana_json   TEXT NOT NULL DEFAULT '[]',
+                 glossary_json   TEXT NOT NULL DEFAULT '[]',
+                 pitch_json      TEXT NOT NULL DEFAULT '[]',
+                 freq_json       TEXT NOT NULL DEFAULT '[]',
+                 pos_tags        TEXT NOT NULL DEFAULT '',
+                 UNIQUE(expression, reading)
+             );
+             CREATE TABLE immersion_contexts (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 word_id         INTEGER NOT NULL REFERENCES immersion_words(id) ON DELETE CASCADE,
+                 anilist_id      INTEGER,
+                 ep_key          TEXT,
+                 sentence        TEXT NOT NULL,
+                 matched_surface TEXT NOT NULL DEFAULT '',
+                 position_sec    REAL,
+                 created_at      INTEGER NOT NULL,
+                 UNIQUE(word_id, sentence)
+             );
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO immersion_words (expression, reading, first_seen_at, last_seen_at)
+             VALUES ('昼寝', 'ひるね', 1000, 1000);
+             INSERT INTO immersion_contexts (word_id, anilist_id, ep_key, sentence, matched_surface, position_sec, created_at)
+             VALUES (1, 154587, '1', '昼寝をしていた。', '昼寝', 42.5, 1000);
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        seed_default_prefs_if_missing(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 6);
+
+        let (interval, reps, anki_id): (f64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT srs_interval_days, srs_reps, anki_note_id FROM immersion_words WHERE expression = '昼寝'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(interval, 0.0);
+        assert_eq!(reps, 0);
+        assert_eq!(anki_id, None);
+
+        let (sub_s, sub_e, aid): (Option<f64>, Option<f64>, Option<i64>) = conn
+            .query_row(
+                "SELECT sub_start_sec, sub_end_sec, audio_track_idx FROM immersion_contexts WHERE word_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((sub_s, sub_e, aid), (None, None, None));
+
+        conn.execute(
+            "INSERT INTO anki_mined_cards (session_id, word_id, anki_note_id, deck_name, model_name, card_style, expression, reading, created_at)
+             VALUES (7, 1, 999111, 'Kyomi Mining', 'Kyomi Anime Card', 'vocab', '昼寝', 'ひるね', 2000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO study_scores (game_mode, preset_key, script, score, accuracy_pct, total_items, wrong_count, duration_ms, avg_ms, best_streak, wave_reached, created_at)
+             VALUES ('kana_full', 'hiragana:basic', 'hiragana', 4250, 97.8, 46, 1, 31200, 678, 28, 1, 2000)",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(get_setting(&conn, "pref.anki_card_style").unwrap(), Some("vocab".into()));
+        assert_eq!(get_setting(&conn, "pref.study_card_style").unwrap(), Some("vocab".into()));
+        assert_eq!(get_setting(&conn, "pref.study_include_anki_in_selftest").unwrap(), Some("0".into()));
     }
 }
