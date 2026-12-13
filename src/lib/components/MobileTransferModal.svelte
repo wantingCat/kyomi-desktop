@@ -1,16 +1,15 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onMount } from "svelte";
   import {
     api,
-    events,
     type EpisodeRow,
     type MediaDetail,
     type MobileStatus,
-    type MobileTransferProgress,
   } from "$lib/api";
   import { app } from "$lib/app.svelte";
   import { epTitle, formatBytes } from "$lib/format";
   import Icon from "./Icon.svelte";
+  import KyomiLogo from "./KyomiLogo.svelte";
 
   let {
     detail,
@@ -28,17 +27,36 @@
   let manualHost = $state("");
   let selectedKeys = $state<Set<string>>(new Set());
   let skipExisting = $state(true);
-  let transferring = $state(false);
-  let dictSyncing = $state(false);
   let stateSyncing = $state(false);
-  let progress = $state<MobileTransferProgress | null>(null);
-  let error = $state<string | null>(null);
-  let statusNote = $state<string | null>(null);
-  let unlisten: (() => void) | null = null;
+  let localError = $state<string | null>(null);
+  let localNote = $state<string | null>(null);
+
+  const transfer = $derived(app.mobileTransfer);
+  const transferActive = $derived(transfer.active);
+  const transferringEpisodes = $derived(transfer.active && transfer.kind === "episodes");
+  const dictSyncing = $derived(transfer.active && transfer.kind === "dictionaries");
+  const isThisShowTransfer = $derived(
+    transfer.kind === "episodes" &&
+      (transfer.anilistId === detail.anilistId || transfer.seriesTitle === title),
+  );
+  const liveProgress = $derived(transfer.progress);
+
+  const statusNote = $derived(localNote ?? (isThisShowTransfer || transfer.kind === "dictionaries" ? transfer.lastNote : null));
+  const error = $derived(localError ?? (isThisShowTransfer || transfer.kind === "dictionaries" ? transfer.lastError : null));
 
   const localEpisodes = $derived(
     detail.episodeList.filter((e) => !e.isSpecial && e.files.length > 0),
   );
+
+  const selectedBytes = $derived.by(() => {
+    let sum = 0;
+    for (const ep of localEpisodes) {
+      if (selectedKeys.has(ep.epKey)) {
+        sum += ep.files[0]?.size ?? 0;
+      }
+    }
+    return sum;
+  });
 
   const remoteEpisodeNames = $derived.by(() => {
     const names = new Set<string>();
@@ -77,9 +95,20 @@
     return dev.baseUrl.replace(/^https?:\/\//, "");
   }
 
+  function formatEta(secs: number | null | undefined): string {
+    if (secs === null || secs === undefined || !Number.isFinite(secs)) return "";
+    if (secs <= 0) return "Almost done";
+    if (secs < 60) return `~${Math.ceil(secs)}s left`;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.round(secs % 60);
+    if (mins < 60) return rem > 0 ? `~${mins}m ${rem}s left` : `~${mins}m left`;
+    const hrs = Math.floor(mins / 60);
+    return `~${hrs}h ${mins % 60}m left`;
+  }
+
   async function discover(hint?: string) {
     discovering = true;
-    error = null;
+    localError = null;
     try {
       const foundList = await api.mobileDiscoverAll(hint?.trim() || null);
       devices = foundList;
@@ -89,7 +118,7 @@
         manualHost = first.baseUrl.replace(/^https?:\/\//, "");
       }
     } catch (e) {
-      error = String(e);
+      localError = String(e);
     } finally {
       discovering = false;
     }
@@ -101,18 +130,16 @@
   }
 
   onMount(async () => {
-    const unwatched = localEpisodes.filter((e) => !e.watchedAt).slice(0, 3);
-    const initial = unwatched.length > 0 ? unwatched : localEpisodes.slice(0, 1);
-    selectedKeys = new Set(initial.map((e) => e.epKey));
-
-    unlisten = await events.onMobileTransferProgress((p) => {
-      progress = p;
-    });
-    await discover();
-  });
-
-  onDestroy(() => {
-    if (unlisten) unlisten();
+    const activeKeys =
+      transfer.active && isThisShowTransfer ? Object.keys(transfer.epStates) : [];
+    if (activeKeys.length > 0) {
+      selectedKeys = new Set(activeKeys);
+    } else {
+      const unwatched = localEpisodes.filter((e) => !e.watchedAt).slice(0, 3);
+      const initial = unwatched.length > 0 ? unwatched : localEpisodes.slice(0, 1);
+      selectedKeys = new Set(initial.map((e) => e.epKey));
+    }
+    await discover(transfer.active && transfer.baseUrl ? transfer.baseUrl : undefined);
   });
 
   function toggleEp(key: string) {
@@ -131,79 +158,64 @@
   }
 
   async function sendEpisodes() {
-    if (!mobile?.baseUrl || selectedKeys.size === 0 || transferring) return;
-    transferring = true;
-    error = null;
-    statusNote = null;
-    try {
-      const items = localEpisodes
-        .filter((e) => selectedKeys.has(e.epKey))
-        .map((e) => ({
-          epKey: e.epKey,
-          videoPath: e.files[0].path,
-          subtitlePath: jaSubtitleFor(e)?.path ?? null,
-        }));
-      const rep = await api.mobileTransferEpisodes({
-        baseUrl: mobile.baseUrl,
-        anilistId: detail.anilistId,
-        seriesTitle: title,
-        items,
-        skipExisting,
-      });
-      const skipPart =
-        rep.skippedFiles > 0
-          ? ` (skipped ${rep.skippedFiles} identical file${rep.skippedFiles === 1 ? "" : "s"} already on device)`
-          : "";
-      statusNote = `Transferred ${rep.uploadedFiles} file${rep.uploadedFiles === 1 ? "" : "s"} to Kyomi Mobile${skipPart}!`;
-      app.toast(statusNote, "info", 6000);
-      mobile = (await api.mobileStatus(mobile.baseUrl)) ?? mobile;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      transferring = false;
+    if (!mobile?.baseUrl || selectedKeys.size === 0 || transferActive) return;
+    localError = null;
+    localNote = null;
+    const baseUrl = mobile.baseUrl;
+    const items = localEpisodes
+      .filter((e) => selectedKeys.has(e.epKey))
+      .map((e) => ({
+        epKey: e.epKey,
+        videoPath: e.files[0].path,
+        subtitlePath: jaSubtitleFor(e)?.path ?? null,
+      }));
+    const rep = await app.startMobileEpisodeTransfer({
+      detail,
+      title,
+      baseUrl,
+      deviceLabel: formatDeviceLabel(mobile),
+      items,
+      skipExisting,
+    });
+    if (rep) {
+      mobile = (await api.mobileStatus(baseUrl).catch(() => null)) ?? mobile;
     }
   }
 
   async function sendDictionaries() {
-    if (!mobile?.baseUrl || dictSyncing) return;
-    dictSyncing = true;
-    error = null;
-    statusNote = null;
-    try {
-      const count = await api.mobileTransferDictionaries(mobile.baseUrl);
-      statusNote = `Synced ${count} Yomitan dictionary archive${count === 1 ? "" : "s"} to Kyomi Mobile!`;
-      app.toast(statusNote, "info", 6000);
-      mobile = (await api.mobileStatus(mobile.baseUrl)) ?? mobile;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      dictSyncing = false;
+    if (!mobile?.baseUrl || transferActive) return;
+    localError = null;
+    localNote = null;
+    const baseUrl = mobile.baseUrl;
+    const count = await app.startMobileDictTransfer(baseUrl, formatDeviceLabel(mobile));
+    if (count !== null) {
+      mobile = (await api.mobileStatus(baseUrl).catch(() => null)) ?? mobile;
     }
   }
 
   async function syncProgressAndWords() {
     if (!mobile?.baseUrl || stateSyncing) return;
     stateSyncing = true;
-    error = null;
-    statusNote = null;
+    localError = null;
+    localNote = null;
     try {
       const rep = await api.mobileSyncState(mobile.baseUrl);
       if (rep.protocolVersion < 2) {
-        statusNote = "Connected device is running Protocol v1 — update Kyomi Mobile for two-way progress & vocabulary sync.";
+        localNote = "Connected device is running Protocol v1 — update Kyomi Mobile for two-way progress & vocabulary sync.";
       } else {
-        statusNote = `Two-way sync complete: progress (↓${rep.pulledProgress} / ↑${rep.pushedProgress}), saved words (↓${rep.pulledWords} / ↑${rep.pushedWords})${rep.linkedAnilist ? " · Linked AniList!" : ""}`;
+        localNote = `Two-way sync complete: progress (↓${rep.pulledProgress} / ↑${rep.pushedProgress}), saved words (↓${rep.pulledWords} / ↑${rep.pushedWords})${rep.linkedAnilist ? " · Linked AniList!" : ""}`;
       }
-      app.toast(statusNote, "info", 5500);
+      app.toast(localNote, "info", 5500);
       mobile = (await api.mobileStatus(mobile.baseUrl)) ?? mobile;
     } catch (e) {
-      error = String(e);
+      localError = String(e);
     } finally {
       stateSyncing = false;
     }
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape" && !transferring && !dictSyncing && !stateSyncing) {
+    if (e.key === "Escape" && !stateSyncing) {
       e.preventDefault();
       e.stopImmediatePropagation();
       onclose();
@@ -213,7 +225,7 @@
 
 <svelte:window onkeydown={onKey} />
 
-<div class="backdrop" role="presentation" onclick={() => !transferring && onclose()}></div>
+<div class="backdrop" role="presentation" onclick={() => onclose()}></div>
 <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="mobile-modal-title">
   <header>
     <div>
@@ -223,7 +235,12 @@
       <h2 id="mobile-modal-title">Send to Kyomi Mobile</h2>
       <p class="faint">{title}</p>
     </div>
-    <button class="btn btn-ghost btn-icon" onclick={onclose} disabled={transferring} aria-label="Close">
+    <button
+      class="btn btn-ghost btn-icon"
+      onclick={onclose}
+      aria-label={transferActive ? "Minimize to background" : "Close"}
+      title={transferActive ? "Minimize (transfer continues in top bar)" : "Close"}
+    >
       <Icon name="x" />
     </button>
   </header>
@@ -251,7 +268,7 @@
             </div>
           {/if}
         </div>
-        <button class="btn btn-sm" onclick={() => discover(manualHost)} disabled={discovering || transferring}>
+        <button class="btn btn-sm" onclick={() => discover(manualHost)} disabled={discovering || transferActive}>
           <Icon name="wifi" size={14} /> {discovering ? "Scanning…" : "Scan LAN"}
         </button>
       </div>
@@ -263,6 +280,7 @@
               type="button"
               class="dev-pill"
               class:active={mobile?.baseUrl === dev.baseUrl}
+              disabled={transferActive}
               onclick={() => selectDevice(dev)}
             >
               <Icon name="smartphone" size={12} />
@@ -284,15 +302,16 @@
           bind:value={manualHost}
           placeholder="Manual device address (e.g. 192.168.1.42:8080)"
           aria-label="Manual mobile IP and port"
+          disabled={transferActive}
         />
-        <button class="btn btn-sm" type="submit" disabled={discovering || !manualHost.trim()}>
+        <button class="btn btn-sm" type="submit" disabled={discovering || transferActive || !manualHost.trim()}>
           Connect
         </button>
         {#if mobile?.reachable}
           <button
             type="button"
             class="btn btn-sm btn-glass"
-            disabled={dictSyncing || transferring || stateSyncing}
+            disabled={transferActive || stateSyncing}
             onclick={sendDictionaries}
             title="Upload your imported desktop Yomitan .zip dictionaries to Kyomi Mobile"
           >
@@ -303,7 +322,7 @@
             <button
               type="button"
               class="btn btn-sm btn-glass"
-              disabled={stateSyncing || transferring || dictSyncing}
+              disabled={stateSyncing || transferActive}
               onclick={syncProgressAndWords}
               title="Two-way sync episode watch progress and saved Yomitan vocabulary"
             >
@@ -315,26 +334,14 @@
       </form>
     </section>
 
-    {#if progress && (transferring || dictSyncing)}
-      <div class="transfer-box">
-        <div class="tf-head">
-          <strong>
-            Uploading {progress.fileIndex}/{progress.totalFiles}: {progress.fileName}
-          </strong>
-          <span>{progress.pct.toFixed(1)}% · {progress.mbps.toFixed(1)} MB/s</span>
-        </div>
-        <div class="neon-progress"><span style:width={`${progress.pct}%`}></span></div>
-      </div>
-    {/if}
-
-    {#if statusNote}
+    {#if statusNote && !transferActive}
       <div class="ok-box">
         <Icon name="check" size={16} />
         <span>{statusNote}</span>
       </div>
     {/if}
 
-    {#if error}
+    {#if error && !transferActive}
       <div class="err-box">
         <Icon name="alert" size={16} />
         <span>{error}</span>
@@ -347,13 +354,18 @@
       </div>
     {:else}
       <div class="ep-head">
-        <strong>Select Episodes ({selectedKeys.size}/{localEpisodes.length})</strong>
+        <strong>
+          Select Episodes ({selectedKeys.size}/{localEpisodes.length})
+          {#if selectedBytes > 0}
+            <span class="faint" style="font-weight: 500;">· {formatBytes(selectedBytes)}</span>
+          {/if}
+        </strong>
         <div class="ep-head-right">
           <label class="skip-toggle">
-            <input type="checkbox" bind:checked={skipExisting} disabled={transferring} />
+            <input type="checkbox" bind:checked={skipExisting} disabled={transferActive} />
             <span>Skip videos already on device</span>
           </label>
-          <button type="button" class="link-btn" onclick={selectAllLocal}>
+          <button type="button" class="link-btn" onclick={selectAllLocal} disabled={transferActive}>
             {selectedKeys.size === localEpisodes.length ? "Deselect all" : "Select all"}
           </button>
         </div>
@@ -365,14 +377,28 @@
           {@const sub = jaSubtitleFor(ep)}
           {@const file = ep.files[0]}
           {@const onDevice = remoteEpisodeNames.has(file.fileName.toLowerCase())}
-          <label class="ep-row" class:checked>
-            <input type="checkbox" {checked} onchange={() => toggleEp(ep.epKey)} disabled={transferring} />
+          {@const epState = isThisShowTransfer ? transfer.epStates[ep.epKey] : undefined}
+          <label
+            class="ep-row"
+            class:checked
+            class:is-uploading={epState?.status === "uploading"}
+            class:is-sent={epState?.status === "done"}
+          >
+            <input type="checkbox" {checked} onchange={() => toggleEp(ep.epKey)} disabled={transferActive} />
             <span class="ep-num">EP {String(ep.number).padStart(2, "0")}</span>
             <div class="ep-info">
               <strong>{epTitle(ep)}</strong>
               <small class="faint">{file.fileName} · {formatBytes(file.size)}</small>
             </div>
-            {#if onDevice}
+            {#if epState?.status === "uploading"}
+              <span class="sub-pill sending">Sending {Math.round(epState.pct)}%</span>
+            {:else if epState?.status === "done"}
+              <span class="sub-pill ok">Sent ✓</span>
+            {:else if epState?.status === "skipped"}
+              <span class="sub-pill ok">Skipped ✓</span>
+            {:else if epState?.status === "queued" && transferActive}
+              <span class="sub-pill faint">Queued</span>
+            {:else if onDevice}
               <span class="sub-pill ok" title="Video is already on this mobile device">On Device ✓</span>
             {/if}
             {#if sub}
@@ -382,22 +408,124 @@
             {:else}
               <span class="sub-pill faint">Video only</span>
             {/if}
+            {#if epState?.status === "uploading"}
+              <span class="ep-row-bar" style:width={`${Math.max(2, epState.pct)}%`}></span>
+            {/if}
           </label>
         {/each}
       </div>
     {/if}
   </div>
 
+  <!-- Sticky live transfer progress dock — always visible above footer regardless of episode scroll -->
+  {#if transferActive && liveProgress}
+    {@const isIndeterminate =
+      liveProgress.stage === "preparing" ||
+      liveProgress.stage === "syncing" ||
+      (liveProgress.stage === "skipped" && liveProgress.batchTotalBytes === 0)}
+    {@const overallPct = Math.min(100, Math.max(0, liveProgress.batchPct || liveProgress.pct || 0))}
+    {@const etaText = formatEta(liveProgress.etaSecs)}
+    <div class="transfer-dock" role="status" aria-live="polite">
+      <div class="tf-top">
+        <div class="tf-title-group">
+          <KyomiLogo size={22} mode="loading" />
+          <div class="tf-titles">
+            <strong class="tf-primary">
+              {#if transfer.cancelling}
+                Cancelling transfer…
+              {:else if liveProgress.stage === "preparing"}
+                {liveProgress.message || "Preparing transfer…"}
+              {:else if liveProgress.stage === "syncing"}
+                {liveProgress.message || "Syncing watch progress & vocabulary…"}
+              {:else if liveProgress.totalFiles > 0}
+                Sending file {liveProgress.fileIndex} of {liveProgress.totalFiles} to {transfer.deviceLabel || "Kyomi Mobile"}
+              {:else}
+                Sending to {transfer.deviceLabel || "Kyomi Mobile"}…
+              {/if}
+            </strong>
+            <span class="tf-sub faint">
+              {#if !isIndeterminate && liveProgress.fileName}
+                {liveProgress.fileName}
+                {#if liveProgress.totalFiles > 1 && liveProgress.totalBytes > 0}
+                  · {Math.round(liveProgress.pct)}% of file
+                {/if}
+              {:else}
+                {transfer.seriesTitle}
+              {/if}
+            </span>
+          </div>
+        </div>
+        <div class="tf-metrics">
+          {#if !isIndeterminate}
+            <strong class="tf-pct">{Math.round(overallPct)}%</strong>
+            <span class="tf-rate faint">
+              {#if liveProgress.batchTotalBytes > 0}
+                {formatBytes(liveProgress.batchBytesSent)} / {formatBytes(liveProgress.batchTotalBytes)}
+              {:else if liveProgress.totalBytes > 0}
+                {formatBytes(liveProgress.bytesSent)} / {formatBytes(liveProgress.totalBytes)}
+              {/if}
+              {#if liveProgress.mbps > 0.05}
+                · {liveProgress.mbps.toFixed(1)} MB/s
+              {/if}
+              {#if etaText}
+                · {etaText}
+              {/if}
+            </span>
+          {:else}
+            <span class="tf-rate faint">Working…</span>
+          {/if}
+        </div>
+      </div>
+
+      <div class="tf-bar-track" class:indeterminate={isIndeterminate}>
+        <span
+          class="tf-bar-fill"
+          style:width={isIndeterminate ? "35%" : `${Math.max(2, overallPct)}%`}
+        ></span>
+      </div>
+
+      {#if !isIndeterminate && liveProgress.totalFiles > 1 && liveProgress.totalBytes > 0}
+        <div class="tf-subbar-row">
+          <span class="tf-subbar-label">Current file</span>
+          <div class="tf-subbar-track">
+            <span class="tf-subbar-fill" style:width={`${Math.max(1, liveProgress.pct)}%`}></span>
+          </div>
+          <span class="tf-subbar-pct">{Math.round(liveProgress.pct)}%</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   <footer>
-    <button class="btn btn-ghost" onclick={onclose} disabled={transferring}>Close</button>
+    {#if transferActive}
+      <button class="btn btn-ghost" onclick={onclose}>
+        Run in Background
+      </button>
+      <button
+        class="btn btn-danger-ghost"
+        onclick={() => app.cancelMobileTransfer()}
+        disabled={transfer.cancelling}
+      >
+        {transfer.cancelling ? "Cancelling…" : "Cancel Transfer"}
+      </button>
+    {:else}
+      <button class="btn btn-ghost" onclick={onclose}>Close</button>
+    {/if}
     <div class="spacer"></div>
     <button
       class="btn btn-cta"
-      disabled={!mobile?.reachable || selectedKeys.size === 0 || transferring || dictSyncing}
+      disabled={!mobile?.reachable || selectedKeys.size === 0 || transferActive}
       onclick={sendEpisodes}
     >
-      {#if transferring}
-        <span class="spinner spinner-xs"></span> Sending to Mobile…
+      {#if transferringEpisodes}
+        <span class="spinner spinner-xs"></span>
+        {#if liveProgress && liveProgress.batchPct > 0}
+          Sending · {Math.round(liveProgress.batchPct)}%
+        {:else}
+          Sending to Mobile…
+        {/if}
+      {:else if dictSyncing}
+        <span class="spinner spinner-xs"></span> Sending Dictionaries…
       {:else}
         <Icon name="send" size={14} /> Send {selectedKeys.size} Episode{selectedKeys.size === 1 ? "" : "s"} to Mobile
       {/if}
@@ -422,6 +550,7 @@
     border: 1px solid var(--glass-hairline);
     border-radius: var(--r-xl);
     box-shadow: var(--sticker-lg), var(--neon-glow);
+    overflow: hidden;
   }
   header {
     display: flex;
@@ -429,10 +558,11 @@
     align-items: flex-start;
     padding: 20px 24px 14px;
     border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
   }
   .eyebrow { margin-bottom: 6px; }
   header h2 { font-size: 20px; }
-  .body { padding: 16px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  .body { padding: 16px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; min-height: 0; flex: 1; }
   .device-card {
     padding: 14px;
     border-radius: var(--r-md);
@@ -470,16 +600,117 @@
   }
   .manual-row { display: flex; gap: 8px; flex-wrap: wrap; }
   .input-sm { flex: 1; min-width: 190px; height: 32px; font-size: 12.5px; }
-  .transfer-box {
-    padding: 12px 14px;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--neon-violet);
+
+  /* Sticky always-visible transfer progress dock */
+  .transfer-dock {
+    flex-shrink: 0;
+    padding: 13px 24px 14px;
+    background: linear-gradient(180deg, rgba(167, 139, 250, 0.08), rgba(17, 20, 34, 0.96));
+    border-top: 1px solid rgba(167, 139, 250, 0.42);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
-  .tf-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .tf-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .tf-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .tf-titles {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+  .tf-primary {
+    font-size: 13px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tf-sub {
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tf-metrics {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+    gap: 1px;
+  }
+  .tf-pct {
+    font-size: 15px;
+    font-weight: 800;
+    color: var(--neon-violet);
+    line-height: 1.1;
+  }
+  .tf-rate {
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .tf-bar-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+  }
+  .tf-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--neon);
+    box-shadow: 0 0 12px rgba(167, 139, 250, 0.65);
+    transition: width 160ms linear;
+  }
+  .tf-bar-track.indeterminate .tf-bar-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    animation: tf-slide 1.25s ease-in-out infinite;
+  }
+  @keyframes tf-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(320%); }
+  }
+  .tf-subbar-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .tf-subbar-label { flex-shrink: 0; }
+  .tf-subbar-track {
+    flex: 1;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .tf-subbar-fill {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--neon-cyan, #2dd4bf);
+    transition: width 140ms linear;
+  }
+  .tf-subbar-pct { width: 32px; text-align: right; flex-shrink: 0; }
+
   .ok-box {
     display: flex;
     align-items: center;
@@ -506,8 +737,10 @@
   .ep-head-right { display: flex; align-items: center; gap: 14px; }
   .skip-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; }
   .link-btn { background: none; border: 0; color: var(--coral); font-weight: 700; cursor: pointer; font-size: 12.5px; }
+  .link-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .ep-list { display: flex; flex-direction: column; gap: 6px; }
   .ep-row {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -516,10 +749,27 @@
     background: var(--surface);
     border: 1px solid transparent;
     cursor: pointer;
+    overflow: hidden;
   }
   .ep-row.checked {
     border-color: rgba(167, 139, 250, 0.5);
     background: rgba(167, 139, 250, 0.08);
+  }
+  .ep-row.is-uploading {
+    border-color: var(--neon-violet);
+    background: rgba(167, 139, 250, 0.14);
+  }
+  .ep-row.is-sent {
+    border-color: rgba(52, 211, 153, 0.42);
+    background: rgba(52, 211, 153, 0.06);
+  }
+  .ep-row-bar {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 3px;
+    background: var(--neon);
+    transition: width 140ms linear;
   }
   .ep-num {
     font-family: var(--font-label);
@@ -537,11 +787,32 @@
     padding: 2px 8px;
     border-radius: var(--r-pill);
     background: var(--surface-2);
+    white-space: nowrap;
   }
   .sub-pill.ok {
     background: rgba(52, 211, 153, 0.16);
     color: var(--ok);
   }
-  footer { display: flex; align-items: center; gap: 10px; padding: 14px 24px; border-top: 1px solid var(--line); }
+  .sub-pill.sending {
+    background: rgba(167, 139, 250, 0.24);
+    color: #e9d5ff;
+    font-variant-numeric: tabular-nums;
+  }
+  footer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 24px;
+    border-top: 1px solid var(--line);
+    flex-shrink: 0;
+  }
+  .btn-danger-ghost {
+    background: transparent;
+    color: var(--danger);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+  }
+  .btn-danger-ghost:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.14);
+  }
   .spacer { flex: 1; }
 </style>

@@ -415,6 +415,7 @@ pub fn run() {
             commands::mobile::mobile_transfer_episodes,
             commands::mobile::mobile_transfer_dictionaries,
             commands::mobile::mobile_sync_state,
+            commands::mobile::mobile_cancel_transfer,
             // Study Hub & Japanese Pronunciation Audio
             commands::study::get_japanese_audio,
             commands::study::record_word_review,

@@ -78,3 +78,9 @@ pub async fn mobile_sync_state(
         .await
         .map_err(err)
 }
+
+#[tauri::command]
+pub fn mobile_cancel_transfer(st: St<'_>) -> CmdResult<()> {
+    mobile_sync::cancel_mobile_transfer(&st);
+    Ok(())
+}

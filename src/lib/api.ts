@@ -646,8 +646,24 @@ export interface MobileTransferProgress {
   bytesSent: number;
   totalBytes: number;
   pct: number;
+  batchBytesSent: number;
+  batchTotalBytes: number;
+  batchPct: number;
   mbps: number;
-  stage: "uploading" | "completed" | "skipped" | "error" | string;
+  etaSecs: number | null;
+  epKey: string | null;
+  deviceName: string | null;
+  kind: "episodes" | "dictionaries" | string;
+  stage:
+    | "preparing"
+    | "uploading"
+    | "completed"
+    | "skipped"
+    | "syncing"
+    | "done"
+    | "cancelled"
+    | "error"
+    | string;
   message: string | null;
 }
 
@@ -1464,6 +1480,7 @@ export const api = {
     invoke<number>("mobile_transfer_dictionaries", { baseUrl }),
   mobileSyncState: (baseUrl: string) =>
     invoke<MobileSyncStateReport>("mobile_sync_state", { baseUrl }),
+  mobileCancelTransfer: () => invoke<void>("mobile_cancel_transfer"),
 
   // Study Hub & Pronunciation Audio
   getJapaneseAudio: (text: string, reading?: string | null) =>

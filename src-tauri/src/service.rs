@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_READ_POOL_CONNS: usize = 6;
 
@@ -86,6 +86,8 @@ pub struct AppState {
     pub window_hidden_to_tray: AtomicBool,
     /// Normalized disk paths currently incomplete (<100%) inside qBittorrent so scanner/watcher never index pre-allocated files early.
     pub incomplete_qbit_paths: Mutex<HashSet<String>>,
+    /// Cancellation flag for an active Kyomi Mobile LAN transfer (episodes or Yomitan dictionaries).
+    pub mobile_transfer_cancel: Arc<AtomicBool>,
     pub discord: crate::discord::DiscordHandle,
     pub watcher: crate::watcher::WatcherHandle,
 }
@@ -113,6 +115,7 @@ impl AppState {
             standby_player: Mutex::new(None),
             window_hidden_to_tray: AtomicBool::new(false),
             incomplete_qbit_paths: Mutex::new(HashSet::new()),
+            mobile_transfer_cancel: Arc::new(AtomicBool::new(false)),
             discord: crate::discord::start_service(),
             watcher,
         }

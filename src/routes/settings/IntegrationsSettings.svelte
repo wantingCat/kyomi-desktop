@@ -8,12 +8,12 @@
     type AnilistImmersionListsResponse,
     type AnilistSyncReport,
     type MobileStatus,
-    type MobileTransferProgress,
   } from "$lib/api";
   import { app } from "$lib/app.svelte";
-  import { relativeTime } from "$lib/format";
+  import { formatBytes, relativeTime } from "$lib/format";
   import Icon from "$lib/components/Icon.svelte";
   import Ja from "$lib/components/Ja.svelte";
+  import KyomiLogo from "$lib/components/KyomiLogo.svelte";
   import { JA } from "$lib/ja";
 
   let anilist = $state<AnilistAccount | null>(app.anilist);
@@ -28,9 +28,9 @@
   let mobileHint = $state("");
   let mobileStatus = $state<MobileStatus | null>(null);
   let mobileChecking = $state(false);
-  let mobileSendingDicts = $state(false);
   let mobileSyncingState = $state(false);
-  let mobileDictProgress = $state<MobileTransferProgress | null>(null);
+  const mobileTransfer = $derived(app.mobileTransfer);
+  const mobileSendingDicts = $derived(mobileTransfer.active && mobileTransfer.kind === "dictionaries");
 
   // Fanart.tv
   let fanartKeyInput = $state(app.fanartApiKey);
@@ -50,7 +50,6 @@
   onMount(() => {
     let disposed = false;
     let unsubAnilist: (() => void) | undefined;
-    let unsubMobile: (() => void) | undefined;
 
     void loadAnilist();
     api
@@ -75,21 +74,10 @@
       })
       .catch(() => {});
 
-    events
-      .onMobileTransferProgress((p) => {
-        if (!disposed) mobileDictProgress = p;
-      })
-      .then((u) => {
-        if (disposed) u();
-        else unsubMobile = u;
-      })
-      .catch(() => {});
-
     return () => {
       disposed = true;
       stopAnilistPoll();
       unsubAnilist?.();
-      unsubMobile?.();
     };
   });
 
@@ -221,19 +209,21 @@
     }
   }
 
+  function formatTransferEta(secs: number | null | undefined): string {
+    if (secs === null || secs === undefined || !Number.isFinite(secs)) return "";
+    if (secs <= 0) return "Almost done";
+    if (secs < 60) return `~${Math.ceil(secs)}s left`;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.round(secs % 60);
+    return rem > 0 ? `~${mins}m ${rem}s left` : `~${mins}m left`;
+  }
+
   async function sendDictsToMobile() {
     const base = mobileStatus?.baseUrl || mobileHint.trim();
-    if (!base || mobileSendingDicts) return;
-    mobileSendingDicts = true;
-    mobileDictProgress = null;
-    try {
-      const sent = await api.mobileTransferDictionaries(base);
+    if (!base || mobileTransfer.active) return;
+    const sent = await app.startMobileDictTransfer(base, mobileStatus?.deviceName || "Kyomi Mobile");
+    if (sent !== null) {
       mobileStatus = await api.mobileStatus(base).catch(() => mobileStatus);
-      app.toast(`Sent ${sent} Yomitan dictionary archive(s) to Kyomi Mobile!`, "info", 5000);
-    } catch (e) {
-      app.toast(`Mobile dictionary sync failed: ${e}`, "error", 7000);
-    } finally {
-      mobileSendingDicts = false;
     }
   }
 
@@ -415,7 +405,7 @@
         <button
           class="btn btn-sm"
           onclick={sendDictsToMobile}
-          disabled={mobileSendingDicts || (!mobileStatus?.reachable && !mobileHint.trim())}
+          disabled={mobileTransfer.active || (!mobileStatus?.reachable && !mobileHint.trim())}
           id="btn-mobile-send-dicts"
         >
           {#if mobileSendingDicts}<span class="spinner"></span> Sending…{:else}<Icon name="upload" size={14} /> Send Yomitan Dicts{/if}
@@ -442,14 +432,53 @@
       </div>
     {/if}
 
-    {#if mobileSendingDicts && mobileDictProgress}
-      <div class="ok-note" style="flex-direction: column; align-items: stretch;">
-        <div style="display: flex; justify-content: space-between; font-size: 12.5px;">
-          <span>Uploading <strong>{mobileDictProgress.fileName}</strong> ({mobileDictProgress.fileIndex}/{mobileDictProgress.totalFiles})</span>
-          <span>{Math.round(mobileDictProgress.pct)}% · {mobileDictProgress.mbps.toFixed(1)} MB/s</span>
+    {#if mobileTransfer.active && mobileTransfer.progress}
+      {@const mp = mobileTransfer.progress}
+      {@const indet = mp.stage === "preparing" || mp.stage === "syncing"}
+      {@const pct = Math.min(100, Math.max(0, mp.batchPct || mp.pct || 0))}
+      {@const eta = formatTransferEta(mp.etaSecs)}
+      <div class="mobile-prog-card" role="status" aria-live="polite">
+        <div class="mp-head">
+          <div class="mp-left">
+            <KyomiLogo size={22} mode="loading" />
+            <div class="mp-titles">
+              <strong>
+                {#if mobileTransfer.cancelling}
+                  Cancelling transfer…
+                {:else if indet}
+                  {mp.message || "Preparing transfer…"}
+                {:else}
+                  Sending {mobileTransfer.seriesTitle} ({mp.fileIndex}/{mp.totalFiles})
+                {/if}
+              </strong>
+              <small class="faint">
+                {mp.fileName || mobileTransfer.deviceLabel}
+                {#if !indet && mp.batchTotalBytes > 0}
+                  · {formatBytes(mp.batchBytesSent)} / {formatBytes(mp.batchTotalBytes)}
+                {/if}
+              </small>
+            </div>
+          </div>
+          <div class="mp-right">
+            {#if !indet}
+              <strong>{Math.round(pct)}%</strong>
+              <small class="faint">
+                {#if mp.mbps > 0.05}{mp.mbps.toFixed(1)} MB/s{/if}
+                {#if eta} · {eta}{/if}
+              </small>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={() => app.cancelMobileTransfer()}
+              disabled={mobileTransfer.cancelling}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
-        <div class="progress neon-progress" style="height: 4px; margin-top: 6px;">
-          <span style:width={`${Math.round(mobileDictProgress.pct)}%`}></span>
+        <div class="mp-track" class:indet>
+          <span class="mp-fill" style:width={indet ? "35%" : `${Math.max(2, pct)}%`}></span>
         </div>
       </div>
     {/if}
@@ -630,5 +659,83 @@
   .switch.on span {
     transform: translateX(22px);
     background: #fff;
+  }
+  .mobile-prog-card {
+    margin-top: 14px;
+    padding: 13px 15px;
+    border-radius: var(--r-md);
+    background: linear-gradient(180deg, rgba(167, 139, 250, 0.08), var(--surface-2));
+    border: 1px solid rgba(167, 139, 250, 0.42);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .mp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .mp-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .mp-titles {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 2px;
+  }
+  .mp-titles strong {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mp-titles small {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mp-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .mp-right strong {
+    font-size: 14px;
+    color: var(--neon-violet);
+  }
+  .mp-track {
+    position: relative;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+  }
+  .mp-fill {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--neon);
+    box-shadow: 0 0 12px rgba(167, 139, 250, 0.6);
+    transition: width 160ms linear;
+  }
+  .mp-track.indet .mp-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    animation: mp-slide 1.25s ease-in-out infinite;
+  }
+  @keyframes mp-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(320%); }
   }
 </style>

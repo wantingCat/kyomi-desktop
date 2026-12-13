@@ -7,6 +7,9 @@ import {
   type Library,
   type MediaCard,
   type MediaDetail,
+  type MobileEpisodeTransferItem,
+  type MobileTransferProgress,
+  type MobileTransferReport,
   type PlaybackEvent,
   type QbitDownloadLive,
   type ScanProgress,
@@ -49,6 +52,41 @@ export interface StudyPrefs {
   includeAnkiInSelfTest: boolean;
   cardStyle: "vocab" | "sentence";
 }
+
+export interface MobileEpisodeTransferStatus {
+  status: "queued" | "uploading" | "done" | "skipped";
+  pct: number;
+}
+
+export interface MobileTransferState {
+  active: boolean;
+  cancelling: boolean;
+  kind: "episodes" | "dictionaries" | null;
+  anilistId: number | null;
+  seriesTitle: string;
+  baseUrl: string;
+  deviceLabel: string;
+  progress: MobileTransferProgress | null;
+  epStates: Record<string, MobileEpisodeTransferStatus>;
+  lastNote: string | null;
+  lastError: string | null;
+  savedModalTarget: MobileModalTarget | null;
+}
+
+const EMPTY_MOBILE_TRANSFER: MobileTransferState = {
+  active: false,
+  cancelling: false,
+  kind: null,
+  anilistId: null,
+  seriesTitle: "",
+  baseUrl: "",
+  deviceLabel: "",
+  progress: null,
+  epStates: {},
+  lastNote: null,
+  lastError: null,
+  savedModalTarget: null,
+};
 
 export interface AnkiPrefs {
   enabled: boolean;
@@ -285,6 +323,7 @@ class AppStore {
   nowPlaying = $state<PlaybackEvent | null>(null);
   downloadTarget = $state<DownloadModalTarget | null>(null);
   mobileTarget = $state<MobileModalTarget | null>(null);
+  mobileTransfer = $state<MobileTransferState>({ ...EMPTY_MOBILE_TRANSFER });
   ankiRecapTarget = $state<AnkiRecapModalTarget | null>(null);
   toasts = $state<Toast[]>([]);
   alerts = $state<AppAlert[]>([]);
@@ -398,6 +437,35 @@ class AppStore {
         this.toast(`Connected to AniList as ${acct.userName ?? "user"}!`, "info", 6000);
       }
       this.scheduleRefresh();
+    });
+
+    await events.onMobileTransferProgress((p) => {
+      const cur = this.mobileTransfer;
+      const nextEpStates = { ...cur.epStates };
+      if (p.epKey) {
+        const isSub = /\.(srt|ass|ssa|vtt|sub|sup)$/i.test(p.fileName);
+        if (p.stage === "skipped") {
+          nextEpStates[p.epKey] = { status: "skipped", pct: 100 };
+        } else if (p.stage === "uploading") {
+          const prev = nextEpStates[p.epKey];
+          if (!isSub || prev?.status !== "done") {
+            nextEpStates[p.epKey] = { status: "uploading", pct: p.pct };
+          }
+        } else if (p.stage === "completed") {
+          nextEpStates[p.epKey] = { status: "done", pct: 100 };
+        }
+      }
+      const terminal = p.stage === "done" || p.stage === "cancelled" || p.stage === "error";
+      this.mobileTransfer = {
+        ...cur,
+        active: terminal ? false : true,
+        cancelling: terminal ? false : cur.cancelling,
+        kind: p.kind === "dictionaries" ? "dictionaries" : cur.kind ?? "episodes",
+        seriesTitle: p.seriesName || cur.seriesTitle,
+        deviceLabel: p.deviceName || cur.deviceLabel,
+        progress: p,
+        epStates: nextEpStates,
+      };
     });
     api
       .getAnilistAccount()
@@ -715,6 +783,178 @@ class AppStore {
 
   closeMobileModal() {
     this.mobileTarget = null;
+  }
+
+  reopenActiveMobileModal() {
+    if (this.mobileTransfer.savedModalTarget) {
+      this.mobileTarget = this.mobileTransfer.savedModalTarget;
+    }
+  }
+
+  async startMobileEpisodeTransfer(opts: {
+    detail: MediaDetail;
+    title: string;
+    baseUrl: string;
+    deviceLabel: string;
+    items: MobileEpisodeTransferItem[];
+    skipExisting: boolean;
+  }): Promise<MobileTransferReport | null> {
+    if (this.mobileTransfer.active) return null;
+    const epStates: Record<string, MobileEpisodeTransferStatus> = {};
+    for (const item of opts.items) {
+      epStates[item.epKey] = { status: "queued", pct: 0 };
+    }
+    const modalTarget: MobileModalTarget = {
+      anilistId: opts.detail.anilistId,
+      title: opts.title,
+      detail: opts.detail,
+    };
+    this.mobileTransfer = {
+      active: true,
+      cancelling: false,
+      kind: "episodes",
+      anilistId: opts.detail.anilistId,
+      seriesTitle: opts.title,
+      baseUrl: opts.baseUrl,
+      deviceLabel: opts.deviceLabel,
+      progress: {
+        fileName: "Connecting to device…",
+        seriesName: opts.title,
+        fileIndex: 0,
+        totalFiles: opts.items.length,
+        bytesSent: 0,
+        totalBytes: 0,
+        pct: 0,
+        batchBytesSent: 0,
+        batchTotalBytes: 0,
+        batchPct: 0,
+        mbps: 0,
+        etaSecs: null,
+        epKey: null,
+        deviceName: opts.deviceLabel,
+        kind: "episodes",
+        stage: "preparing",
+        message: "Checking device & preparing episodes…",
+      },
+      epStates,
+      lastNote: null,
+      lastError: null,
+      savedModalTarget: modalTarget,
+    };
+    try {
+      const rep = await api.mobileTransferEpisodes({
+        baseUrl: opts.baseUrl,
+        anilistId: opts.detail.anilistId,
+        seriesTitle: opts.title,
+        items: opts.items,
+        skipExisting: opts.skipExisting,
+      });
+      const skipPart =
+        rep.skippedFiles > 0
+          ? ` (skipped ${rep.skippedFiles} identical file${rep.skippedFiles === 1 ? "" : "s"} already on device)`
+          : "";
+      const note = `Transferred ${rep.uploadedFiles} file${rep.uploadedFiles === 1 ? "" : "s"} to ${opts.deviceLabel || "Kyomi Mobile"}${skipPart}!`;
+      this.mobileTransfer = {
+        ...this.mobileTransfer,
+        active: false,
+        cancelling: false,
+        lastNote: note,
+        lastError: null,
+      };
+      this.toast(note, "info", 6000);
+      return rep;
+    } catch (e) {
+      const msg = String(e);
+      const cancelled = /cancel/i.test(msg);
+      this.mobileTransfer = {
+        ...this.mobileTransfer,
+        active: false,
+        cancelling: false,
+        lastNote: cancelled ? "Transfer cancelled." : null,
+        lastError: cancelled ? null : msg,
+      };
+      if (cancelled) {
+        this.toast("Mobile transfer cancelled.", "info", 4000);
+      } else {
+        this.toast(`Mobile transfer failed: ${msg}`, "error", 7000);
+      }
+      return null;
+    }
+  }
+
+  async startMobileDictTransfer(baseUrl: string, deviceLabel = "Kyomi Mobile"): Promise<number | null> {
+    if (this.mobileTransfer.active) return null;
+    this.mobileTransfer = {
+      active: true,
+      cancelling: false,
+      kind: "dictionaries",
+      anilistId: null,
+      seriesTitle: "Yomitan Dictionaries",
+      baseUrl,
+      deviceLabel,
+      progress: {
+        fileName: "Preparing dictionaries…",
+        seriesName: "Yomitan Dictionaries",
+        fileIndex: 0,
+        totalFiles: 0,
+        bytesSent: 0,
+        totalBytes: 0,
+        pct: 0,
+        batchBytesSent: 0,
+        batchTotalBytes: 0,
+        batchPct: 0,
+        mbps: 0,
+        etaSecs: null,
+        epKey: null,
+        deviceName: deviceLabel,
+        kind: "dictionaries",
+        stage: "preparing",
+        message: "Preparing Yomitan dictionaries…",
+      },
+      epStates: {},
+      lastNote: null,
+      lastError: null,
+      savedModalTarget: null,
+    };
+    try {
+      const count = await api.mobileTransferDictionaries(baseUrl);
+      const note = `Synced ${count} Yomitan dictionary archive${count === 1 ? "" : "s"} to ${deviceLabel || "Kyomi Mobile"}!`;
+      this.mobileTransfer = {
+        ...this.mobileTransfer,
+        active: false,
+        cancelling: false,
+        lastNote: note,
+        lastError: null,
+      };
+      this.toast(note, "info", 5500);
+      return count;
+    } catch (e) {
+      const msg = String(e);
+      const cancelled = /cancel/i.test(msg);
+      this.mobileTransfer = {
+        ...this.mobileTransfer,
+        active: false,
+        cancelling: false,
+        lastNote: cancelled ? "Dictionary sync cancelled." : null,
+        lastError: cancelled ? null : msg,
+      };
+      if (cancelled) {
+        this.toast("Mobile dictionary sync cancelled.", "info", 4000);
+      } else {
+        this.toast(`Mobile dictionary sync failed: ${msg}`, "error", 7000);
+      }
+      return null;
+    }
+  }
+
+  async cancelMobileTransfer() {
+    if (!this.mobileTransfer.active || this.mobileTransfer.cancelling) return;
+    this.mobileTransfer = { ...this.mobileTransfer, cancelling: true };
+    try {
+      await api.mobileCancelTransfer();
+    } catch {
+      // Ignore if transfer already ended
+    }
   }
 
   openAnkiRecapSession(ev: AnkiSessionRecapEvent) {

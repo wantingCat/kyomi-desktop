@@ -512,6 +512,39 @@
       {/if}
     </div>
 
+    {#if app.mobileTransfer.active}
+      {@const mt = app.mobileTransfer}
+      {@const mtProg = mt.progress}
+      {@const mtPct = mtProg ? Math.round(mtProg.batchPct || mtProg.pct || 0) : 0}
+      {@const mtIndet = !mtProg || mtProg.stage === "preparing" || mtProg.stage === "syncing"}
+      <button
+        type="button"
+        class="chip-pill mobile"
+        onclick={() => {
+          if (mt.savedModalTarget) {
+            app.reopenActiveMobileModal();
+          } else {
+            void goto("/settings?tab=integrations");
+          }
+        }}
+        title={mtProg
+          ? `Sending ${mt.seriesTitle} to ${mt.deviceLabel || "Kyomi Mobile"} · ${mtPct}%${mtProg.mbps > 0.05 ? ` (${mtProg.mbps.toFixed(1)} MB/s)` : ""} — Click to view`
+          : "Sending to Kyomi Mobile…"}
+      >
+        <Icon name="smartphone" size={13} />
+        <span class="chip-num">
+          {#if mtIndet}
+            Sending…
+          {:else}
+            {mtPct}%{#if mtProg && mtProg.mbps > 0.05} · {mtProg.mbps.toFixed(1)} MB/s{/if}
+          {/if}
+        </span>
+        <span class="chip-prog-bar" aria-hidden="true">
+          <span style:width={`${mtIndet ? 35 : Math.max(4, mtPct)}%`} class:indeterminate={mtIndet}></span>
+        </span>
+      </button>
+    {/if}
+
     {#if activeQbit && !playing}
       <a
         class="chip-pill qbit"
@@ -957,6 +990,39 @@
   .chip-num { font-variant-numeric: tabular-nums; color: var(--text); }
   .chip-pill.playing { border-color: rgba(244, 114, 182, 0.4); color: var(--neon-pink); }
   .chip-pill.qbit { border-color: rgba(167, 139, 250, 0.4); color: var(--neon-violet); }
+  .chip-pill.mobile {
+    position: relative;
+    overflow: hidden;
+    border-color: rgba(45, 212, 191, 0.45);
+    color: #5eead4;
+    cursor: pointer;
+    padding-bottom: 2px;
+  }
+  .chip-pill.mobile:hover {
+    background: rgba(45, 212, 191, 0.12);
+    border-color: rgba(45, 212, 191, 0.72);
+  }
+  .chip-prog-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2.5px;
+    background: rgba(255, 255, 255, 0.1);
+  }
+  .chip-prog-bar > span {
+    display: block;
+    height: 100%;
+    background: var(--neon);
+    transition: width 160ms linear;
+  }
+  .chip-prog-bar > span.indeterminate {
+    animation: chip-prog-slide 1.2s ease-in-out infinite;
+  }
+  @keyframes chip-prog-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(300%); }
+  }
   .chip-pill.scan { padding: 0 10px 0 7px; }
   .chip-pill.scan.done { padding: 0 11px; color: var(--ok); }
   .ok-dot { display: grid; place-items: center; color: var(--ok); }
