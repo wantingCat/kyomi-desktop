@@ -45,7 +45,7 @@
   const error = $derived(localError ?? (isThisShowTransfer || transfer.kind === "dictionaries" ? transfer.lastError : null));
 
   const localEpisodes = $derived(
-    detail.episodeList.filter((e) => !e.isSpecial && e.files.length > 0),
+    detail.episodeList.filter((e) => (!e.isSpecial || e.epKey.includes(".")) && e.files.length > 0),
   );
 
   const selectedBytes = $derived.by(() => {
@@ -385,7 +385,7 @@
             class:is-sent={epState?.status === "done"}
           >
             <input type="checkbox" {checked} onchange={() => toggleEp(ep.epKey)} disabled={transferActive} />
-            <span class="ep-num">EP {String(ep.number).padStart(2, "0")}</span>
+            <span class="ep-num">EP {ep.epKey.padStart(2, "0")}</span>
             <div class="ep-info">
               <strong>{epTitle(ep)}</strong>
               <small class="faint">{file.fileName} · {formatBytes(file.size)}</small>

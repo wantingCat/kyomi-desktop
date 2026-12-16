@@ -636,7 +636,7 @@ Item {
                     title: qsTr("Playback Speed")
 
                     Repeater {
-                        model: [0.75, 0.85, 1.0, 1.15, 1.25, 1.5, 2.0]
+                        model: [0.75, 0.85, 0.9, 1.0, 1.15, 1.25, 1.5, 2.0]
                         delegate: MenuItem {
                             required property real modelData
                             text: `${modelData.toFixed(modelData === 1.0 || modelData === 1.5 || modelData === 2.0 ? 1 : 2)}x`

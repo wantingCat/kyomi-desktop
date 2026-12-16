@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS watch_state (
     anilist_id  INTEGER NOT NULL,
     ep_key      TEXT NOT NULL,
     watched_at  INTEGER NOT NULL,
+    watched_at_ms INTEGER,
     PRIMARY KEY (anilist_id, ep_key)
 );
 
@@ -136,6 +137,7 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     position    REAL NOT NULL,
     duration    REAL NOT NULL,
     updated_at  INTEGER NOT NULL,
+    updated_at_ms INTEGER,
     PRIMARY KEY (anilist_id, ep_key)
 );
 
@@ -625,7 +627,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 6; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 7; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -777,6 +779,37 @@ fn migrate(conn: &Connection) -> Result<()> {
              PRAGMA user_version = 6;
              COMMIT;",
         )?;
+    }
+    if version < 7 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE watch_progress ADD COLUMN updated_at_ms INTEGER;
+             ALTER TABLE watch_state ADD COLUMN watched_at_ms INTEGER;",
+        )?;
+        // Only repair old automatic integer matches. History can belong to the
+        // regular episode, so never move or delete it based on the filename.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, path, ep_key FROM local_files
+                 WHERE parsed LIKE '%\"episode_fraction\":true%'
+                   AND ep_key IS NOT NULL AND ep_key NOT GLOB '*[^0-9]*'",
+            )?;
+            let candidates = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, path, key) in candidates {
+                let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) else { continue };
+                let parsed = crate::parser::parse_filename(name);
+                if let (Some(n), Some(d @ 1..=9)) = (parsed.episode, parsed.fraction_digit) {
+                    if n.to_string() == key {
+                        tx.execute("UPDATE local_files SET ep_key = ?2 WHERE id = ?1",
+                            params![id, format!("{n}.{d}")])?;
+                    }
+                }
+            }
+        }
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -1188,6 +1221,10 @@ mod tests {
              VALUES ('昼寝', 'ひるね', 1000, 1000);
              INSERT INTO immersion_contexts (word_id, anilist_id, ep_key, sentence, matched_surface, position_sec, created_at)
              VALUES (1, 154587, '1', '昼寝をしていた。', '昼寝', 42.5, 1000);
+             CREATE TABLE local_files(id INTEGER, path TEXT, ep_key TEXT, parsed TEXT);
+             INSERT INTO local_files VALUES(1, 'Series - 12.5.mkv', '12', '{\"episode_fraction\":true}');
+             CREATE TABLE watch_progress (updated_at INTEGER);
+             CREATE TABLE watch_state (watched_at INTEGER);
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1196,7 +1233,9 @@ mod tests {
         seed_default_prefs_if_missing(&conn).unwrap();
 
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
+        let key: String = conn.query_row("SELECT ep_key FROM local_files WHERE id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(key, "12.5");
 
         let (interval, reps, anki_id): (f64, i64, Option<i64>) = conn
             .query_row(

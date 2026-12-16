@@ -1,4 +1,9 @@
 <script lang="ts">
+  import AnimeSidebar from "./AnimeSidebar.svelte";
+  import AnimeExtras from "./AnimeExtras.svelte";
+  import AnimeCredits from "./AnimeCredits.svelte";
+  import SeasonTabs from "./SeasonTabs.svelte";
+  import AniListTracker from "./AniListTracker.svelte";
   import { untrack } from "svelte";
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
@@ -8,7 +13,6 @@
     img,
     type DeleteScope,
     type EpisodeRow,
-    type ExtraFile,
     type LinkedSubtitle,
     type MediaDetail,
   } from "$lib/api";
@@ -23,9 +27,6 @@
     formatDate,
     formatLabel,
     formatSpeed,
-    franchiseLabel,
-    relationLabel,
-    seasonJa,
     seasonLabel,
     statusLabel,
     untilTime,
@@ -325,20 +326,13 @@
   const logo = $derived(d && !logoFailed ? img(d.logoPath, d.logoUrl) : null);
   const description = $derived(cleanDescription(d?.description));
   const lowConfidence = $derived(d?.groups.some((g) => !g.manual && (g.confidence ?? 1) < 0.8) ?? false);
-  const effectiveWatched = $derived(Math.max(watched, d?.anilistProgress ?? 0));
+  const effectiveWatched = $derived(
+    d?.anilistStatus === "REPEATING" ? (d.anilistProgress ?? 0) : Math.max(watched, d?.anilistProgress ?? 0),
+  );
   const pct = $derived(totalEps ? Math.round((effectiveWatched / totalEps) * 100) : 0);
   const seasons = $derived(app.groupSeasons && d && d.franchise.length > 1 ? d.franchise : []);
   const inTabs = $derived(new Set(seasons.map((s) => s.anilistId)));
   const relations = $derived(d?.relations.filter((r) => !inTabs.has(r.relatedId)) ?? []);
-
-  const ANILIST_STATUSES = [
-    { key: "CURRENT", label: "Watching" },
-    { key: "PLANNING", label: "Planning" },
-    { key: "COMPLETED", label: "Completed" },
-    { key: "PAUSED", label: "Paused" },
-    { key: "DROPPED", label: "Dropped" },
-    { key: "REPEATING", label: "Rewatching" },
-  ] as const;
 
   let anilistSaving = $state(false);
 
@@ -454,12 +448,6 @@
     expanded = s;
   }
 
-  async function playExtra(ex: ExtraFile) {
-    if (!d) return;
-    if (app.isLaunching(d.anilistId, `extra:${ex.id}`)) return;
-    await app.play(d.anilistId, `extra:${ex.id}`, ex.path);
-  }
-
   async function retimeSub(sub: LinkedSubtitle) {
     if (!d || retimingSubId !== null) return;
     retimingSubId = sub.id;
@@ -493,17 +481,6 @@
     if (ms === null || ms === undefined) return "";
     const s = (ms / 1000).toFixed(1);
     return ms >= 0 ? `+${s}s` : `${s}s`;
-  }
-
-  function extraBadge(kind: ExtraFile["kind"]) {
-    switch (kind) {
-      case "opening": return "OP";
-      case "ending": return "ED";
-      case "trailer": return "Trailer";
-      case "pv": return "PV";
-      case "bonus": return "Bonus";
-      default: return "Extra";
-    }
   }
 </script>
 
@@ -800,128 +777,11 @@
               </div>
             </div>
 
-            <div class="anilist-tracker card" id="detail-anilist-tracker">
-              <div class="tracker-head">
-                <span class="tracker-brand">
-                  <Icon name="user" size={13} />
-                  AniList Tracker
-                  {#if anilistSaving}<span class="spinner spinner-xs"></span>{/if}
-                </span>
-                {#if !app.anilist?.connected}
-                  <button
-                    class="tracker-signin-link"
-                    onclick={() => {
-                      try { localStorage.setItem("kyomi.settings.category", "integrations"); } catch {}
-                      goto("/settings");
-                    }}
-                  >
-                    Connect AniList in Settings to sync →
-                  </button>
-                {/if}
-              </div>
-
-              <div class="tracker-controls">
-                <div class="status-pills" role="group" aria-label="AniList status">
-                  {#each ANILIST_STATUSES as st (st.key)}
-                    <button
-                      class="status-pill"
-                      class:active={d.anilistStatus === st.key}
-                      disabled={anilistSaving}
-                      onclick={() => updateAnilist({ status: st.key })}
-                      id={`al-status-${st.key.toLowerCase()}`}
-                    >
-                      {st.label}
-                    </button>
-                  {/each}
-                </div>
-
-                <div class="tracker-right">
-                  <div class="prog-stepper" aria-label="Episode progress">
-                    <button
-                      class="step-btn"
-                      disabled={anilistSaving || effectiveWatched <= 0}
-                      onclick={() => updateAnilist({ progress: Math.max(0, effectiveWatched - 1) })}
-                      title="Decrease watched episodes by 1"
-                      id="al-prog-dec"
-                    >
-                      −
-                    </button>
-                    <span class="prog-readout">
-                      <strong>{effectiveWatched}</strong><span>/{totalEps || "?"}</span> eps
-                    </span>
-                    <button
-                      class="step-btn plus"
-                      disabled={anilistSaving || (totalEps > 0 && effectiveWatched >= totalEps)}
-                      onclick={() => updateAnilist({ progress: effectiveWatched + 1 })}
-                      title={`Mark episode ${effectiveWatched + 1} as watched`}
-                      id="al-prog-inc"
-                    >
-                      +1 Ep
-                    </button>
-                  </div>
-
-                  <label class="score-picker" title="Your AniList score">
-                    <Icon name="star" size={13} fill />
-                    <select
-                      value={d.anilistScore ? String(Math.round(d.anilistScore)) : ""}
-                      disabled={anilistSaving}
-                      onchange={(ev) => {
-                        const val = (ev.currentTarget as HTMLSelectElement).value;
-                        if (val) updateAnilist({ score: Number(val) });
-                      }}
-                      id="al-score-select"
-                    >
-                      <option value="">Score —</option>
-                      <option value="10">10 · Masterpiece</option>
-                      <option value="9">9 · Great</option>
-                      <option value="8">8 · Very Good</option>
-                      <option value="7">7 · Good</option>
-                      <option value="6">6 · Fine</option>
-                      <option value="5">5 · Average</option>
-                      <option value="4">4 · Bad</option>
-                      <option value="3">3 · Very Bad</option>
-                      <option value="2">2 · Horrible</option>
-                      <option value="1">1 · Appalling</option>
-                    </select>
-                  </label>
-                </div>
-              </div>
-            </div>
+            <AniListTracker {d} {anilistSaving} {effectiveWatched} {totalEps} {updateAnilist} />
           </div>
         </header>
 
-        {#if seasons.length > 1}
-          <nav class="seasons" aria-label="Seasons">
-            {#each seasons as s, i (s.anilistId)}
-              {@const t = s.episodes ?? (s.format === "MOVIE" ? 1 : null)}
-              {@const done = t !== null && t > 0 && s.watchedCount >= t}
-              {@const current = s.anilistId === d.anilistId}
-              <a
-                class="season"
-                class:active={current}
-                class:done
-                href={`/anime/${s.anilistId}`}
-                data-sveltekit-replacestate
-                data-sveltekit-noscroll
-                aria-current={current ? "page" : undefined}
-                title={displayTitle(s)}
-                style:--i={i}
-                id={`season-tab-${s.anilistId}`}
-              >
-                <span class="s-label"><Ja text={seasonJa(s, seasons)} class="s-ja" />{franchiseLabel(s, seasons[0])}</span>
-                <span class="s-meta">{[formatLabel(s.format), s.seasonYear].filter(Boolean).join(" · ")}</span>
-                <span class="s-progress">
-                  {#if done}
-                    <Icon name="check" size={11} stroke={3} /> Watched
-                  {:else}
-                    {s.watchedCount}/{t ?? "?"} watched
-                  {/if}
-                </span>
-                <span class="s-bar"><span style:width={`${t ? Math.min(100, (s.watchedCount / t) * 100) : 0}%`}></span></span>
-              </a>
-            {/each}
-          </nav>
-        {/if}
+        <SeasonTabs {d} {seasons} />
 
         {#if lowConfidence}
           <div class="notice">
@@ -1041,7 +901,7 @@
 
                     <div class="ep-body">
                       <span class="ep-label">
-                        <span class="tn-label">{e.isSpecial ? "SP" : "EP"} {String(e.number).padStart(2, "0")}</span>
+                        <span class="tn-label">{e.isSpecial ? "SP" : "EP"} {e.epKey.includes(".") ? e.epKey : String(e.number).padStart(2, "0")}</span>
                         {#if !e.isSpecial}<Ja text={jaEpisode(e.number)} class="ep-label-ja" />{/if}
                       </span>
                       <div class="ep-title-row">
@@ -1244,228 +1104,12 @@
               </section>
             {/if}
 
-            {#if d.extras && d.extras.length > 0}
-              <section class="block">
-                <h2 class="section-title">
-                  Extras &amp; Bonus <span class="count">{d.extras.length}</span>
-                </h2>
-                <p class="hint faint">Openings, endings, trailers, and promotional material.</p>
-                <div class="extras-grid">
-                  {#each d.extras as ex (ex.id)}
-                    {@const isLaunchingEx = app.isLaunching(d.anilistId, `extra:${ex.id}`)}
-                    {@const isPlayingEx = app.isPlaying(d.anilistId, `extra:${ex.id}`)}
-                    <div class="extra-card" id={`extra-${ex.id}`}>
-                      <div class="extra-thumb">
-                        <span class="extra-kind-badge" class:badge-accent={ex.kind === "opening" || ex.kind === "ending"} class:badge-ok={ex.kind === "trailer" || ex.kind === "pv"}>
-                          {extraBadge(ex.kind)}
-                        </span>
-                        <button class="extra-play-btn" onclick={() => playExtra(ex)} disabled={isLaunchingEx} title={`Play ${ex.title}`}>
-                          {#if isLaunchingEx}
-                            <span class="spinner spinner-xs"></span>
-                          {:else if isPlayingEx}
-                            <span class="eq-bars"><span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span></span>
-                          {:else}
-                            <Icon name="play" size={16} fill />
-                          {/if}
-                        </button>
-                      </div>
-                      <div class="extra-body">
-                        <div class="extra-title-row">
-                          <h4 class="extra-title" title={ex.title}>{ex.title}</h4>
-                        </div>
-                        <p class="extra-filename faint" title={ex.fileName}>{ex.fileName}</p>
-                        <div class="extra-meta">
-                          <span class="file-chip" title={ex.path}>
-                            <Icon name="file" size={11} /> {formatBytes(ex.size)}
-                          </span>
-                          <button class="btn btn-ghost btn-sm extra-reveal" onclick={() => api.revealFile(ex.path)} title="Show in folder">
-                            <Icon name="folder" size={12} /> Show
-                          </button>
-                          <button
-                            class="btn btn-ghost btn-sm btn-icon extra-reveal ep-del-btn"
-                            onclick={() =>
-                              (storageModal = {
-                                scope: { kind: "files", fileIds: [ex.id] },
-                                label: ex.title,
-                              })}
-                            title="Delete extra file from disk"
-                            aria-label="Delete extra file from disk"
-                          >
-                            <Icon name="trash" size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              </section>
-            {/if}
+            <AnimeExtras {d} bind:storageModal />
 
-            {#if d.otherFiles.length > 0}
-              <section class="block">
-                <h2 class="section-title">Other files <span class="count">{d.otherFiles.length}</span></h2>
-                <p class="hint faint">These files were found but couldn't be matched to a specific episode.</p>
-                <ul class="other-files">
-                  {#each d.otherFiles as f (f.id)}
-                    <li>
-                      <Icon name="file" size={14} />
-                      <span title={f.path}>{f.fileName}</span>
-                      <button class="btn btn-ghost btn-sm" onclick={() => api.openFile(f.path)}>Open</button>
-                      <button class="btn btn-ghost btn-sm" onclick={() => api.revealFile(f.path)}>Show in folder</button>
-                      <button
-                        class="btn btn-ghost btn-sm btn-icon ep-del-btn"
-                        onclick={() =>
-                          (storageModal = {
-                            scope: { kind: "files", fileIds: [f.id] },
-                            label: f.fileName,
-                          })}
-                        title="Delete file from disk"
-                        aria-label="Delete file from disk"
-                      >
-                        <Icon name="trash" size={13} />
-                      </button>
-                    </li>
-                  {/each}
-                </ul>
-              </section>
-            {/if}
-
-            {#if d.characters && d.characters.length > 0}
-              {@const shownChars = showAllChars ? d.characters : d.characters.slice(0, 8)}
-              <section class="block" id="detail-characters">
-                <h2 class="section-title">
-                  Characters &amp; Voice Cast <Ja text={JA.rows.characters} class="ja-sub" /> <span class="count">{d.characters.length}</span>
-                </h2>
-                <div class="chars-grid">
-                  {#each shownChars as ch (ch.characterId + "-" + (ch.vaId ?? 0))}
-                    <div class="char-card">
-                      <div class="char-side">
-                        <div class="char-avatar">
-                          {#if ch.imageUrl}<img src={ch.imageUrl} alt={ch.nameFull} loading="lazy" />{/if}
-                        </div>
-                        <div class="char-text">
-                          <strong title={ch.nameFull}>{ch.nameFull}</strong>
-                          {#if ch.role}<span class="char-role">{ch.role.charAt(0) + ch.role.slice(1).toLowerCase()}</span>{/if}
-                        </div>
-                      </div>
-
-                      {#if ch.vaId && ch.vaNameFull}
-                        <button
-                          class="va-side"
-                          onclick={() => (selectedPerson = { id: ch.vaId!, name: ch.vaNameFull! })}
-                          title={`View other anime with ${ch.vaNameFull}`}
-                        >
-                          <div class="va-text">
-                            <strong title={ch.vaNameFull}>{ch.vaNameFull}</strong>
-                            {#if ch.vaNameNative}<span class="char-role jp">{ch.vaNameNative}</span>{:else}<span class="char-role">Japanese VA</span>{/if}
-                          </div>
-                          <div class="char-avatar va-avatar">
-                            {#if ch.vaImageUrl}<img src={ch.vaImageUrl} alt={ch.vaNameFull} loading="lazy" />{/if}
-                          </div>
-                        </button>
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-                {#if d.characters.length > 8}
-                  <button class="more" onclick={() => (showAllChars = !showAllChars)}>
-                    {showAllChars ? "Show fewer characters" : `Show all ${d.characters.length} characters`}
-                  </button>
-                {/if}
-              </section>
-            {/if}
-
-            {#if d.staff && d.staff.length > 0}
-              <section class="block" id="detail-staff">
-                <h2 class="section-title">
-                  Staff <Ja text={JA.rows.staff} class="ja-sub" /> <span class="count">{d.staff.length}</span>
-                </h2>
-                <div class="staff-grid">
-                  {#each d.staff as st, idx (st.staffId + "-" + idx)}
-                    <button
-                      class="staff-card"
-                      onclick={() => (selectedPerson = { id: st.staffId, name: st.nameFull })}
-                      title={`View other anime by ${st.nameFull}`}
-                    >
-                      <div class="char-avatar">
-                        {#if st.imageUrl}<img src={st.imageUrl} alt={st.nameFull} loading="lazy" />{/if}
-                      </div>
-                      <div class="char-text">
-                        <strong title={st.nameFull}>{st.nameFull}</strong>
-                        <span class="char-role" title={st.role ?? ""}>{st.role ?? "Staff"}</span>
-                      </div>
-                    </button>
-                  {/each}
-                </div>
-              </section>
-            {/if}
+            <AnimeCredits {d} bind:selectedPerson bind:showAllChars />
           </div>
 
-          <aside class="side-col">
-            {#if relations.length > 0}
-              <section class="card side-card">
-                <h2 class="side-title">Related <Ja text={JA.rows.related} class="ja-sub" /></h2>
-                <div class="relations">
-                  {#each relations as r (r.relatedId)}
-                    {@const rc = img(r.coverPath, r.coverUrl)}
-                    <a class="relation" class:not-owned={r.ownedCount === 0} href={`/anime/${r.relatedId}`}>
-                      <div class="r-cover">{#if rc}<img src={rc} alt="" loading="lazy" />{/if}</div>
-                      <div class="r-info">
-                        <span class="r-type">{relationLabel(r.relationType)}</span>
-                        <strong>{r.title}</strong>
-                        <span class="faint">{[formatLabel(r.format), r.seasonYear].filter(Boolean).join(" · ")}</span>
-                      </div>
-                      {#if r.ownedCount > 0}
-                        <span class="badge badge-ok">Owned</span>
-                      {:else}
-                        <span class="badge" title="View details in Kyomi">View</span>
-                      {/if}
-                    </a>
-                  {/each}
-                </div>
-              </section>
-            {/if}
-
-            <section class="card side-card">
-              <h2 class="side-title">Details</h2>
-              <dl>
-                {#if d.titleEnglish}<dt>English</dt><dd>{d.titleEnglish}</dd>{/if}
-                {#if d.titleRomaji}<dt>Romaji</dt><dd>{d.titleRomaji}</dd>{/if}
-                {#if d.titleNative}<dt>Native</dt><dd class="jp">{d.titleNative}</dd>{/if}
-                {#if d.synonyms.length}<dt>Also known as</dt><dd>{d.synonyms.slice(0, 5).join(" · ")}</dd>{/if}
-                {#if d.startDate}
-                  <dt>Aired</dt>
-                  <dd>{formatDate(d.startDate)}{#if d.endDate && d.endDate !== d.startDate} → {formatDate(d.endDate)}{/if}</dd>
-                {/if}
-                {#if d.studios.length}<dt>Studio</dt><dd>{d.studios.join(", ")}</dd>{/if}
-                {#if d.episodes}<dt>Episodes</dt><dd>{d.episodes}</dd>{/if}
-              </dl>
-              {#if d.genres.length}
-                <div class="tags">{#each d.genres as g (g)}<span class="chip static">{g}</span>{/each}</div>
-              {/if}
-              {#if d.tags.length}
-                <div class="tags small">{#each d.tags.slice(0, 12) as t (t)}<span class="badge">{t}</span>{/each}</div>
-              {/if}
-            </section>
-
-            <section class="card side-card">
-              <h2 class="side-title">Files</h2>
-              {#each d.groups as g (g.id)}
-                <div class="group">
-                  <Icon name="folder" size={14} />
-                  <span title={g.folderPath ?? g.displayName}>{g.displayName}</span>
-                  {#if g.manual}<span class="badge badge-ok">Manual</span>
-                  {:else if g.confidence !== null}<span class="badge" class:badge-warn={g.confidence < 0.8}>{Math.round(g.confidence * 100)}%</span>{/if}
-                </div>
-              {:else}
-                <p class="faint" style="font-size: 13px; margin: 0;">No local folder yet. Click <strong>Download</strong> above to fetch via qBittorrent.</p>
-              {/each}
-              <p class="src faint">
-                AniList #{d.anilistId}{#if d.idMal} · MAL #{d.idMal}{/if}
-                {#if d.episodesSource} · episodes via {d.episodesSource.replace("anizip", "ani.zip").replace("+", " + ")}{/if}
-              </p>
-            </section>
-          </aside>
+          <AnimeSidebar {d} {relations} />
         </div>
       </div>
     </div>
@@ -1967,86 +1611,6 @@
     background: var(--border);
   }
 
-  .seasons {
-    display: flex;
-    gap: 12px;
-    margin-top: 30px;
-    padding: 6px 6px 12px 4px;
-    overflow-x: auto;
-    scroll-snap-type: x proximity;
-  }
-  .season {
-    position: relative;
-    flex: 0 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 150px;
-    max-width: 250px;
-    padding: 10px 14px 14px;
-    border-radius: var(--r-md);
-    border: none;
-    background: var(--surface);
-    color: var(--text);
-    scroll-snap-align: start;
-    overflow: hidden;
-    box-shadow: var(--shadow-sm);
-    transition: transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
-  }
-  .season:hover {
-    transform: translateY(-2px);
-    background: var(--surface-2);
-  }
-  .season.active {
-    background: color-mix(in srgb, var(--neon-violet) 16%, var(--surface));
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--neon-violet) 45%, transparent),
-      var(--neon-glow);
-    color: var(--text);
-  }
-  .s-label :global(.s-ja) {
-    margin-right: 6px;
-    font-size: 13px;
-    color: var(--text-2);
-  }
-  .s-label {
-    font-family: var(--font-display);
-    font-size: 15.5px;
-    font-weight: 600;
-    line-height: 1.25;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .s-meta, .s-progress {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-3);
-    white-space: nowrap;
-  }
-  .s-progress {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 2px;
-  }
-  .season.done .s-progress { color: var(--ok); }
-  .season.active .s-meta, .season.active .s-progress { color: var(--text-2); }
-  .s-bar {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 3px;
-    background: rgba(255, 255, 255, 0.1);
-  }
-  .s-bar span {
-    display: block;
-    height: 100%;
-    background: var(--neon);
-    transition: width 600ms var(--ease);
-  }
-  .season.done .s-bar span { background: var(--ok); }
 
   .notice {
     display: flex;
@@ -2400,139 +1964,6 @@
     color: #0b0b0f;
   }
 
-  .other-files {
-    list-style: none;
-    padding: 0;
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .other-files li {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-radius: var(--r-md);
-    background: var(--surface);
-    color: var(--text-3);
-  }
-  .other-files li span {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-2);
-    font-size: 13px;
-  }
-
-  .extras-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-    gap: 12px;
-    margin-top: 12px;
-  }
-  .extra-card {
-    display: flex;
-    gap: 12px;
-    padding: 12px;
-    border-radius: var(--r-md);
-    background: var(--surface);
-    box-shadow: var(--shadow-sm);
-    transition: transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
-  }
-  .extra-card:hover {
-    transform: translateY(-2px);
-    box-shadow: var(--sticker);
-  }
-  .extra-thumb {
-    position: relative;
-    width: 64px;
-    height: 64px;
-    flex-shrink: 0;
-    border-radius: var(--r-sm);
-    background: var(--surface-2);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-  }
-  .extra-kind-badge {
-    position: absolute;
-    top: 4px;
-    left: 4px;
-    padding: 1px 5px;
-    font-size: 10px;
-    font-family: var(--font-display);
-    font-weight: 700;
-    border-radius: var(--r-pill);
-    background: var(--surface-3);
-    color: var(--text);
-  }
-  .extra-kind-badge.badge-accent { background: var(--neon-violet); color: #fff; }
-  .extra-kind-badge.badge-ok { background: var(--mint); color: var(--on-primary); }
-  .extra-play-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: none;
-    background: var(--primary);
-    color: var(--on-primary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    box-shadow: var(--shadow-sm);
-    transition: transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
-    margin-top: 12px;
-  }
-  .extra-play-btn:hover {
-    transform: scale(1.1);
-    box-shadow: var(--neon-glow);
-  }
-  .extra-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-  }
-  .extra-title-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .extra-title {
-    font-family: var(--font-display);
-    font-size: 14px;
-    font-weight: 600;
-    margin: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: var(--text);
-  }
-  .extra-filename {
-    font-size: 11.5px;
-    margin: 2px 0 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: var(--text-3);
-  }
-  .extra-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 6px;
-  }
-  .extra-reveal {
-    padding: 2px 6px;
-    font-size: 11px;
-    height: 22px;
-  }
   .ep-del-btn {
     color: var(--text-3);
     opacity: 0.72;
@@ -2550,124 +1981,6 @@
     color: #34d399;
   }
 
-  .side-col {
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-  }
-  .side-card {
-    padding: 18px;
-    border: none;
-  }
-  .side-title {
-    font-size: 17px;
-    font-weight: 600;
-    margin-bottom: 14px;
-  }
-  .relations {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .relation {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 7px;
-    border: none;
-    border-radius: var(--r-md);
-    background: transparent;
-    text-align: left;
-    cursor: pointer;
-    transition: background var(--t-fast) var(--ease);
-  }
-  .relation:hover { background: var(--surface-2); }
-  .relation.not-owned .r-cover { filter: grayscale(0.8) brightness(0.6); }
-  .relation.not-owned strong { color: var(--text-2); }
-  .r-cover {
-    width: 42px;
-    height: 60px;
-    flex: none;
-    border-radius: 7px;
-    overflow: hidden;
-    background: var(--surface-3);
-  }
-  .r-cover img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-  .r-info {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .r-type {
-    font-family: var(--font-display);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--neon-violet);
-  }
-  .r-info strong {
-    font-size: 13px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .r-info .faint { font-size: 12px; }
-  dl {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 8px 14px;
-    margin: 0;
-    font-size: 13px;
-  }
-  dt { color: var(--text-3); }
-  dd {
-    margin: 0;
-    color: var(--text-2);
-    word-break: break-word;
-  }
-  .tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 16px;
-  }
-  .tags.small { margin-top: 10px; }
-  .tags .badge {
-    text-transform: none;
-    letter-spacing: 0;
-    font-weight: 500;
-  }
-  .chip.static {
-    cursor: default;
-    height: 26px;
-  }
-  .group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 0;
-    color: var(--text-3);
-    font-size: 13px;
-  }
-  .group span:not(.badge) {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-2);
-  }
-  .src {
-    margin-top: 10px;
-    font-size: 11.5px;
-  }
   .custom-track-badge {
     padding: 1px 6px;
     border-radius: 99px;
@@ -2680,151 +1993,6 @@
     margin-left: 2px;
   }
 
-  .anilist-tracker {
-    margin-top: 14px;
-    padding: 12px 14px;
-    border-radius: var(--r-md);
-    border: none;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .tracker-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .tracker-brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--font-display);
-    font-size: 12px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-2);
-  }
-  .tracker-signin-link {
-    background: transparent;
-    border: 0;
-    padding: 0;
-    color: var(--coral);
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-  }
-  .tracker-signin-link:hover { text-decoration: underline; }
-  .tracker-controls {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .status-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .status-pill {
-    height: 30px;
-    padding: 0 11px;
-    border-radius: 8px;
-    border: 1.5px solid var(--border-strong);
-    background: var(--bg-elev);
-    color: var(--text-2);
-    font-family: var(--font-display);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all var(--t-fast) var(--ease);
-  }
-  .status-pill:hover:not(:disabled) {
-    color: var(--text);
-    border-color: var(--line);
-    transform: translate(-1px, -1px);
-  }
-  .status-pill.active {
-    background: var(--coral);
-    color: var(--on-coral);
-    border-color: var(--line);
-    box-shadow: 2px 2px 0 var(--line);
-  }
-  .tracker-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .prog-stepper {
-    display: inline-flex;
-    align-items: center;
-    border-radius: 8px;
-    border: 1.5px solid var(--line);
-    background: var(--bg-elev);
-    overflow: hidden;
-    height: 32px;
-  }
-  .step-btn {
-    height: 100%;
-    padding: 0 10px;
-    border: 0;
-    background: var(--surface-2);
-    color: var(--text);
-    font-family: var(--font-display);
-    font-size: 12.5px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: background var(--t-fast) var(--ease);
-  }
-  .step-btn:hover:not(:disabled) {
-    background: var(--coral);
-    color: var(--on-coral);
-  }
-  .step-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-  .step-btn.plus { border-left: 1.5px solid var(--line); }
-  .prog-readout {
-    padding: 0 10px;
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-    border-left: 1.5px solid var(--line);
-  }
-  .prog-readout strong {
-    font-weight: 800;
-    color: var(--text);
-  }
-  .prog-readout span { color: var(--text-3); }
-  .score-picker {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 32px;
-    padding: 0 8px 0 9px;
-    border-radius: 8px;
-    border: 1.5px solid var(--line);
-    background: var(--bg-elev);
-    color: var(--amber);
-  }
-  .score-picker select {
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--font-display);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-    outline: none;
-  }
-  .score-picker select option {
-    background: var(--surface);
-    color: var(--text);
-  }
 
   .ep-subs {
     display: flex;
@@ -2889,104 +2057,6 @@
     color: #fff;
   }
 
-  .chars-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-    gap: 10px;
-  }
-  .char-card {
-    display: flex;
-    align-items: stretch;
-    justify-content: space-between;
-    gap: 8px;
-    background: var(--surface);
-    border-radius: var(--r-md);
-    box-shadow: var(--shadow-sm);
-    overflow: hidden;
-  }
-  .char-side {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px;
-    min-width: 0;
-    flex: 1;
-  }
-  .va-side {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 10px;
-    padding: 8px;
-    min-width: 0;
-    flex: 1;
-    background: var(--bg-elev);
-    border: 0;
-    text-align: right;
-    color: inherit;
-    cursor: pointer;
-    transition: background var(--t-fast) var(--ease);
-  }
-  .va-side:hover { background: var(--surface-2); }
-  .va-side:hover strong { color: var(--neon-violet); }
-  .char-avatar {
-    width: 46px;
-    height: 60px;
-    border-radius: 6px;
-    overflow: hidden;
-    background: var(--surface-2);
-    flex-shrink: 0;
-  }
-  .char-avatar img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-  .char-text, .va-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-  .char-text strong, .va-text strong {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .char-role {
-    font-size: 11px;
-    color: var(--text-3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .staff-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-    gap: 10px;
-  }
-  .staff-card {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px;
-    background: var(--surface);
-    border: none;
-    border-radius: var(--r-md);
-    box-shadow: var(--shadow-sm);
-    text-align: left;
-    color: inherit;
-    cursor: pointer;
-    transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
-  }
-  .staff-card:hover {
-    background: var(--surface-2);
-    transform: translateY(-2px);
-  }
-  .staff-card:hover strong { color: var(--neon-violet); }
   .batch-expand-card {
     display: flex;
     align-items: center;
@@ -3002,9 +2072,6 @@
   .bec-info strong { display: block; font-size: 13.5px; }
   .bec-info small { display: block; font-size: 12px; margin-top: 2px; }
   .bec-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  @media (prefers-reduced-motion: reduce) {
-    .season:hover, .extra-card:hover, .staff-card:hover { transform: none; }
-  }
   @media (max-width: 900px) {
     .head { gap: 20px; padding: 0 12px; }
     .poster { width: 155px; margin-top: -100px; }

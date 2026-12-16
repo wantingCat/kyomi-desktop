@@ -111,7 +111,7 @@ export function totalEpisodes(m: Pick<MediaCard, "episodes" | "format"> & { owne
 }
 
 export function epTitle(e: EpisodeRow): string {
-  return e.titleEn || e.titleRomaji || e.titleJa || (e.isSpecial ? `Special ${e.number}` : `Episode ${e.number}`);
+  return e.titleEn || e.titleRomaji || e.titleJa || (e.epKey.includes(".") ? "Episode " + e.epKey : null) || (e.isSpecial ? `Special ${e.number}` : `Episode ${e.number}`);
 }
 
 export function episodeProgressPct(e: EpisodeRow): number {

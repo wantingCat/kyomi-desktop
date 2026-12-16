@@ -116,6 +116,9 @@ describe("mediaDetail cache & computeNextUp", () => {
       1,
     );
     expect(computeNextUp(detail, false)?.number).toBe(3);
+    detail.anilistStatus = "REPEATING";
+    detail.anilistProgress = 1;
+    expect(computeNextUp(detail, false)?.number).toBe(2);
 
     const unownedShow = makeDetail(
       200,

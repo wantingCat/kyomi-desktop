@@ -634,7 +634,7 @@ pub fn local_watched_progress(conn: &Connection, anilist_id: i64) -> i64 {
             COALESCE(MAX(CASE WHEN ep_key GLOB '[0-9]*' THEN CAST(ep_key AS INTEGER) ELSE 0 END), 0)
          )
          FROM watch_state
-         WHERE anilist_id = ?1 AND ep_key NOT LIKE 'S%' AND ep_key NOT LIKE 'extra:%'",
+         WHERE anilist_id = ?1 AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''",
         [anilist_id],
         |r| r.get(0),
     )
@@ -651,6 +651,10 @@ pub fn decide_merge(
     owned_in_library: bool,
 ) -> (i64, Option<String>, bool, bool) {
     let rem_prog = remote_progress.unwrap_or(0);
+    // Lifetime history cannot identify progress in the current rewatch.
+    if remote_status == Some("REPEATING") {
+        return (rem_prog, Some("REPEATING".into()), false, false);
+    }
     let merged_prog = local_watched.max(rem_prog);
     let pull_to_local = rem_prog > local_watched;
     let push_to_remote = local_watched > rem_prog && (owned_in_library || remote_progress.is_some());
@@ -715,7 +719,7 @@ pub fn reconcile_media_entry(conn: &Connection, anilist_id: i64, total_eps: Opti
     } else {
         rem.progress
     };
-    if eff_prog > 0 {
+    if eff_prog > 0 && rem.status != "REPEATING" {
         let local_prog = local_watched_progress(conn, anilist_id);
         if eff_prog > local_prog {
             let _ = apply_remote_progress_to_local(conn, anilist_id, eff_prog);
@@ -734,11 +738,10 @@ pub fn reconcile_cached_entries(conn: &Connection) {
                     END AS eff_prog,
                     (SELECT COUNT(*) FROM watch_state w
                      WHERE w.anilist_id = ae.anilist_id
-                       AND w.ep_key NOT LIKE 'S%'
-                       AND w.ep_key NOT LIKE 'extra:%') AS local_cnt
+                       AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != '') AS local_cnt
              FROM anilist_entries ae
              LEFT JOIN media m ON m.anilist_id = ae.anilist_id
-             WHERE (ae.progress > 0 OR ae.status = 'COMPLETED')
+             WHERE ae.status != 'REPEATING' AND (ae.progress > 0 OR ae.status = 'COMPLETED')
                AND NOT EXISTS(SELECT 1 FROM anilist_scrobble_queue q WHERE q.anilist_id = ae.anilist_id)",
         ) else {
             return;
@@ -763,7 +766,7 @@ pub fn reconcile_cached_entries(conn: &Connection) {
 }
 
 /// Enqueue a scrobble when an episode is marked watched locally, and trigger an immediate async flush to AniList.
-pub fn on_episode_watched(app: &AppHandle, st: &Arc<AppState>, anilist_id: i64) {
+pub fn on_episode_watched(app: &AppHandle, st: &Arc<AppState>, anilist_id: i64, episode: Option<i64>) {
     let should_flush = {
         let conn = st.db();
         let acct = get_account(&conn);
@@ -781,17 +784,24 @@ pub fn on_episode_watched(app: &AppHandle, st: &Arc<AppState>, anilist_id: i64) 
             .flatten()
             .flatten();
         let remote = get_remote_entry(&conn, anilist_id);
-        let (merged_prog, status, _, push) = decide_merge(
-            local_prog,
-            total_eps,
-            remote.as_ref().map(|r| r.progress),
-            remote.as_ref().map(|r| r.status.as_str()),
-            true,
-        );
+        let (merged_prog, status, _, push) = if let Some(entry) = remote.as_ref().filter(|r| r.status == "REPEATING") {
+            let Some(n) = episode.filter(|&n| n > entry.progress) else { return };
+            (n, Some("REPEATING".to_string()), false, true)
+        } else {
+            decide_merge(
+                local_prog,
+                total_eps,
+                remote.as_ref().map(|r| r.progress),
+                remote.as_ref().map(|r| r.status.as_str()),
+                true,
+            )
+        };
         if !push && remote.as_ref().map(|r| r.progress) == Some(merged_prog) {
             return;
         }
-        let _ = apply_remote_progress_to_local(&conn, anilist_id, merged_prog);
+        if status.as_deref() != Some("REPEATING") {
+            let _ = apply_remote_progress_to_local(&conn, anilist_id, merged_prog);
+        }
         let effective_status = status
             .clone()
             .or_else(|| remote.as_ref().map(|r| r.status.clone()))
@@ -838,7 +848,7 @@ fn enqueue_unwatch_mutation(conn: &Connection, anilist_id: i64) -> bool {
         return false;
     };
     let local_prog = local_watched_progress(conn, anilist_id);
-    if local_prog >= remote.progress && remote.status != "COMPLETED" {
+    if remote.status == "REPEATING" || (local_prog >= remote.progress && remote.status != "COMPLETED") {
         return false;
     }
     let next_status = if remote.status == "COMPLETED" {
@@ -915,7 +925,9 @@ pub async fn update_entry(
 
         let local_prog = local_watched_progress(&conn, anilist_id);
         let cur_prog = existing.as_ref().map(|e| e.progress).unwrap_or(local_prog);
-        let mut p = progress.unwrap_or(cur_prog).max(0);
+        let starting_rewatch = status.as_deref() == Some("REPEATING")
+            && existing.as_ref().map(|e| e.status.as_str()) != Some("REPEATING");
+        let mut p = progress.unwrap_or(if starting_rewatch { 0 } else { cur_prog }).max(0);
         if let Some(t) = total_eps.filter(|&t| t > 0) {
             if status.as_deref() == Some("COMPLETED") && progress.is_none() {
                 p = t;
@@ -929,7 +941,7 @@ pub async fn update_entry(
             .or_else(|| existing.as_ref().map(|e| e.status.clone()))
             .unwrap_or_else(|| if p > 0 { "CURRENT".to_string() } else { "PLANNING".to_string() });
 
-        if status.is_none() && progress.is_some() {
+        if status.is_none() && progress.is_some() && s != "REPEATING" {
             if let Some(t) = total_eps.filter(|&t| t > 0) {
                 if p >= t {
                     s = "COMPLETED".to_string();
@@ -943,16 +955,18 @@ pub async fn update_entry(
 
         let sc = score.or_else(|| existing.as_ref().and_then(|e| e.score));
 
-        // Keep local watch_state synchronized with episode progress.
-        let _ = apply_remote_progress_to_local(&conn, anilist_id, p);
-        let _ = conn.execute(
-            "DELETE FROM watch_state
-             WHERE anilist_id = ?1
-               AND ep_key NOT LIKE 'S%'
-               AND ep_key NOT LIKE 'extra:%'
-               AND CAST(ep_key AS INTEGER) > ?2",
-            params![anilist_id, p],
-        );
+        if s != "REPEATING" {
+            // Keep local watch_state synchronized with episode progress.
+            let _ = apply_remote_progress_to_local(&conn, anilist_id, p);
+            let _ = conn.execute(
+                "DELETE FROM watch_state
+                 WHERE anilist_id = ?1
+                   AND ep_key NOT LIKE 'S%'
+                   AND ep_key NOT GLOB '*[^0-9]*'
+                   AND CAST(ep_key AS INTEGER) > ?2",
+                params![anilist_id, p],
+            );
+        }
 
         let ts = now();
         conn.execute(
@@ -1562,6 +1576,8 @@ mod tests {
 
     #[test]
     fn safe_merge_never_regresses_either_side() {
+        assert_eq!(decide_merge(24, Some(24), Some(3), Some("REPEATING"), true),
+            (3, Some("REPEATING".into()), false, false));
         // Remote ahead (8 vs 3 locally): pull to local, don't push.
         let (prog, status, pull, push) = decide_merge(3, Some(12), Some(8), Some("CURRENT"), true);
         assert_eq!(prog, 8);

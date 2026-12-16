@@ -53,6 +53,8 @@ pub struct IndexerBackupRow {
 pub struct WatchedRow {
     pub anilist_id: i64,
     pub ep_key: String,
+    #[serde(default)]
+    pub watched_at_ms: Option<i64>,
     pub watched_at: i64,
 }
 
@@ -62,6 +64,8 @@ pub struct ProgressRow {
     pub ep_key: String,
     pub position: f64,
     pub duration: f64,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -87,10 +91,10 @@ pub struct ManualMatch {
     pub anilist_id: i64,
 }
 
-fn rows<T>(conn: &Connection, sql: &str, f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Vec<T> {
-    let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new() };
-    let Ok(iter) = stmt.query_map([], f) else { return Vec::new() };
-    iter.flatten().collect()
+fn rows<T>(conn: &Connection, sql: &str, f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let iter = stmt.query_map([], f)?;
+    Ok(iter.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn is_sensitive_setting_key(k: &str) -> bool {
@@ -129,6 +133,8 @@ pub fn strip_sensitive_url_params(raw: &str) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) else {
         return crate::db::redact_sensitive_text(raw);
     };
+    let _ = parsed.set_password(None);
+    let _ = parsed.set_username("");
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .filter(|(k, _)| !is_sensitive_field_name(k))
@@ -146,20 +152,23 @@ pub fn strip_sensitive_url_params(raw: &str) -> String {
     parsed.to_string().replace("%7Bquery%7D", "{query}")
 }
 
-pub fn snapshot(conn: &Connection) -> Backup {
+pub fn snapshot(conn: &Connection) -> Result<Backup> {
+    // Keep every section on the same SQLite snapshot, including during a scan.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &*tx;
     let settings: HashMap<String, String> = rows(
         conn,
         "SELECT key, value FROM settings",
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    )
+    )?
     .into_iter()
     .filter(|(k, _)| !is_sensitive_setting_key(k))
     .collect();
 
     let libs: Vec<(i64, String, String)> =
-        rows(conn, "SELECT id, name, kind FROM libraries ORDER BY id", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows(conn, "SELECT id, name, kind FROM libraries ORDER BY id", |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let folders: Vec<(i64, String)> =
-        rows(conn, "SELECT library_id, path FROM library_folders ORDER BY id", |r| Ok((r.get(0)?, r.get(1)?)));
+        rows(conn, "SELECT library_id, path FROM library_folders ORDER BY id", |r| Ok((r.get(0)?, r.get(1)?)))?;
     let libraries: Vec<BackupLibrary> = libs
         .iter()
         .map(|(id, name, kind)| BackupLibrary {
@@ -169,22 +178,22 @@ pub fn snapshot(conn: &Connection) -> Backup {
         })
         .collect();
 
-    let watched = rows(conn, "SELECT anilist_id, ep_key, watched_at FROM watch_state ORDER BY anilist_id, ep_key", |r| {
-        Ok(WatchedRow { anilist_id: r.get(0)?, ep_key: r.get(1)?, watched_at: r.get(2)? })
-    });
+    let watched = rows(conn, "SELECT anilist_id, ep_key, watched_at, watched_at_ms FROM watch_state ORDER BY anilist_id, ep_key", |r| {
+        Ok(WatchedRow { anilist_id: r.get(0)?, ep_key: r.get(1)?, watched_at: r.get(2)?, watched_at_ms: r.get(3)? })
+    })?;
     let progress = rows(
         conn,
-        "SELECT anilist_id, ep_key, position, duration, updated_at FROM watch_progress ORDER BY anilist_id, ep_key",
+        "SELECT anilist_id, ep_key, position, duration, updated_at, updated_at_ms FROM watch_progress ORDER BY anilist_id, ep_key",
         |r| {
             Ok(ProgressRow {
                 anilist_id: r.get(0)?,
                 ep_key: r.get(1)?,
                 position: r.get(2)?,
                 duration: r.get(3)?,
-                updated_at: r.get(4)?,
+                updated_at: r.get(4)?, updated_at_ms: r.get(5)?,
             })
         },
-    );
+    )?;
     let track_prefs = rows(
         conn,
         "SELECT anilist_id, audio_pref, sub_pref, sub_fallback, updated_at FROM media_track_prefs ORDER BY anilist_id",
@@ -197,7 +206,7 @@ pub fn snapshot(conn: &Connection) -> Backup {
                 updated_at: r.get(4)?,
             })
         },
-    );
+    )?;
 
     let lib_name = |id: i64| libs.iter().find(|(l, ..)| *l == id).map(|(_, n, _)| n.clone());
     let groups: Vec<(i64, String, Option<String>, String, String, String, Option<i64>, i64)> = rows(
@@ -205,7 +214,7 @@ pub fn snapshot(conn: &Connection) -> Backup {
         "SELECT library_id, group_key, folder_path, display_name, title_guess, title_full, year_hint, anilist_id
          FROM match_groups WHERE manual = 1 AND anilist_id IS NOT NULL ORDER BY id",
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
-    );
+    )?;
     let mut manual_matches = Vec::new();
     for (lib, key, folder_path, display_name, title_guess, title_full, year_hint, anilist_id) in groups {
         let Some(library) = lib_name(lib) else { continue };
@@ -244,15 +253,16 @@ pub fn snapshot(conn: &Connection) -> Backup {
                 enabled: r.get::<_, i64>(4)? != 0,
             })
         },
-    );
+    )?;
 
     let protected_media: Vec<i64> = rows(
         conn,
         "SELECT anilist_id FROM storage_protected_media ORDER BY anilist_id",
         |r| r.get(0),
-    );
+    )?;
 
-    Backup {
+    tx.commit()?;
+    Ok(Backup {
         app: "kyomi".into(),
         version: FORMAT,
         updated_at: now(),
@@ -265,7 +275,7 @@ pub fn snapshot(conn: &Connection) -> Backup {
         manual_matches,
         indexers,
         protected_media,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -461,19 +471,22 @@ pub fn apply(conn: &Connection, b: &Backup, o: &ImportOptions) -> Result<ImportR
     if o.history {
         for w in &b.watched {
             rep.watched_added += tx.execute(
-                "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at) VALUES (?1, ?2, ?3)",
-                params![w.anilist_id, w.ep_key, w.watched_at],
+                "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![w.anilist_id, w.ep_key, w.watched_at, w.watched_at_ms],
             )?;
         }
         for p in &b.progress {
             rep.progress_added += tx.execute(
-                "INSERT INTO watch_progress (anilist_id, ep_key, position, duration, updated_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5
-                 WHERE NOT EXISTS (SELECT 1 FROM watch_state WHERE anilist_id = ?1 AND ep_key = ?2)
+                "INSERT INTO watch_progress (anilist_id, ep_key, position, duration, updated_at, updated_at_ms)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                 WHERE NOT EXISTS (SELECT 1 FROM watch_state WHERE anilist_id = ?1 AND ep_key = ?2
+                    AND COALESCE(watched_at_ms, watched_at * 1000) >= COALESCE(?6, ?5 * 1000))
                  ON CONFLICT(anilist_id, ep_key) DO UPDATE SET
-                    position = excluded.position, duration = excluded.duration, updated_at = excluded.updated_at
-                 WHERE excluded.updated_at > watch_progress.updated_at",
-                params![p.anilist_id, p.ep_key, p.position, p.duration, p.updated_at],
+                    position = excluded.position, duration = excluded.duration, updated_at = excluded.updated_at,
+                    updated_at_ms = excluded.updated_at_ms
+                 WHERE COALESCE(excluded.updated_at_ms, excluded.updated_at * 1000)
+                     > COALESCE(watch_progress.updated_at_ms, watch_progress.updated_at * 1000)",
+                params![p.anilist_id, p.ep_key, p.position, p.duration, p.updated_at, p.updated_at_ms],
             )?;
         }
     }
@@ -548,8 +561,7 @@ pub fn apply(conn: &Connection, b: &Backup, o: &ImportOptions) -> Result<ImportR
                     "SELECT EXISTS(SELECT 1 FROM indexers WHERE name = ?1 OR search_url = ?2)",
                     params![idx.name, clean_url],
                     |r| r.get(0),
-                )
-                .unwrap_or(false);
+                )?;
             if !exists {
                 rep.indexers_added += tx.execute(
                     "INSERT INTO indexers (name, kind, search_url, rss_latest_url, api_key, enabled, created_at)
@@ -570,10 +582,10 @@ pub fn apply(conn: &Connection, b: &Backup, o: &ImportOptions) -> Result<ImportR
     if o.settings && !b.protected_media.is_empty() {
         let ts = now();
         for &aid in &b.protected_media {
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO storage_protected_media (anilist_id, protected_at) VALUES (?1, ?2)",
                 params![aid, ts],
-            );
+            )?;
         }
     }
 
@@ -590,6 +602,11 @@ pub fn parse(json: &str) -> Result<Backup> {
     if b.version == 0 || b.version > FORMAT {
         bail!("This backup was created by a newer version of Kyomi.");
     }
+    if b.progress.iter().any(|p| !p.position.is_finite() || !p.duration.is_finite()
+        || p.position < 0.0 || p.duration < 0.0 || p.updated_at < 0
+        || p.updated_at_ms.is_some_and(|ms| ms < 0 || ms / 1000 != p.updated_at)) {
+        bail!("Invalid playback progress in this backup.");
+    }
     Ok(b)
 }
 
@@ -599,16 +616,13 @@ pub fn read_file(path: &Path) -> Result<Backup> {
 }
 
 fn write_bytes_atomic(path: &Path, json_bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json_bytes)?;
-    std::fs::rename(&tmp, path).or_else(|_| {
-        let r = std::fs::copy(&tmp, path).map(|_| ());
-        let _ = std::fs::remove_file(&tmp);
-        r
-    })?;
+    use std::io::Write;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(json_bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).with_context(|| format!("Couldn't replace {}", path.display()))?;
     Ok(())
 }
 
@@ -645,30 +659,38 @@ pub fn safety_paths(data_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn meaningful(b: &Backup) -> bool {
-    !b.libraries.is_empty()
+    !b.protected_media.is_empty()
+        || !b.track_prefs.is_empty()
+        || !b.manual_matches.is_empty()
+        || b.settings.keys().any(|key| key.starts_with("pref."))
+        || !b.libraries.is_empty()
         || !b.watched.is_empty()
         || !b.progress.is_empty()
         || !b.indexers.is_empty()
 }
 
-pub fn write_safety_copy_from(b: &Backup, data_dir: &Path) {
-    let Ok(json_bytes) = serde_json::to_vec_pretty(b) else {
-        return;
-    };
+fn write_safety_copy_from(b: &Backup, data_dir: &Path) -> Result<()> {
+    let json_bytes = serde_json::to_vec_pretty(b)?;
     let paths = safety_paths(data_dir);
     let any_exists = paths.iter().any(|p| p.exists());
     if !meaningful(b) && !any_exists && DIRTY_REVISION.load(Ordering::Acquire) == 0 {
-        return;
+        return Ok(());
     }
+    let mut failed = false;
     for path in paths {
         if let Err(e) = write_bytes_atomic(&path, &json_bytes) {
+            failed = true;
             crate::klog!("[kyomi] safety backup to {} failed: {e:#}", path.display());
         }
     }
+    if failed { bail!("Could not save every safety backup"); }
+    Ok(())
 }
 
 pub fn write_safety_copy_conn(conn: &Connection, data_dir: &Path) {
-    write_safety_copy_from(&snapshot(conn), data_dir);
+    if let Err(e) = snapshot(conn).and_then(|b| write_safety_copy_from(&b, data_dir)) {
+        crate::klog!("[kyomi] safety backup failed: {e:#}");
+    }
 }
 
 pub fn write_safety_copy(st: &AppState) {
@@ -680,20 +702,22 @@ pub fn write_safety_copy(st: &AppState) {
         return;
     }
     let snap = snapshot(&st.db());
-    if cur_rev != last_rev || meaningful(&snap) {
-        write_safety_copy_from(&snap, &st.data_dir);
-        FLUSHED_REVISION.store(cur_rev, Ordering::Release);
+    match snap.and_then(|b| write_safety_copy_from(&b, &st.data_dir)) {
+        Ok(()) => { FLUSHED_REVISION.fetch_max(cur_rev, Ordering::AcqRel); }
+        Err(e) => crate::klog!("[kyomi] safety backup failed: {e:#}"),
     }
 }
 
 pub fn restore_if_needed(conn: &Connection, data_dir: &Path) -> Result<bool> {
-    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
-    let watch_state = count("SELECT COUNT(*) FROM watch_state") + count("SELECT COUNT(*) FROM watch_progress");
-    let libraries = count("SELECT COUNT(*) FROM libraries");
-    let user_prefs = count("SELECT COUNT(*) FROM settings WHERE key LIKE 'pref.%' AND key NOT LIKE 'pref.%_v1'");
-    let indexers = count("SELECT COUNT(*) FROM indexers");
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let watch_state = count("SELECT COUNT(*) FROM watch_state")? + count("SELECT COUNT(*) FROM watch_progress")?;
+    let libraries = count("SELECT COUNT(*) FROM libraries")?;
+    let user_prefs = count("SELECT COUNT(*) FROM settings WHERE key LIKE 'pref.%' AND key NOT LIKE 'pref.%_v1'")?;
+    let indexers = count("SELECT COUNT(*) FROM indexers")?;
 
-    if !(watch_state == 0 && libraries == 0 && user_prefs == 0 && indexers == 0) {
+    let protected = count("SELECT COUNT(*) FROM storage_protected_media")?;
+    let tracks = count("SELECT COUNT(*) FROM media_track_prefs")?;
+    if !(protected == 0 && tracks == 0 && watch_state == 0 && libraries == 0 && user_prefs == 0 && indexers == 0) {
         return Ok(false);
     }
 
@@ -704,7 +728,7 @@ pub fn restore_if_needed(conn: &Connection, data_dir: &Path) -> Result<bool> {
     let Some((path, b)) = newest else { return Ok(false) };
 
     let opts = ImportOptions {
-        settings: !b.settings.is_empty(),
+        settings: !b.settings.is_empty() || !b.protected_media.is_empty(),
         libraries: !b.libraries.is_empty(),
         history: !b.watched.is_empty() || !b.progress.is_empty(),
         track_prefs: !b.track_prefs.is_empty(),
@@ -740,12 +764,13 @@ pub fn start_auto(st: Arc<AppState>) {
                     let conn = st_clone.db_read();
                     snapshot(&conn)
                 };
-                write_safety_copy_from(&snap, &st_clone.data_dir);
-                cur_rev
+                snap.and_then(|b| write_safety_copy_from(&b, &st_clone.data_dir))
             })
             .await;
-            if let Ok(done_rev) = flushed {
-                FLUSHED_REVISION.store(done_rev, Ordering::Release);
+            match flushed {
+                Ok(Ok(())) => { FLUSHED_REVISION.fetch_max(cur_rev, Ordering::AcqRel); }
+                Ok(Err(e)) => crate::klog!("[kyomi] auto backup failed: {e:#}"),
+                Err(e) => crate::klog!("[kyomi] auto backup task failed: {e}"),
             }
         }
     });
@@ -801,3 +826,6 @@ pub fn summarize(path: &Path, b: &Backup) -> BackupSummary {
         indexers: b.indexers.len(),
     }
 }
+
+#[cfg(test)]
+mod tests;

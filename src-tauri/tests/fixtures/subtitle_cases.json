@@ -1,0 +1,27 @@
+{
+  "timestamps": {
+    "00:01.1": 1100,
+    "01:02.34": 62340,
+    "1:02:03,004": 3723004,
+    "00:59.1234": 59123,
+    "00:60.000": null,
+    "00:70:00.000": null,
+    "-1:01:01.0": null,
+    "-1:00.000": null,
+    "999999999999999:00:00.0": null,
+    "00:01.": null,
+    "broken": null
+  },
+  "episodes": {
+    "Series S02E03.ja.cc.srt": 3,
+    "Series - 07v2.jpn.ass": 7,
+    "Series 2x08.eng.vtt": 8,
+    "Series - 1080p.ja.srt": null,
+    "Series (2024) [HEVC].srt": null,
+    "003.ja.srt": 3,
+    "Series EP12.ssa": 12,
+    "Series #09.ass": 9,
+    "Show S02E04v2.srt": 4,
+    "Show - 1001.ja.srt": 1001
+  }
+}

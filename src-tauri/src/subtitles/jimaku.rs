@@ -1,0 +1,734 @@
+use super::*;
+
+pub async fn jimaku_search_files(
+    st: &AppState,
+    anilist_id: i64,
+    episode: Option<i64>,
+) -> Result<JimakuSearchResponse> {
+    jimaku_search_files_opts(st, anilist_id, episode, false).await
+}
+
+pub async fn jimaku_search_files_opts(
+    st: &AppState,
+    anilist_id: i64,
+    episode: Option<i64>,
+    force_refresh: bool,
+) -> Result<JimakuSearchResponse> {
+    let api_key = {
+        let conn = st.db_read();
+        get_jimaku_api_key(&conn)
+    };
+    let Some(key) = api_key else {
+        return Ok(JimakuSearchResponse {
+            configured: false,
+            entry: None,
+            files: Vec::new(),
+        });
+    };
+
+    // 1. Resolve Jimaku entry for `anilist_id` (cached for 6 hours; negative lookup cached for 1 hour)
+    let entry_cache_key = format!("entry:{anilist_id}");
+    let cached_lookup: Option<Option<JimakuEntry>> = if force_refresh {
+        None
+    } else {
+        let conn = st.db();
+        conn.query_row(
+            "SELECT payload, fetched_at FROM jimaku_cache WHERE cache_key = ?1",
+            [&entry_cache_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|(payload, ts)| {
+            let age = now() - ts;
+            if payload == "null" {
+                if age < 3600 {
+                    Some(None)
+                } else {
+                    None
+                }
+            } else if age < 6 * 3600 {
+                serde_json::from_str::<JimakuEntry>(&payload)
+                    .ok()
+                    .map(Some)
+            } else {
+                None
+            }
+        })
+    };
+
+    let entry = match cached_lookup {
+        Some(opt) => opt,
+        None => {
+            let url = format!("https://jimaku.cc/api/entries/search?anilist_id={anilist_id}");
+            let resp = st
+                .providers
+                .http
+                .get(&url)
+                .header("Authorization", &key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                || resp.status() == reqwest::StatusCode::FORBIDDEN
+            {
+                bail!("Invalid Jimaku API key — check Settings → Integrations.");
+            }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                bail!("Jimaku rate limit reached. Please wait a few seconds and try again.");
+            }
+            if !resp.status().is_success() {
+                bail!("Jimaku API returned {}", resp.status());
+            }
+            let entries: Vec<JimakuEntry> = resp.json().await.unwrap_or_default();
+            let first = entries.into_iter().next();
+            let payload_str = match first {
+                Some(ref e) => serde_json::to_string(e).unwrap_or_else(|_| "null".to_string()),
+                None => "null".to_string(),
+            };
+            let _ = st.db().execute(
+                "INSERT OR REPLACE INTO jimaku_cache (cache_key, payload, fetched_at) VALUES (?1, ?2, ?3)",
+                params![entry_cache_key, payload_str, now()],
+            );
+            first
+        }
+    };
+
+    let Some(entry) = entry else {
+        return Ok(JimakuSearchResponse {
+            configured: true,
+            entry: None,
+            files: Vec::new(),
+        });
+    };
+
+    // 2. Fetch all files for this Jimaku entry (cached for 10 minutes unless force_refresh)
+    let files_cache_key = format!("files:{}", entry.id);
+    let raw_files: Vec<serde_json::Value> = {
+        let cached: Option<Vec<serde_json::Value>> = if force_refresh {
+            None
+        } else {
+            let conn = st.db();
+            conn.query_row(
+                "SELECT payload, fetched_at FROM jimaku_cache WHERE cache_key = ?1",
+                [&files_cache_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|(_, ts)| now() - *ts < 600)
+            .and_then(|(p, _)| serde_json::from_str(&p).ok())
+        };
+        match cached {
+            Some(v) => v,
+            None => {
+                let url = format!("https://jimaku.cc/api/entries/{}/files", entry.id);
+                let resp = st
+                    .providers
+                    .http
+                    .get(&url)
+                    .header("Authorization", &key)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("Jimaku files endpoint returned {}", resp.status());
+                }
+                let list: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+                if let Ok(json_str) = serde_json::to_string(&list) {
+                    let _ = st.db().execute(
+                        "INSERT OR REPLACE INTO jimaku_cache (cache_key, payload, fetched_at) VALUES (?1, ?2, ?3)",
+                        params![files_cache_key, json_str, now()],
+                    );
+                }
+                list
+            }
+        }
+    };
+
+    let (_, prequel_offset, _) = load_series_targets(&st.db(), anilist_id).unwrap_or_default();
+
+    let mut items: Vec<JimakuFileItem> = Vec::new();
+    for f in raw_files {
+        let name = f
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = f
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() || url.is_empty() {
+            continue;
+        }
+        let size = f.get("size").and_then(|x| x.as_i64()).unwrap_or(0);
+        let last_modified = f
+            .get("last_modified")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let lower = name.to_ascii_lowercase();
+        let is_zip = lower.ends_with(".zip");
+        let is_rar = lower.ends_with(".rar") || lower.ends_with(".7z");
+        let is_archive = is_zip || is_rar;
+        let is_bilingual = is_likely_bilingual_or_chinese_filename(&name);
+
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name);
+        let (_, raw_ep) = extract_sub_episode(stem);
+        let detected_episode = raw_ep.map(|e| {
+            if prequel_offset > 0 && e > prequel_offset {
+                e - prequel_offset
+            } else {
+                e
+            }
+        });
+
+        let mut match_score: i64 = 0;
+        if let Some(target_ep) = episode {
+            if detected_episode == Some(target_ep) || raw_ep == Some(target_ep) {
+                match_score += 100;
+            } else if is_zip && detected_episode.is_none() {
+                // Season pack archive
+                match_score += 40;
+            } else if detected_episode.is_some() {
+                match_score -= 50;
+            }
+        }
+        if lower.ends_with(".srt") {
+            match_score += 15;
+        } else if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+            match_score += 14;
+        } else if is_zip {
+            match_score += 5;
+        } else if is_rar {
+            match_score -= 20;
+        }
+        if is_bilingual {
+            // Strongly prefer pure Japanese subtitles over Chinese+Japanese bilingual fansubs!
+            match_score -= 90;
+        }
+        if lower.contains("webfs") || lower.contains("webrip") || lower.contains("netflix") {
+            match_score += 3;
+        }
+
+        items.push(JimakuFileItem {
+            name,
+            url,
+            size,
+            last_modified,
+            is_archive,
+            is_rar,
+            is_bilingual,
+            detected_episode,
+            match_score,
+        });
+    }
+
+    items.sort_by(|a, b| b.match_score.cmp(&a.match_score).then(a.name.cmp(&b.name)));
+
+    Ok(JimakuSearchResponse {
+        configured: true,
+        entry: Some(entry),
+        files: items,
+    })
+}
+
+const MAX_SUBTITLE_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+pub async fn jimaku_download_and_process(
+    st: &AppState,
+    anilist_id: i64,
+    ep_key: &str,
+    file_name: &str,
+    file_url: &str,
+    auto_retime: bool,
+) -> Result<JimakuDownloadResult> {
+    jimaku_download_and_process_opts(st, anilist_id, ep_key, file_name, file_url, auto_retime, true)
+        .await
+}
+
+pub async fn jimaku_download_and_process_opts(
+    st: &AppState,
+    anilist_id: i64,
+    ep_key: &str,
+    file_name: &str,
+    file_url: &str,
+    auto_retime: bool,
+    strip_bilingual: bool,
+) -> Result<JimakuDownloadResult> {
+    let lower_name = file_name.to_ascii_lowercase();
+    let single_ext = if !lower_name.ends_with(".zip") {
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+            bail!("Unsupported subtitle file extension: .{ext}");
+        }
+        Some(ext)
+    } else {
+        None
+    };
+
+    let parsed_url =
+        reqwest::Url::parse(file_url).map_err(|_| anyhow!("Invalid Jimaku download URL"))?;
+    if !matches!(parsed_url.scheme(), "https" | "http") {
+        bail!("Unsupported subtitle URL scheme: {}", parsed_url.scheme());
+    }
+
+    let api_key = get_jimaku_api_key(&st.db_read());
+    let mut header_pairs: Vec<(String, String)> = Vec::new();
+    if parsed_url.scheme() == "https" && parsed_url.host_str() == Some("jimaku.cc") {
+        if let Some(k) = api_key {
+            header_pairs.push(("Authorization".to_string(), k));
+        }
+    }
+
+    let bytes = crate::net_util::fetch_public_bytes_limited(
+        file_url,
+        &header_pairs,
+        MAX_SUBTITLE_DOWNLOAD_BYTES,
+        30,
+    )
+    .await
+    .map_err(|e| anyhow!(e))?;
+
+    let local_video_path: Option<PathBuf> = {
+        let conn = st.db_read();
+        conn.query_row(
+            "SELECT path FROM local_files WHERE anilist_id = ?1 AND ep_key = ?2 ORDER BY id LIMIT 1",
+            params![anilist_id, ep_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    };
+    let data_dir = st.data_dir.clone();
+    let ep_key_owned = ep_key.to_string();
+    let file_name_owned = file_name.to_string();
+
+    struct PendingUpsert {
+        ep_key: String,
+        path: String,
+        lang: String,
+        cc: bool,
+        was_retimed: bool,
+        offset_ms: Option<i64>,
+    }
+
+    let (
+        mut saved_paths,
+        mut linked_count,
+        mut stripped_bilingual_lines,
+        mut retime_report,
+        mut pending_upserts,
+        extracted_pack,
+    ) = tokio::task::spawn_blocking(
+        move || -> Result<(
+            Vec<String>,
+            usize,
+            usize,
+            Option<RetimeReport>,
+            Vec<PendingUpsert>,
+            Option<(PathBuf, Vec<PathBuf>)>,
+        )> {
+            let orig_dir = sub_originals_dir(&data_dir, anilist_id);
+            std::fs::create_dir_all(&orig_dir)?;
+
+            let mut saved_paths = Vec::new();
+            let mut linked_count = 0usize;
+            let mut stripped_total = 0usize;
+            let mut retime_report: Option<RetimeReport> = None;
+            let mut upserts = Vec::new();
+
+            if let Some(ext) = single_ext {
+                let cc = detect_cc_tag(&file_name_owned);
+                let safe_ep: String = ep_key_owned
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+
+                // Always keep an untouched lossless original in `<AppData>/sub_originals/<anilist_id>/`
+                let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                write_subtitle(&orig_backup, &bytes)?;
+
+                // Optionally strip Chinese lines from bilingual `ZH+JA` subs into a clean working file
+                let working_src = if strip_bilingual {
+                    if let Ok(raw_txt) = std::str::from_utf8(&bytes) {
+                        let (cleaned, n_strip) = strip_bilingual_chinese_lines(raw_txt, &ext);
+                        if n_strip > 0 {
+                            stripped_total += n_strip;
+                            let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                            write_subtitle(&clean_path, cleaned.as_bytes())?;
+                            clean_path
+                        } else {
+                            orig_backup.clone()
+                        }
+                    } else {
+                        orig_backup.clone()
+                    }
+                } else {
+                    orig_backup.clone()
+                };
+
+                let dest_path = if let Some(ref vpath) = local_video_path {
+                    build_target_sub_path(vpath, "ja", cc, &ext)
+                } else {
+                    let safe_name: String = file_name_owned
+                        .chars()
+                        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+                        .collect();
+                    orig_dir.join(format!("ep{safe_ep}_{safe_name}"))
+                };
+
+                let mut active_path = dest_path.clone();
+                let mut was_retimed = false;
+                let mut offset_ms = None;
+
+                if auto_retime {
+                    if let Some(ref vpath) = local_video_path {
+                        if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &dest_path) {
+                            active_path = PathBuf::from(&rt.output_path);
+                            was_retimed = true;
+                            offset_ms = Some(rt.offset_ms);
+                            retime_report = Some(rt);
+                        }
+                    }
+                }
+                if !was_retimed {
+                    write_subtitle(&dest_path, &std::fs::read(&working_src)?)?;
+                }
+
+                // Remove any stale `.ja.ass`/`.ja.srt` sidecar of a different extension next to this video!
+                if let Some(ref vpath) = local_video_path {
+                    remove_stale_ja_sidecars_on_disk(vpath, &active_path);
+                }
+
+                let p_str = active_path.to_string_lossy().to_string();
+                upserts.push(PendingUpsert {
+                    ep_key: ep_key_owned,
+                    path: p_str.clone(),
+                    lang: "ja".to_string(),
+                    cc,
+                    was_retimed,
+                    offset_ms,
+                });
+                saved_paths.push(p_str);
+                linked_count = 1;
+                Ok((saved_paths, linked_count, stripped_total, retime_report, upserts, None))
+            } else {
+                let pack_dir = orig_dir.join("pack");
+                let _ = std::fs::remove_dir_all(&pack_dir);
+                let extracted = extract_subtitles_from_zip(&bytes, &pack_dir)?;
+                if extracted.is_empty() {
+                    bail!("No .srt/.ass/.vtt subtitle files were found inside the .zip archive.");
+                }
+                Ok((
+                    saved_paths,
+                    linked_count,
+                    stripped_total,
+                    retime_report,
+                    upserts,
+                    Some((pack_dir, extracted)),
+                ))
+            }
+        },
+    )
+    .await??;
+
+    if let Some((pack_dir, extracted)) = extracted_pack {
+        let preview = preview_subtitle_matches(&st.db_read(), anilist_id, Some(&pack_dir), "ja")?;
+        let orig_dir = sub_originals_dir(&st.data_dir, anilist_id);
+        let ep_key_owned = ep_key.to_string();
+        let video_path: Option<PathBuf> = {
+            let conn = st.db_read();
+            conn.query_row(
+                "SELECT path FROM local_files WHERE anilist_id = ?1 AND ep_key = ?2 ORDER BY id LIMIT 1",
+                params![anilist_id, ep_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        };
+
+        let (pack_paths, pack_count, pack_stripped, pack_rt, pack_upserts) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<String>, usize, usize, Option<RetimeReport>, Vec<PendingUpsert>)> {
+                let mut sp = Vec::new();
+                let mut lc = 0usize;
+                let mut st_cnt = 0usize;
+                let mut rt_rep = None;
+                let mut ups = Vec::new();
+
+                if !preview.matches.is_empty() {
+                    for m in preview.matches {
+                        let src_pb = PathBuf::from(&m.source_path);
+                        let ext = src_pb
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("srt")
+                            .to_ascii_lowercase();
+                        let safe_ep: String = m
+                            .ep_key
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                            .collect();
+                        let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                        write_subtitle(&orig_backup, &std::fs::read(&src_pb)?)?;
+
+                        let working_src = if strip_bilingual {
+                            if let Ok(raw_txt) = std::fs::read_to_string(&orig_backup) {
+                                let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
+                                if n_strip > 0 {
+                                    st_cnt += n_strip;
+                                    let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                                    write_subtitle(&clean_path, cleaned.as_bytes())?;
+                                    clean_path
+                                } else {
+                                    orig_backup.clone()
+                                }
+                            } else {
+                                orig_backup.clone()
+                            }
+                        } else {
+                            orig_backup.clone()
+                        };
+
+                        let vpath = Path::new(&m.video_path);
+                        let sidecar_dest = if vpath.is_file() {
+                            build_target_sub_path(vpath, "ja", m.cc, &ext)
+                        } else {
+                            PathBuf::from(&m.target_path)
+                        };
+
+                        let mut final_path = sidecar_dest.clone();
+                        let mut was_retimed = false;
+                        let mut offset_ms = None;
+
+                        if auto_retime && vpath.is_file() {
+                            if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
+                                final_path = PathBuf::from(&rt.output_path);
+                                was_retimed = true;
+                                offset_ms = Some(rt.offset_ms);
+                                if m.ep_key == ep_key_owned {
+                                    rt_rep = Some(rt);
+                                }
+                            }
+                        }
+                        if !was_retimed {
+                            write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
+                        }
+                        if vpath.is_file() {
+                            remove_stale_ja_sidecars_on_disk(vpath, &final_path);
+                        }
+
+                        let p_str = final_path.to_string_lossy().to_string();
+                        ups.push(PendingUpsert {
+                            ep_key: m.ep_key,
+                            path: p_str.clone(),
+                            lang: "ja".to_string(),
+                            cc: m.cc,
+                            was_retimed,
+                            offset_ms,
+                        });
+                        sp.push(p_str);
+                        lc += 1;
+                    }
+                } else if extracted.len() == 1 {
+                    let first = &extracted[0];
+                    let ext = first
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("srt")
+                        .to_ascii_lowercase();
+                    let fname = first
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let cc = detect_cc_tag(&fname);
+                    let safe_ep: String = ep_key_owned
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                    write_subtitle(&orig_backup, &std::fs::read(first)?)?;
+
+                    let working_src = if strip_bilingual {
+                        if let Ok(raw_txt) = std::fs::read_to_string(&orig_backup) {
+                            let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
+                            if n_strip > 0 {
+                                st_cnt += n_strip;
+                                let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                                write_subtitle(&clean_path, cleaned.as_bytes())?;
+                                clean_path
+                            } else {
+                                orig_backup.clone()
+                            }
+                        } else {
+                            orig_backup.clone()
+                        }
+                    } else {
+                        orig_backup.clone()
+                    };
+
+                    let mut final_path = working_src.clone();
+                    let mut was_retimed = false;
+                    let mut offset_ms = None;
+
+                    if let Some(ref vpath) = video_path {
+                        let sidecar_dest = build_target_sub_path(vpath, "ja", cc, &ext);
+                        if auto_retime {
+                            if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
+                                final_path = PathBuf::from(&rt.output_path);
+                                was_retimed = true;
+                                offset_ms = Some(rt.offset_ms);
+                                rt_rep = Some(rt);
+                            }
+                        }
+                        if !was_retimed {
+                            write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
+                            final_path = sidecar_dest;
+                        }
+                        remove_stale_ja_sidecars_on_disk(vpath, &final_path);
+                    }
+
+                    let p_str = final_path.to_string_lossy().to_string();
+                    ups.push(PendingUpsert {
+                        ep_key: ep_key_owned,
+                        path: p_str.clone(),
+                        lang: "ja".to_string(),
+                        cc,
+                        was_retimed,
+                        offset_ms,
+                    });
+                    sp.push(p_str);
+                    lc += 1;
+                }
+                Ok((sp, lc, st_cnt, rt_rep, ups))
+            },
+        )
+        .await??;
+
+        saved_paths.extend(pack_paths);
+        linked_count += pack_count;
+        stripped_bilingual_lines += pack_stripped;
+        if pack_rt.is_some() {
+            retime_report = pack_rt;
+        }
+        pending_upserts.extend(pack_upserts);
+    }
+
+    if !pending_upserts.is_empty() {
+        let conn = st.db();
+        for u in pending_upserts {
+            // Clear any old Japanese subtitle rows for this episode so the newly chosen file replaces them cleanly
+            let _ = conn.execute(
+                "DELETE FROM linked_subtitles WHERE anilist_id = ?1 AND ep_key = ?2 AND lang IN ('ja', 'jpn') AND path != ?3",
+                params![anilist_id, u.ep_key, u.path],
+            );
+            let _ = upsert_linked_subtitle(
+                &conn,
+                anilist_id,
+                &u.ep_key,
+                &u.path,
+                &u.lang,
+                u.cc,
+                "jimaku",
+                u.was_retimed,
+                u.offset_ms,
+            );
+        }
+    }
+
+    // If mpv is currently playing this episode, hot-load the subtitle over IPC!
+    let ep_sub = episode_subtitle_paths(&st.db_read(), anilist_id, ep_key)
+        .into_iter()
+        .next()
+        .or_else(|| saved_paths.first().cloned());
+
+    let mut loaded_into_mpv = false;
+    if let Some(ref sub_to_load) = ep_sub {
+        loaded_into_mpv =
+            crate::player::try_hotload_subtitle_in_mpv(st, anilist_id, ep_key, sub_to_load).await;
+        if let Some(ref mut rt) = retime_report {
+            rt.loaded_into_mpv = loaded_into_mpv;
+        }
+    }
+
+    Ok(JimakuDownloadResult {
+        saved_paths,
+        linked_count,
+        stripped_bilingual_lines,
+        retime_report,
+        loaded_into_mpv,
+    })
+}
+
+/// Check if Japanese subtitles for `(anilist_id, episode)` are available on Jimaku,
+/// and if so, prefetch & link them into `linked_subtitles` so they are ready immediately.
+pub async fn check_and_prefetch_jimaku_episode(
+    st: &AppState,
+    anilist_id: i64,
+    episode: i64,
+) -> bool {
+    let ep_key = episode.to_string();
+    if has_saved_subtitle(&st.db(), anilist_id, &ep_key) {
+        return true;
+    }
+    let has_key = {
+        let conn = st.db();
+        get_jimaku_api_key(&conn).is_some()
+    };
+    if !has_key {
+        return false;
+    }
+
+    let Ok(resp) = jimaku_search_files(st, anilist_id, Some(episode)).await else {
+        return false;
+    };
+    let Some(best) = resp
+        .files
+        .iter()
+        .find(|f| !f.is_rar && !f.is_bilingual && f.detected_episode == Some(episode) && f.match_score >= 90)
+        .or_else(|| {
+            resp.files
+                .iter()
+                .find(|f| !f.is_rar && !f.is_bilingual && f.is_archive && f.detected_episode.is_none())
+        })
+        .or_else(|| {
+            // Only fall back to a bilingual file if zero pure-Japanese files exist on Jimaku
+            // (`strip_bilingual_chinese_lines` will automatically clean out the Chinese lines!)
+            resp.files
+                .iter()
+                .find(|f| !f.is_rar && f.detected_episode == Some(episode))
+        })
+        .or_else(|| {
+            resp.files
+                .iter()
+                .find(|f| !f.is_rar && f.is_archive && f.detected_episode.is_none())
+        })
+    else {
+        return false;
+    };
+
+    let auto_retime = {
+        let conn = st.db_read();
+        db::get_setting(&conn, "pref.jimaku_auto_retime")
+            .ok()
+            .flatten()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    };
+    jimaku_download_and_process(st, anilist_id, &ep_key, &best.name, &best.url, auto_retime)
+        .await
+        .map(|r| r.linked_count > 0 || !r.saved_paths.is_empty())
+        .unwrap_or(false)
+}

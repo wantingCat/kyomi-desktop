@@ -51,6 +51,10 @@ export function computeNextUp(
 ): EpisodeRow | null {
   if (!detail) return null;
   const regular = detail.episodeList.filter((e) => !e.isSpecial);
+  if (detail.anilistStatus === "REPEATING") {
+    const next = (detail.anilistProgress ?? 0) + 1;
+    return regular.find((e) => e.number === next && (includeMissing || e.files.length > 0)) ?? null;
+  }
   return (
     regular.find((e) => !e.watchedAt && e.files.length > 0 && (e.progressPos ?? 0) > 0) ??
     regular.find((e) => !e.watchedAt && e.files.length > 0) ??

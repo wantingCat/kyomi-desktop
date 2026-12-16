@@ -314,7 +314,7 @@ pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<M
                     MIN(CASE WHEN g.manual = 1 THEN 1.0 ELSE COALESCE(g.confidence, 1.0) END) AS conf,
                     GROUP_CONCAT(DISTINCT f.library_id) AS libs,
                     MAX(
-                      (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT LIKE 'S%' AND w.ep_key NOT LIKE 'extra:%'),
+                      (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                       COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
                     ) AS watched
              FROM media m
@@ -357,7 +357,7 @@ pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<M
                 "SELECT {MEDIA_CARD_BASE_COLS},
                         COALESCE((SELECT MAX(qd.added_at) FROM qbit_downloads qd WHERE qd.anilist_id = m.anilist_id), ae.updated_at, m.fetched_at) AS added,
                         MAX(
-                          (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT LIKE 'S%' AND w.ep_key NOT LIKE 'extra:%'),
+                          (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                           CASE WHEN ae.status = 'COMPLETED' THEN MAX(COALESCE(ae.progress, 0), COALESCE(m.episodes, 1)) ELSE COALESCE(ae.progress, 0) END
                         ) AS watched
                  FROM media m
@@ -869,8 +869,8 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
         let known: HashSet<String> = d.episode_list.iter().map(|e| e.ep_key.clone()).collect();
         for key in files_by_key.keys() {
             if !known.contains(key) {
-                let is_special = key.starts_with('S');
-                let number = key.trim_start_matches('S').parse().unwrap_or(0);
+                let is_special = key.starts_with('S') || key.contains('.');
+                let number = key.trim_start_matches('S').split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0);
                 d.episode_list.push(EpisodeRow {
                     ep_key: key.clone(),
                     number,
@@ -1074,7 +1074,7 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
                                 (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f
                                   WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%'),
                                 MAX(
-                                  (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT LIKE 'S%' AND w.ep_key NOT LIKE 'extra:%'),
+                                  (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                                   COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
                                 )
                          FROM media m WHERE m.anilist_id = ?1",
@@ -1196,12 +1196,13 @@ pub async fn set_watched(
     let mut conn = st.db();
     let tx = conn.transaction().map_err(err)?;
     let mut newly_completed = 0i64;
+    let regular = ep_keys.iter().filter_map(|k| k.parse::<i64>().ok()).max();
     for key in ep_keys {
         if watched {
             let ins = tx
                 .execute(
-                    "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at) VALUES (?1, ?2, ?3)",
-                    params![anilist_id, key, now()],
+                    "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (?1, ?2, ?3 / 1000, ?3)",
+                    params![anilist_id, key, chrono::Utc::now().timestamp_millis()],
                 )
                 .map_err(err)?;
             if ins > 0 && !key.starts_with("extra:") {
@@ -1230,9 +1231,9 @@ pub async fn set_watched(
     }
     tx.commit().map_err(err)?;
     drop(conn);
-    if watched {
-        crate::anilist_sync::on_episode_watched(&app, &st, anilist_id);
-    } else {
+    if watched && regular.is_some() {
+        crate::anilist_sync::on_episode_watched(&app, &st, anilist_id, regular);
+    } else if !watched && regular.is_some() {
         crate::anilist_sync::on_episode_unwatched(&app, &st, anilist_id);
     }
     let _ = app.emit("library-changed", ());
@@ -1458,7 +1459,7 @@ fn up_next_item(conn: &rusqlite::Connection, ep: &player::Ep, at: i64) -> Option
                 m.cover_color, m.banner_url, m.banner_path,
                 COALESCE(e.title_en, e.title_romaji, e.title_ja), e.thumb_url, e.thumb_path, e.runtime,
                 (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%' AND f.ep_key NOT LIKE 'extra:%'),
-                (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT LIKE 'S%' AND w.ep_key NOT LIKE 'extra:%'),
+                (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                 NULLIF(m.logo_url, ''), m.logo_path
          FROM media m LEFT JOIN episodes e ON e.anilist_id = m.anilist_id AND e.ep_key = ?2
          WHERE m.anilist_id = ?1",

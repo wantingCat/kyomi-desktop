@@ -33,6 +33,8 @@ pub struct Parsed {
     pub episode_end: Option<u32>,
     /// e.g. episode "12.5" — usually a recap/special.
     pub episode_fraction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_digit: Option<u8>,
     pub special: Option<SpecialKind>,
     pub special_number: Option<u32>,
     /// Openings, endings, PVs, menus, ... — not real content.
@@ -275,7 +277,8 @@ pub fn parse_filename(name: &str) -> Parsed {
     if let Some(c) = RE_SXXEYY.captures(&s) {
         p.season = c[1].parse().ok();
         p.episode = c[2].parse().ok();
-        p.episode_fraction = c.get(3).is_some();
+        p.fraction_digit = c.get(3).and_then(|v| v.as_str().parse().ok());
+        p.episode_fraction = p.fraction_digit.is_some();
         p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
         p.episode_end = c.get(5).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
@@ -290,7 +293,8 @@ pub fn parse_filename(name: &str) -> Parsed {
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_DASH_EP.captures(&s) {
         p.episode = c[1].parse().ok();
-        p.episode_fraction = c.get(2).is_some();
+        p.fraction_digit = c.get(2).and_then(|v| v.as_str().parse().ok());
+        p.episode_fraction = p.fraction_digit.is_some();
         p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
         p.episode_end = c.get(4).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
@@ -303,7 +307,8 @@ pub fn parse_filename(name: &str) -> Parsed {
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_STAGE_EP.captures(&s) {
         p.episode = c[1].parse().ok();
-        p.episode_fraction = c.get(2).is_some();
+        p.fraction_digit = c.get(2).and_then(|v| v.as_str().parse().ok());
+        p.episode_fraction = p.fraction_digit.is_some();
         p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
     }
@@ -702,6 +707,7 @@ mod tests {
         let p = parse_filename("[Group] Re Zero - 12.5 [1080p].mkv");
         assert_eq!(p.episode, Some(12));
         assert!(p.episode_fraction);
+        assert_eq!(p.fraction_digit, Some(5));
     }
 
     #[test]

@@ -685,6 +685,7 @@ export interface MobileSyncStateReport {
 export interface MobileTransferReport {
   uploadedFiles: number;
   skippedFiles: number;
+  syncError: string | null;
   syncReport: MobileSyncStateReport | null;
 }
 

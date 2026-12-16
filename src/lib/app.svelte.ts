@@ -242,7 +242,7 @@ class AppStore {
   query = $state("");
 
   playback = $state<PlaybackPrefs>({
-    threshold: 90,
+    threshold: 85,
     resume: true,
     autoplay: true,
     prewarm: true,
@@ -571,7 +571,7 @@ class AppStore {
 
       const num = (v: string | undefined, d: number) => (v !== undefined && !isNaN(Number(v)) ? Number(v) : d);
       this.playback = {
-        threshold: Math.min(100, Math.max(50, num(prefs.watched_threshold, 90))),
+        threshold: Math.min(100, Math.max(50, num(prefs.watched_threshold, 85))),
         resume: prefs.resume !== "0",
         autoplay: prefs.autoplay !== "0",
         prewarm: prefs.player_prewarm !== "0",
@@ -859,9 +859,13 @@ class AppStore {
         active: false,
         cancelling: false,
         lastNote: note,
-        lastError: null,
+        lastError: rep.syncError,
       };
-      this.toast(note, "info", 6000);
+      if (rep.syncError) {
+        this.toast(note + " Sync incomplete. " + rep.syncError, "error", 10000);
+      } else {
+        this.toast(note, "info", 6000);
+      }
       return rep;
     } catch (e) {
       const msg = String(e);

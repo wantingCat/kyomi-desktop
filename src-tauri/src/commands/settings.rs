@@ -139,7 +139,7 @@ pub async fn rebuild_metadata(app: AppHandle, st: St<'_>) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn export_backup(st: St<'_>, path: String) -> CmdResult<backup::BackupSummary> {
-    let snap = backup::snapshot(&st.db());
+    let snap = backup::snapshot(&st.db()).map_err(|e| format!("Could not read backup data: {e:#}"))?;
     tauri::async_runtime::spawn_blocking(move || {
         let p = std::path::PathBuf::from(&path);
         backup::write_file(&p, &snap).map_err(|e| format!("{e:#}"))?;
