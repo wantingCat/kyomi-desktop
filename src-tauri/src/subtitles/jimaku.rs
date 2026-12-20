@@ -70,6 +70,22 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
     Ok(selected)
 }
 
+// Only a genuinely unnumbered single subtitle may be assigned by selection.
+// Episode parsing also returns None for specials and fractional episodes.
+fn unnumbered_single(paths: &[PathBuf]) -> bool {
+    matches!(paths, [path] if path.file_stem().and_then(|s| s.to_str())
+        .is_some_and(|stem| !stem.chars().any(|c| c.is_ascii_digit())))
+}
+
+#[test]
+fn unmatched_numbered_archive_cannot_replace_the_selected_episode() {
+    for name in ["Show S01E05.srt", "Show OVA 01.ass", "Show 3.5.srt"] {
+        assert!(!unnumbered_single(&[PathBuf::from(name)]));
+    }
+    assert!(unnumbered_single(&[PathBuf::from("Japanese.srt")]));
+    assert!(!unnumbered_single(&["a.srt".into(), "b.srt".into()]));
+}
+
 #[test]
 fn pack_links_are_independent_and_never_substitute_another_episode() {
     let db = Connection::open_in_memory().unwrap();
@@ -110,6 +126,25 @@ fn failed_pack_link_preserves_existing_files() {
         cc: false, was_retimed: false, offset_ms: None,
     };
     assert!(link_downloads(&db, 1, "1", vec![item], vec![]).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+
+    // A deferred constraint fails at commit, after the new sidecar was installed.
+    db.execute_batch("DROP TRIGGER fail_insert;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE parents(id INTEGER PRIMARY KEY);
+        CREATE TABLE children(parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_commit AFTER INSERT ON linked_subtitles
+        BEGIN INSERT INTO children VALUES (1); END;").unwrap();
+    let staged = stage_for(&path).unwrap();
+    write_subtitle(&staged, b"replacement").unwrap();
+    let item = PendingUpsert {
+        staged: Some(staged), video: Some(dir.path().join("show.mkv")), ep_key: "1".into(),
+        path: path.to_string_lossy().into_owned(), lang: "ja".into(),
+        cc: false, was_retimed: false, offset_ms: None,
+    };
+    let error = link_downloads(&db, 1, "1", vec![item], vec![]).unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"));
     assert_eq!(std::fs::read(path).unwrap(), b"old");
     assert_eq!(std::fs::read(other).unwrap(), b"other");
 }
@@ -653,7 +688,7 @@ pub async fn jimaku_download_and_process_opts(
                             errors.push(format!("Episode {key}: {e}"));
                         }
                     }
-                } else if extracted.len() == 1 {
+                } else if unnumbered_single(&extracted) {
                     let first = &extracted[0];
                     let ext = first
                         .extension()
@@ -690,8 +725,8 @@ pub async fn jimaku_download_and_process_opts(
                         orig_backup.clone()
                     };
 
-                    let mut final_path = working_src.clone();
-                    let mut staged = None;
+                    let staged;
+                    let mut final_path = orig_dir.join(format!("ep{safe_ep}.ja.{ext}"));
                     let mut was_retimed = false;
                     let mut offset_ms = None;
 
@@ -710,12 +745,15 @@ pub async fn jimaku_download_and_process_opts(
                             write_subtitle(&temp, &std::fs::read(&working_src)?)?;
                         }
                         final_path = sidecar_dest;
-                        staged = Some(temp);
+                        staged = temp;
+                    } else {
+                        staged = stage_for(&final_path)?;
+                        write_subtitle(&staged, &std::fs::read(&working_src)?)?;
                     }
 
                     let p_str = final_path.to_string_lossy().to_string();
                     ups.push(PendingUpsert {
-                        staged,
+                        staged: Some(staged),
                         video: video_path,
                         ep_key: ep_key_owned,
                         path: p_str.clone(),
