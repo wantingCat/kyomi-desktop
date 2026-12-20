@@ -1306,10 +1306,20 @@ fn merge_mobile_progress(
     items: &[Value],
     threshold: f64,
 ) -> Result<(usize, HashMap<i64, i64>)> {
+    // Legacy phones may report a regular number for an OVA in a TV folder.
+    static SPECIAL: OnceLock<regex::Regex> = OnceLock::new();
+    let special = SPECIAL.get_or_init(|| regex::Regex::new(
+        r"(?i)(?:^|[\s._\-\[(])(?:(?:ova|oad|sp|special)[\s._-]*\d{1,3}\b|(?:ova|oad|sp|special)[\])]|\bs00?e\d)"
+    ).unwrap());
     let mut newly_completed: HashMap<i64, i64> = HashMap::new();
     let mut changes = 0;
     let conn = db.transaction()?;
     for it in items {
+        if it.get("isSpecial").and_then(Value::as_bool) == Some(true)
+            || it.get("videoName").and_then(Value::as_str).is_some_and(|name| special.is_match(name))
+        {
+            continue;
+        }
         let Some(aid) = it
             .get("anilistId")
             .and_then(|v| v.as_i64())
@@ -1736,6 +1746,18 @@ pub async fn sync_mobile_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_special_progress_never_completes_the_regular_episode() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::db::migrate_for_tests(&db).unwrap();
+        for name in ["Show OVA 01.mkv", "Show SP01.mkv", "Show [OVA] - 01.mkv", "Show S00E01.mkv"] {
+            let row = json!({"anilistId":7,"episodeNumber":1,"completed":true,"updatedAt":100,"videoName":name});
+            assert_eq!(merge_mobile_progress(&mut db, &[row], 0.85).unwrap().0, 0);
+        }
+        let row = json!({"anilistId":7,"episodeNumber":1,"completed":true,"updatedAt":100,"videoName":"Special A - 01.mkv"});
+        assert_eq!(merge_mobile_progress(&mut db, &[row], 0.85).unwrap().1.get(&7), Some(&1));
+    }
 
     #[test]
     fn fractional_completion_is_local_and_idempotent() {
