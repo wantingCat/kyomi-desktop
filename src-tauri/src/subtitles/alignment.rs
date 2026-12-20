@@ -476,12 +476,37 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
         }
 
         let mut segs: Vec<(i64, i64)> = Vec::new();
-        for (i, &k) in chosen_k.iter().enumerate() {
-            let off = candidates[k];
+        let mut i = 0;
+        while i < n {
+            let k = chosen_k[i];
+            let mut end = i + 1;
+            while end < n && chosen_k[end] == k {
+                end += 1;
+            }
+            // Recover the local peak when the much longer main segment biased
+            // global refinement. Keep short/noisy runs and ties unchanged.
+            let base = candidates[k];
+            let mut off = base;
+            if end - i >= 5 && end - i < n {
+                let score = |shift| target[i..end].iter()
+                    .map(|&cue| span_overlap_score(cue, shift, reference)).sum::<i64>();
+                let mut peak = score(base);
+                for delta in (-300..=300).step_by(10) {
+                    let shift = base + delta;
+                    if shift.abs() <= MAX_SHIFT_MS {
+                        let value = score(shift);
+                        if value > peak {
+                            peak = value;
+                            off = shift;
+                        }
+                    }
+                }
+            }
             if segs.last().map(|&(_, prev_off)| prev_off != off).unwrap_or(true) {
                 let seg_start = if i == 0 { 0 } else { target[i].start_ms };
                 segs.push((seg_start, off));
             }
+            i = end;
         }
         segs
     } else {
