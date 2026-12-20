@@ -459,7 +459,7 @@ pub fn retime_subtitle_file(
         anyhow!("Could not compute a reliable alignment between target and reference subtitles.")
     })?;
 
-    let retimed_text = rewrite_subtitle_timestamps(content, &ext, |ms| model.apply(ms));
+    let retimed_text = rewrite_subtitle_with_model(content, &ext, &model);
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -484,7 +484,10 @@ fn write_subtitle(path: &Path, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         bail!("Cannot save an empty subtitle to {}", path.display());
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("Cannot create a subtitle in {}", parent.display()))?;
     staged.write_all(bytes).and_then(|_| staged.as_file().sync_all())
@@ -614,7 +617,7 @@ pub fn retime_subtitle_against_reference_cues(
         anyhow!("Could not compute a reliable alignment between Jimaku and stream subtitles.")
     })?;
 
-    let retimed_text = rewrite_subtitle_timestamps(content, &ext, |ms| model.apply(ms));
+    let retimed_text = rewrite_subtitle_with_model(content, &ext, &model);
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

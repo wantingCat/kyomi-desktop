@@ -164,3 +164,75 @@ fn language_tag_nearest_extension_wins() {
         Some("en")
     );
 }
+
+#[test]
+fn special_or_audio_channel_words_do_not_reject_regular_episodes() {
+    let regular_cases = [
+        ("Special A - 01.ja", Some(1)),
+        ("Show - 02 - Special Grade.ja", Some(2)),
+        ("Show - 05 - Special Training.ja", Some(5)),
+        ("Show - 01 [Special Edition].ja", Some(1)),
+        ("[SP] Show - 01.ja", Some(1)),
+        ("Show - 01 [BluRay 1080p - 5.1].ja", Some(1)),
+        ("Show [BluRay - 2.0] - 04.ja", Some(4)),
+    ];
+    for (stem, expected) in regular_cases {
+        assert_eq!(extract_sub_episode(stem).1, expected, "{stem}");
+    }
+    let non_regular_cases = [
+        "Show OVA 01.ja",
+        "Show - Special 2.ja",
+        "Show SP01.ja",
+        "Show - OAD 01.ja",
+        "Show - 12.5.ja",
+        "Show S01E12.5.en",
+        "12.5.jpn",
+    ];
+    for stem in non_regular_cases {
+        assert_eq!(extract_sub_episode(stem).1, None, "{stem}");
+    }
+}
+
+#[test]
+fn aligns_small_sub_350ms_offsets_cleanly() {
+    let reference: Vec<Span> = (0..40)
+        .map(|i| Span {
+            start_ms: 10_000 + i * 2_000,
+            end_ms: 10_000 + i * 2_000 + 800,
+        })
+        .collect();
+    for shift in [220_i64, -210_i64] {
+        let target: Vec<Span> = reference
+            .iter()
+            .map(|r| Span {
+                start_ms: r.start_ms - shift,
+                end_ms: r.end_ms - shift,
+            })
+            .collect();
+        let model = align_subtitle_spans(&target, &reference).expect("should align small offset");
+        assert!(
+            (model.primary_offset_ms - shift).abs() <= 20,
+            "expected ~{shift}ms, got {}ms",
+            model.primary_offset_ms
+        );
+    }
+}
+
+#[test]
+fn piecewise_model_rewrite_preserves_cue_duration_across_split() {
+    let model = AlignmentModel {
+        segments: vec![(0, -12_500), (600_000, 4_500)],
+        primary_offset_ms: -12_500,
+        matched_cues: 30,
+    };
+    let srt = "1\n00:09:59,000 --> 00:10:02,000\nBridging line\n\n2\n00:10:05,000 --> 00:10:07,000\nAfter split\n";
+    let rewritten = rewrite_subtitle_with_model(srt, "srt", &model);
+    let cues = parse_subtitle_cues(&rewritten, "srt");
+    assert_eq!(cues.len(), 2);
+    // Cue 1 starts before 600_000 -> shifted cleanly by -12_500 preserving its 3000ms duration
+    assert_eq!(cues[0].start_ms, 586_500);
+    assert_eq!(cues[0].end_ms, 589_500);
+    // Cue 2 starts after 600_000 -> shifted cleanly by +4_500
+    assert_eq!(cues[1].start_ms, 609_500);
+    assert_eq!(cues[1].end_ms, 611_500);
+}

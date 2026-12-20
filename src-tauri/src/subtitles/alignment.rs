@@ -147,10 +147,10 @@ pub fn parse_subtitle_spans(content: &str, ext: &str) -> Vec<Span> {
     filtered
 }
 
-/// Apply a piecewise time mapping `map_fn(ms) -> new_ms` to `.srt`, `.vtt`, or `.ass`/`.ssa` content.
-pub fn rewrite_subtitle_timestamps<F>(content: &str, ext: &str, map_fn: F) -> String
+/// Rewrite all cue timestamps in `.srt`, `.vtt`, or `.ass`/`.ssa` content using a per-cue mapper.
+fn rewrite_subtitle_spans<F>(content: &str, ext: &str, map_pair: F) -> String
 where
-    F: Fn(i64) -> i64,
+    F: Fn(i64, i64) -> (i64, i64),
 {
     let ext_lower = ext.to_ascii_lowercase();
     let is_ass = matches!(ext_lower.as_str(), "ass" | "ssa");
@@ -171,9 +171,7 @@ where
                     if let (Some(s), Some(e)) =
                         (parse_ass_time(fields[1]), parse_ass_time(fields[2]))
                     {
-                        let dur = (e - s).max(0);
-                        let new_s = map_fn(s).max(0);
-                        let new_e = map_fn(e).max(new_s + dur.min(100));
+                        let (new_s, new_e) = map_pair(s, e);
                         let rebuilt = format!(
                             "Dialogue:{},{},{},{},{},{},{},{},{},{}",
                             fields[0],
@@ -198,9 +196,7 @@ where
             let right_time = right_parts.next().unwrap_or("");
             let right_extra = right_parts.next().unwrap_or("");
             if let (Some(s), Some(e)) = (parse_srt_vtt_time(left), parse_srt_vtt_time(right_time)) {
-                let dur = (e - s).max(0);
-                let new_s = map_fn(s).max(0);
-                let new_e = map_fn(e).max(new_s + dur.min(100));
+                let (new_s, new_e) = map_pair(s, e);
                 let (fs, fe) = if is_vtt {
                     (format_vtt_time(new_s), format_vtt_time(new_e))
                 } else {
@@ -221,6 +217,31 @@ where
     out_lines.join(line_ending)
 }
 
+/// Apply a scalar time mapping `map_fn(ms) -> new_ms` to `.srt`, `.vtt`, or `.ass`/`.ssa` content.
+pub fn rewrite_subtitle_timestamps<F>(content: &str, ext: &str, map_fn: F) -> String
+where
+    F: Fn(i64) -> i64,
+{
+    rewrite_subtitle_spans(content, ext, |s, e| {
+        let dur = (e - s).max(0);
+        let new_s = map_fn(s).max(0);
+        let new_e = map_fn(e).max(new_s + dur.min(100));
+        (new_s, new_e)
+    })
+}
+
+/// Rewrite subtitle timestamps with a piecewise `AlignmentModel`, shifting each cue's start and end
+/// by the same segment offset at `start_ms` so cues straddling a commercial-break split never stretch or crush.
+pub fn rewrite_subtitle_with_model(content: &str, ext: &str, model: &AlignmentModel) -> String {
+    rewrite_subtitle_spans(content, ext, |s, e| {
+        let dur = (e - s).max(0);
+        let off = model.offset_at(s);
+        let new_s = (s + off).max(0);
+        let new_e = (e + off).max(new_s + dur.min(100));
+        (new_s, new_e)
+    })
+}
+
 /// Piecewise alignment result from Alass-style dynamic programming.
 #[derive(Debug, Clone)]
 pub struct AlignmentModel {
@@ -232,7 +253,7 @@ pub struct AlignmentModel {
 }
 
 impl AlignmentModel {
-    pub fn apply(&self, t_ms: i64) -> i64 {
+    pub fn offset_at(&self, t_ms: i64) -> i64 {
         let mut offset = self.primary_offset_ms;
         for &(seg_start, seg_off) in &self.segments {
             if t_ms >= seg_start {
@@ -241,7 +262,11 @@ impl AlignmentModel {
                 break;
             }
         }
-        (t_ms + offset).max(0)
+        offset
+    }
+
+    pub fn apply(&self, t_ms: i64) -> i64 {
+        (t_ms + self.offset_at(t_ms)).max(0)
     }
 }
 
@@ -343,41 +368,51 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
         return None;
     }
 
-    // Pick up to 10 distinct candidate offsets, including zero (at least 350ms apart)
+    // Pick up to 9 distinct histogram peaks (at least 350ms apart), THEN ensure 0ms is included
+    // as an unshifted baseline so real small offsets in (-350ms, +350ms) are never blocked.
     let mut ranked: Vec<(i64, i64)> = hist.into_iter().map(|(b, w)| (b * BUCKET_MS, w)).collect();
     ranked.sort_by_key(|&(off, weight)| (std::cmp::Reverse(weight), off.abs(), off));
 
-    let mut candidates = vec![0i64];
+    let mut candidates: Vec<i64> = Vec::with_capacity(10);
     for (off, _) in ranked {
         if candidates.iter().all(|&c| (c - off).abs() >= 350) {
             candidates.push(off);
-            if candidates.len() >= 10 {
+            if candidates.len() >= 9 {
                 break;
             }
         }
     }
+    let appended_zero = !candidates.contains(&0);
+    if appended_zero {
+        candidates.push(0);
+    }
 
-    // Refine each candidate offset to 10ms precision globally
+    // Refine each histogram candidate to 10ms precision globally (keep explicit 0ms baseline exact).
     let mut best_global_off = 0i64;
-    let mut best_global_score = -1i64;
-    for cand in &mut candidates {
-        let base = *cand;
+    let mut best_global_score = i64::MIN;
+    let mut refined: Vec<i64> = Vec::with_capacity(candidates.len() + 1);
+    for (idx, &base) in candidates.iter().enumerate() {
+        let is_exact_zero_baseline = appended_zero && idx + 1 == candidates.len();
+        let radius = if is_exact_zero_baseline { 0 } else { 150 };
         let mut best_off = base;
-        let mut best_score = -1i64;
-        let radius = if base == 0 { 0 } else { 150 };
+        let mut best_score = i64::MIN;
         for delta in (-radius..=radius).step_by(10) {
             let off = base + delta;
-            if off.abs() > MAX_SHIFT_MS { continue; }
+            if off.abs() > MAX_SHIFT_MS {
+                continue;
+            }
             let sc: i64 = target
                 .iter()
                 .map(|&sp| span_overlap_score(sp, off, reference))
                 .sum();
-            if sc > best_score {
+            if sc > best_score || (sc == best_score && off.abs() < best_off.abs()) {
                 best_score = sc;
                 best_off = off;
             }
         }
-        *cand = best_off;
+        if !refined.contains(&best_off) {
+            refined.push(best_off);
+        }
         if best_score > best_global_score
             || (best_score == best_global_score && best_off.abs() < best_global_off.abs())
         {
@@ -385,6 +420,10 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
             best_global_off = best_off;
         }
     }
+    if !refined.contains(&0) {
+        refined.push(0);
+    }
+    let candidates = refined;
 
     let zero_score: i64 = target
         .iter()
@@ -577,7 +616,7 @@ pub fn compute_live_mkv_cue_offset_outcome(
     candidates.push(0);
 
     let mut best_off = 0i64;
-    let mut best_score = -1i64;
+    let mut best_score = i64::MIN;
     for base in candidates {
         for delta in (-150..=150).step_by(10) {
             let off = base + delta;

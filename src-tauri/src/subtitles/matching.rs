@@ -84,14 +84,22 @@ pub fn detect_sub_language(stem: &str) -> Option<String> {
 /// - `[08]`
 /// - bare `25.srt` / `25.ja.srt` / `01.ja[cc].ass`
 pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
-    // Integer targets cannot safely represent recaps or specials.
-    static NON_REGULAR: OnceLock<Regex> = OnceLock::new();
-    let non_regular = NON_REGULAR.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[(])(?:(?:ova|oad|sp|special)\d*\b|(?:s\d{1,2}[ ._-]*e|\d{1,2}x|(?:ep(?:isode)?|e|#|-)[ ._-]*|^)\d{1,4}\.\d(?:v\d)?(?:$|[\s._\-\[\])]))").unwrap()
+    // Reject explicit numbered OVA/OAD/SP/Special markers (e.g. "Show OVA 01", "Show - Special 2",
+    // "Show SP01") without falsely rejecting titles/tags like "Special A - 01", "Special Grade",
+    // "[Special Edition]", or "[SP] Show - 01".
+    static SPECIAL_EP_MARKER: OnceLock<Regex> = OnceLock::new();
+    let special_ep_marker = SPECIAL_EP_MARKER.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[(])(?:ova|oad|sp|special)(?:[\s._\-–—]*0*\d{1,3}(?:v\d)?(?:$|[\s._\-\[\])]))").unwrap()
     });
-    if non_regular.is_match(stem) {
+    if special_ep_marker.is_match(stem) {
         return (None, None);
     }
+
+    let is_fractional_tail = |after: &str| -> bool {
+        let mut chars = after.chars();
+        matches!(chars.next(), Some('.')) && matches!(chars.next(), Some(c) if c.is_ascii_digit())
+    };
+
     static RE_SXXEXX: OnceLock<Regex> = OnceLock::new();
     static RE_NXN: OnceLock<Regex> = OnceLock::new();
     static RE_EP: OnceLock<Regex> = OnceLock::new();
@@ -109,6 +117,9 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
         .unwrap()
     });
     if let Some(c) = re_sxxexx.captures(stem) {
+        if is_fractional_tail(&stem[c.get(2).unwrap().end()..]) {
+            return (None, None);
+        }
         let s = c[1].parse::<i64>().ok();
         let e = c[2].parse::<i64>().ok();
         return (s, e);
@@ -117,6 +128,9 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     // 2. 1x08
     let re_nxn = RE_NXN.get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{1,3})(?:v\d)?\b").unwrap());
     if let Some(c) = re_nxn.captures(stem) {
+        if is_fractional_tail(&stem[c.get(2).unwrap().end()..]) {
+            return (None, None);
+        }
         let s = c[1].parse::<i64>().ok();
         let e = c[2].parse::<i64>().ok();
         return (s, e);
@@ -130,6 +144,9 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
         .unwrap()
     });
     if let Some(c) = re_ep.captures(stem) {
+        if is_fractional_tail(&stem[c.get(1).unwrap().end()..]) {
+            return (None, None);
+        }
         if let Ok(ep) = c[1].parse::<i64>() {
             return (None, Some(ep));
         }
@@ -139,6 +156,9 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     let re_hash = RE_HASH
         .get_or_init(|| Regex::new(r"#\s*0*(\d{1,4})(?:v\d)?(?:\b|[\s._\-\]\)]|$)").unwrap());
     if let Some(c) = re_hash.captures(stem) {
+        if is_fractional_tail(&stem[c.get(1).unwrap().end()..]) {
+            return (None, None);
+        }
         if let Ok(ep) = c[1].parse::<i64>() {
             return (None, Some(ep));
         }
@@ -153,7 +173,7 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     }
 
     // 6. Dash pattern: "Show - 01", "Show - 12 END"
-    // Must not read "- 1080p" or "- 720p" or "- 264" as episode numbers.
+    // Must not read "- 1080p", "- 720p", "- 264", "- 5.1", or "- 12.5" recaps as integer episode numbers.
     let re_dash = RE_DASH.get_or_init(|| {
         Regex::new(r"[\s._][\-–—][\s._]*0*(\d{1,4})(?:v\d)?(?:\s*(?:END|FIN))?(?:[\s._\-\[\(]|$)")
             .unwrap()
@@ -161,6 +181,9 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     for c in re_dash.captures_iter(stem) {
         let m = c.get(1).unwrap();
         let after = &stem[m.end()..];
+        if is_fractional_tail(after) {
+            continue;
+        }
         let next_char = after.chars().next().map(|ch| ch.to_ascii_lowercase());
         if matches!(next_char, Some('p' | 'i' | 'k' | 'b' | 'f')) {
             continue;
@@ -187,11 +210,14 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
         }
     }
 
-    // 8. Bare number filename: "25", "25.ja", "01.ja[cc]"
+    // 8. Bare number filename: "25", "25.ja", "01.ja[cc]" (never "12.5.jpn")
     let re_bare = RE_BARE.get_or_init(|| {
         Regex::new(r"^\s*0*(\d{1,4})(?:v\d)?(?:[\.\s_\-\[\(][a-zA-Z\[\]\(\)\._\-]*)?$").unwrap()
     });
     if let Some(c) = re_bare.captures(stem) {
+        if is_fractional_tail(&stem[c.get(1).unwrap().end()..]) {
+            return (None, None);
+        }
         if let Ok(ep) = c[1].parse::<i64>() {
             return (None, Some(ep));
         }

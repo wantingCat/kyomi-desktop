@@ -469,78 +469,92 @@ pub async fn jimaku_download_and_process_opts(
                 let mut ups = Vec::new();
 
                 if !preview.matches.is_empty() {
+                    let mut first_err: Option<anyhow::Error> = None;
                     for m in preview.matches {
-                        let src_pb = PathBuf::from(&m.source_path);
-                        let ext = src_pb
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("srt")
-                            .to_ascii_lowercase();
-                        let safe_ep: String = m
-                            .ep_key
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                            .collect();
-                        let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
-                        write_subtitle(&orig_backup, &std::fs::read(&src_pb)?)?;
+                        let ep_res: Result<()> = (|| {
+                            let src_pb = PathBuf::from(&m.source_path);
+                            let ext = src_pb
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("srt")
+                                .to_ascii_lowercase();
+                            let safe_ep: String = m
+                                .ep_key
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                                .collect();
+                            let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                            write_subtitle(&orig_backup, &std::fs::read(&src_pb)?)?;
 
-                        let working_src = if strip_bilingual {
-                            if let Ok(raw_txt) = std::fs::read_to_string(&orig_backup) {
-                                let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
-                                if n_strip > 0 {
-                                    st_cnt += n_strip;
-                                    let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
-                                    write_subtitle(&clean_path, cleaned.as_bytes())?;
-                                    clean_path
+                            let working_src = if strip_bilingual {
+                                if let Ok(raw_txt) = std::fs::read_to_string(&orig_backup) {
+                                    let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
+                                    if n_strip > 0 {
+                                        st_cnt += n_strip;
+                                        let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                                        write_subtitle(&clean_path, cleaned.as_bytes())?;
+                                        clean_path
+                                    } else {
+                                        orig_backup.clone()
+                                    }
                                 } else {
                                     orig_backup.clone()
                                 }
                             } else {
                                 orig_backup.clone()
-                            }
-                        } else {
-                            orig_backup.clone()
-                        };
+                            };
 
-                        let vpath = Path::new(&m.video_path);
-                        let sidecar_dest = if vpath.is_file() {
-                            build_target_sub_path(vpath, "ja", m.cc, &ext)
-                        } else {
-                            PathBuf::from(&m.target_path)
-                        };
+                            let vpath = Path::new(&m.video_path);
+                            let sidecar_dest = if vpath.is_file() {
+                                build_target_sub_path(vpath, "ja", m.cc, &ext)
+                            } else {
+                                PathBuf::from(&m.target_path)
+                            };
 
-                        let mut final_path = sidecar_dest.clone();
-                        let mut was_retimed = false;
-                        let mut offset_ms = None;
+                            let mut final_path = sidecar_dest.clone();
+                            let mut was_retimed = false;
+                            let mut offset_ms = None;
 
-                        if auto_retime && vpath.is_file() {
-                            if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
-                                final_path = PathBuf::from(&rt.output_path);
-                                was_retimed = true;
-                                offset_ms = Some(rt.offset_ms);
-                                if m.ep_key == ep_key_owned {
-                                    rt_rep = Some(rt);
+                            if auto_retime && vpath.is_file() {
+                                if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
+                                    final_path = PathBuf::from(&rt.output_path);
+                                    was_retimed = true;
+                                    offset_ms = Some(rt.offset_ms);
+                                    if m.ep_key == ep_key_owned {
+                                        rt_rep = Some(rt);
+                                    }
                                 }
                             }
-                        }
-                        if !was_retimed {
-                            write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
-                        }
-                        if vpath.is_file() {
-                            remove_stale_ja_sidecars_on_disk(vpath, &final_path);
-                        }
+                            if !was_retimed {
+                                write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
+                            }
+                            if vpath.is_file() {
+                                remove_stale_ja_sidecars_on_disk(vpath, &final_path);
+                            }
 
-                        let p_str = final_path.to_string_lossy().to_string();
-                        ups.push(PendingUpsert {
-                            ep_key: m.ep_key,
-                            path: p_str.clone(),
-                            lang: "ja".to_string(),
-                            cc: m.cc,
-                            was_retimed,
-                            offset_ms,
-                        });
-                        sp.push(p_str);
-                        lc += 1;
+                            let p_str = final_path.to_string_lossy().to_string();
+                            ups.push(PendingUpsert {
+                                ep_key: m.ep_key,
+                                path: p_str.clone(),
+                                lang: "ja".to_string(),
+                                cc: m.cc,
+                                was_retimed,
+                                offset_ms,
+                            });
+                            sp.push(p_str);
+                            lc += 1;
+                            Ok(())
+                        })();
+                        if let Err(e) = ep_res {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    if lc == 0 {
+                        if let Some(e) = first_err {
+                            return Err(e);
+                        }
                     }
                 } else if extracted.len() == 1 {
                     let first = &extracted[0];
