@@ -236,3 +236,13 @@ fn piecewise_model_rewrite_preserves_cue_duration_across_split() {
     assert_eq!(cues[1].start_ms, 609_500);
     assert_eq!(cues[1].end_ms, 611_500);
 }
+
+#[test]
+fn dotted_release_tags_are_not_recaps() {
+    for tag in ["1080p", "10bit", "1920x1080", "720i"] {
+        assert_eq!(extract_sub_episode(&format!("Show.S02E03.{tag}.ja")), (Some(2), Some(3)));
+    }
+    for stem in ["Show.S02E03.5.ja", "Show.E03.5v2", "03.5"] {
+        assert_eq!(extract_sub_episode(stem).1, None);
+    }
+}
