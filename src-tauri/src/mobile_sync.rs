@@ -884,7 +884,7 @@ pub async fn transfer_episodes(
 
     // Map remote files already present in `clean_series` on Mobile for smart byte-size deduplication
     let mut remote_videos: HashMap<String, Option<u64>> = HashMap::new();
-    let mut remote_subs: HashMap<String, Option<u64>> = HashMap::new();
+    let mut remote_subs = HashSet::new();
     if let Some(ref mst) = pre_status {
         if let Some(rem_series) = mst
             .series
@@ -894,7 +894,7 @@ pub async fn transfer_episodes(
             for rep in &rem_series.episodes {
                 remote_videos.insert(rep.video_name.to_ascii_lowercase(), rep.video_size_bytes);
                 if let Some(ref sname) = rep.subtitle_name {
-                    remote_subs.insert(sname.to_ascii_lowercase(), rep.subtitle_size_bytes);
+                    remote_subs.insert(sname.to_ascii_lowercase());
                 }
             }
         }
@@ -973,19 +973,9 @@ pub async fn transfer_episodes(
             let paired_sub_name = format!("{vstem}.ja{cc_part}.{ext}");
 
             let local_ssize = std::fs::metadata(&sub_pb).map(|m| m.len()).ok();
-            let skip_sub = skip_existing
-                && local_ssize.is_some()
-                && remote_subs
-                    .get(&paired_sub_name.to_ascii_lowercase())
-                    .copied()
-                    .flatten()
-                    == local_ssize;
-
-            if skip_sub {
-                skipped_files += 1;
-            } else {
-                upload_queue.push((sub_pb, paired_sub_name, ep.ep_key.clone(), local_ssize.unwrap_or(0)));
-            }
+            // Edits to timestamps often keep exactly the same byte length.
+            // Send the bytes and let Mobile compare against its active file.
+            upload_queue.push((sub_pb, paired_sub_name, ep.ep_key.clone(), local_ssize.unwrap_or(0)));
         }
     }
 
@@ -1000,7 +990,10 @@ pub async fn transfer_episodes(
     for (idx, (local_path, target_name, ep_key, _est_size)) in upload_queue.into_iter().enumerate() {
         let enc_name =
             percent_encoding::utf8_percent_encode(&target_name, percent_encoding::NON_ALPHANUMERIC);
-        let endpoint = format!("{norm_base}/api/upload?series={enc_series}&filename={enc_name}");
+        let mut endpoint = format!("{norm_base}/api/upload?series={enc_series}&filename={enc_name}");
+        if skip_existing && remote_subs.contains(&target_name.to_ascii_lowercase()) {
+            endpoint.push_str("&skipIdentical=true");
+        }
         let batch_ctx = BatchTransferCtx {
             kind: "episodes".into(),
             device_name: device_name.clone(),
