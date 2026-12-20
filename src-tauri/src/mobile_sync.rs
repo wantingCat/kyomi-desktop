@@ -1418,6 +1418,14 @@ async fn sync_request(request: reqwest::RequestBuilder, action: &str) -> Result<
         .with_context(|| format!("Invalid mobile response while trying to {action}."))
 }
 
+fn confirm_anilist_handoff(response: Result<Value>) -> Result<()> {
+    // The mobile error body may include account data. Never echo it into sync errors.
+    if response?.get("ok").and_then(Value::as_bool) != Some(true) {
+        bail!("Mobile did not confirm linking AniList. Retry sync.");
+    }
+    Ok(())
+}
+
 fn sync_count(body: &Value, key: &str) -> Result<usize> {
     body.get(key)
         .and_then(Value::as_u64)
@@ -1710,22 +1718,23 @@ pub async fn sync_mobile_state(
 
     // 4. Optional 1-click AniList token handoff if Desktop is logged in and Mobile isn't yet
     if !status.anilist_connected {
-        let desktop_token = db::get_setting(&st.db_read(), "anilist.token")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        if let Some(tok) = desktop_token {
-            if let Ok(resp) = lan_upload_client()
-                .post(format!("{norm_base}/api/sync/anilist-auth"))
-                .json(&json!({ "token": tok }))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    report.linked_anilist = true;
+        let desktop_token = db::get_setting(&st.db_read(), "anilist.token");
+        match desktop_token {
+            Ok(Some(tok)) if !tok.trim().is_empty() => {
+                let response = sync_request(
+                    client
+                        .post(format!("{norm_base}/api/sync/anilist-auth"))
+                        .json(&json!({ "token": tok })),
+                    "link AniList on mobile",
+                )
+                .await;
+                match confirm_anilist_handoff(response) {
+                    Ok(()) => report.linked_anilist = true,
+                    Err(e) => step_errors.push(e.to_string()),
                 }
             }
+            Ok(_) => {}
+            Err(_) => step_errors.push("Could not read the desktop AniList session.".into()),
         }
     }
 
@@ -1739,6 +1748,18 @@ pub async fn sync_mobile_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anilist_handoff_requires_confirmation_and_reports_transport_errors() {
+        confirm_anilist_handoff(Ok(json!({"ok": true}))).unwrap();
+        for body in [json!({}), json!({"ok": false, "error": "private"})] {
+            let message = confirm_anilist_handoff(Ok(body)).unwrap_err().to_string();
+            assert!(message.contains("AniList"));
+            assert!(!message.contains("private"));
+        }
+        let error = confirm_anilist_handoff(Err(anyhow!("HTTP 400"))).unwrap_err();
+        assert_eq!(error.to_string(), "HTTP 400");
+    }
 
     #[test]
     fn legacy_special_progress_never_completes_the_regular_episode() {
