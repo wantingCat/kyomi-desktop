@@ -359,6 +359,37 @@ fn local_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+const MOBILE_HTTP_PORTS: [u16; 3] = [8080, 8088, 8765];
+
+fn discovery_reply_url(data: &[u8], peer: std::net::IpAddr) -> Option<String> {
+    let reply: Value = serde_json::from_slice(data).ok()?;
+    if reply.get("app")?.as_str()? != "Kyomi" {
+        return None;
+    }
+    // Use the responding interface, even when the phone advertises its VPN address.
+    let port = match reply.get("port") {
+        Some(value) => u16::try_from(value.as_u64()?).ok()?,
+        None => reply.get("url").and_then(Value::as_str)
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| url.port()).unwrap_or(MOBILE_HTTP_PORTS[0]),
+    };
+    (port != 0).then(|| format!("http://{peer}:{port}"))
+}
+
+#[test]
+fn discovery_handles_dynamic_ports_and_legacy_replies() {
+    let peer = "192.168.1.8".parse().unwrap();
+    for (data, port) in [
+        (json!({"app":"Kyomi","port":50321}),50321),
+        (json!({"app":"Kyomi","url":"http://10.0.0.1:8088"}),8088),
+        (json!({"app":"Kyomi"}),8080),
+    ] {
+        assert_eq!(discovery_reply_url(data.to_string().as_bytes(),peer).unwrap(),format!("http://{peer}:{port}"));
+    }
+    assert!(discovery_reply_url(br#"{"app":"Kyomi","port":65536}"#, peer).is_none());
+    assert_eq!(MOBILE_HTTP_PORTS, [8080,8088,8765]);
+}
+
 /// Fast UDP broadcast discovery (`:48888`) for Protocol v2 Kyomi Mobile (iOS & Android) devices on any subnet/port.
 fn udp_discover_urls(my_ip: Option<Ipv4Addr>) -> Vec<String> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -381,23 +412,10 @@ fn udp_discover_urls(my_ip: Option<Ipv4Addr>) -> Vec<String> {
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) if n > 0 => {
-                if let Ok(val) = serde_json::from_slice::<Value>(&buf[..n]) {
-                    if val.get("app").and_then(|a| a.as_str()) == Some("Kyomi") {
-                        if let Some(u) = val
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .and_then(normalize_mobile_url)
-                        {
-                            if !urls.contains(&u) {
-                                urls.push(u);
-                            }
-                            continue;
-                        }
+                if let Some(url) = discovery_reply_url(&buf[..n], src.ip()) {
+                    if !urls.contains(&url) {
+                        urls.push(url);
                     }
-                }
-                let fallback = format!("http://{}:8080", src.ip());
-                if !urls.contains(&fallback) {
-                    urls.push(fallback);
                 }
             }
             _ => break,
@@ -419,7 +437,7 @@ pub async fn check_mobile_status(st: &AppState, override_url: Option<String>) ->
 /// Discover all reachable Kyomi Mobile devices (iOS & Android) on LAN:
 /// 1. Explicit `manual_hint`
 /// 2. UDP broadcast (`:48888`) + cached recent device URLs
-/// 3. Bounded `/24` HTTP fallback scan on `:8080`
+/// 3. Bounded `/24` HTTP fallback scan on the fixed mobile ports
 pub async fn discover_mobile_devices(
     st: &AppState,
     manual_hint: Option<String>,
@@ -472,21 +490,23 @@ pub async fn discover_mobile_devices(
     };
     let octets = ip.octets();
     let sem = Arc::new(Semaphore::new(48));
-    let mut handles = Vec::with_capacity(254);
+    let mut handles = Vec::with_capacity(254 * MOBILE_HTTP_PORTS.len());
 
     for host in 1u8..=254u8 {
         if host == octets[3] {
             continue;
         }
-        let candidate_url = format!("http://{}.{}.{}.{}:8080", octets[0], octets[1], octets[2], host);
-        if !tried.insert(candidate_url.clone()) {
-            continue;
+        for port in MOBILE_HTTP_PORTS {
+            let candidate_url = format!("http://{}.{}.{}.{}:{port}", octets[0], octets[1], octets[2], host);
+            if !tried.insert(candidate_url.clone()) {
+                continue;
+            }
+            let sem_clone = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_clone.acquire_owned().await.ok()?;
+                probe_kyomi_mobile(&candidate_url).await
+            }));
         }
-        let sem_clone = sem.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = sem_clone.acquire_owned().await.ok()?;
-            probe_kyomi_mobile(&candidate_url).await
-        }));
     }
 
     for h in handles {
