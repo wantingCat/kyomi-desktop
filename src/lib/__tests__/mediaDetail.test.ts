@@ -104,6 +104,18 @@ describe("mediaDetail cache & computeNextUp", () => {
     expect(getCachedMediaDetail(1)).toBeUndefined();
   });
 
+  it("never skips a missing rewatch episode for a later partial", () => {
+    const file = { id: 5, path: "/anime/5.mkv", fileName: "5.mkv", size: 1000 };
+    const detail = makeDetail(100, [
+      makeEp({ number: 4 }),
+      makeEp({ number: 5, files: [file], progressPos: 420, progressDur: 1440 }),
+    ], 3);
+    detail.anilistStatus = "REPEATING";
+    detail.anilistProgress = 3;
+    expect(computeNextUp(detail)).toBeNull();
+    expect(computeNextUp(detail, true)?.number).toBe(4);
+  });
+
   it("prioritizes partially-watched local files, then unwatched local, and optional missing lookup", () => {
     const localFile = { id: 1, path: "/anime/ep.mkv", fileName: "ep.mkv", size: 1000 };
     const detail = makeDetail(

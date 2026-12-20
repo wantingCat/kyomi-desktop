@@ -1539,16 +1539,31 @@ fn up_next_item(conn: &rusqlite::Connection, ep: &player::Ep, at: i64) -> Option
 }
 
 // A rewatch has its own cursor. Never skip ahead based on lifetime watch history.
-fn rewatch_next(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<player::Ep>> {
+enum RewatchNext {
+    Inactive,
+    Active(Option<player::Ep>),
+}
+
+fn rewatch_next(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<RewatchNext> {
     conn.query_row(
-        "SELECT f.ep_key, f.path FROM anilist_entries a JOIN local_files f USING (anilist_id)
+        "SELECT CAST(a.progress + 1 AS TEXT), f.path FROM anilist_entries a
+         LEFT JOIN local_files f ON f.anilist_id = a.anilist_id
+           AND f.ep_key = CAST(a.progress + 1 AS TEXT)
          WHERE a.anilist_id = ?1 AND a.status = 'REPEATING'
-           AND f.ep_key != '' AND f.ep_key NOT GLOB '*[^0-9]*'
-           AND CAST(f.ep_key AS INTEGER) > a.progress
-         ORDER BY CAST(f.ep_key AS INTEGER), f.path LIMIT 1",
+         ORDER BY f.path LIMIT 1",
         [id],
-        |r| Ok(player::Ep { anilist_id: id, ep_key: r.get(0)?, path: r.get(1)? }),
-    ).optional()
+        |r| {
+            let ep_key = r.get(0)?;
+            let path: Option<String> = r.get(1)?;
+            Ok(RewatchNext::Active(path.map(|path| player::Ep {
+                anilist_id: id,
+                ep_key,
+                path,
+            })))
+        },
+    )
+    .optional()
+    .map(|row| row.unwrap_or(RewatchNext::Inactive))
 }
 
 #[test]
@@ -1560,9 +1575,11 @@ fn rewatch_uses_current_run_not_lifetime_history() {
         INSERT INTO watch_state VALUES(1,'4'),(1,'24');
         INSERT INTO local_files VALUES(1,'3.5','recap'),(1,'4','next'),(1,'24','last');
         INSERT INTO anilist_entries VALUES(1,'REPEATING',3);").unwrap();
-    assert_eq!(rewatch_next(&db, 1).unwrap().unwrap().path, "next");
+    assert!(matches!(rewatch_next(&db, 1).unwrap(), RewatchNext::Active(Some(ep)) if ep.path == "next"));
+    db.execute("UPDATE local_files SET ep_key='5' WHERE ep_key='4'", []).unwrap();
+    assert!(matches!(rewatch_next(&db, 1).unwrap(), RewatchNext::Active(None)));
     db.execute("UPDATE anilist_entries SET status='CURRENT'", []).unwrap();
-    assert!(rewatch_next(&db, 1).unwrap().is_none());
+    assert!(matches!(rewatch_next(&db, 1).unwrap(), RewatchNext::Inactive));
 }
 
 fn is_watched(conn: &rusqlite::Connection, ep: &player::Ep) -> bool {
@@ -1606,6 +1623,13 @@ pub async fn get_up_next(st: St<'_>, limit: Option<usize>) -> CmdResult<Vec<UpNe
             if !seen.insert(root(id)) {
                 continue;
             }
+            // Match computeNextUp even if a later episode has a saved position.
+            if let RewatchNext::Active(next) = rewatch_next(&conn, id).map_err(err)? {
+                if let Some(item) = next.and_then(|e| up_next_item(&conn, &e, at)) {
+                    out.push(item);
+                }
+                continue;
+            }
             let partial: Option<player::Ep> = conn
                 .query_row(
                     "SELECT p.ep_key, f.path FROM watch_progress p
@@ -1625,7 +1649,7 @@ pub async fn get_up_next(st: St<'_>, limit: Option<usize>) -> CmdResult<Vec<UpNe
                 )
                 .optional()
                 .map_err(err)?;
-            let ep = match partial.or(rewatch_next(&conn, id).map_err(err)?) {
+            let ep = match partial {
                 Some(e) => Some(e),
                 None => {
                     let last: Option<String> = conn
