@@ -1,5 +1,64 @@
 use super::*;
 
+struct PendingUpsert {
+    ep_key: String,
+    path: String,
+    lang: String,
+    cc: bool,
+    was_retimed: bool,
+    offset_ms: Option<i64>,
+}
+
+// Keep each episode independent. A failed replacement must leave the old link intact.
+fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<PendingUpsert>,
+    mut failures: Vec<String>) -> Result<Option<String>> {
+    let mut selected = None;
+    let mut linked = 0;
+    for u in updates {
+        let result = (|| -> Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM linked_subtitles WHERE anilist_id = ?1 AND ep_key = ?2 AND lang IN ('ja', 'jpn') AND path != ?3",
+                params![id, u.ep_key, u.path],
+            )?;
+            upsert_linked_subtitle(&tx, id, &u.ep_key, &u.path, &u.lang, u.cc, "jimaku", u.was_retimed, u.offset_ms)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                linked += 1;
+                if u.ep_key == requested {
+                    selected = Some(u.path);
+                }
+            }
+            Err(e) => failures.push(format!("Episode {}: {e}", u.ep_key)),
+        }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!("Linked {linked} subtitles. {} failed. {}", failures.len(), failures.join("; "));
+    }
+    Ok(selected)
+}
+
+#[test]
+fn pack_links_are_independent_and_never_substitute_another_episode() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::migrate_for_tests(&db).unwrap();
+    let item = |key: &str, path: &str| PendingUpsert {
+        ep_key: key.into(), path: path.into(), lang: "ja".into(), cc: false,
+        was_retimed: false, offset_ms: None,
+    };
+    assert_eq!(link_downloads(&db, 1, "2", vec![item("1", "old")], vec![]).unwrap(), None);
+    db.execute_batch("CREATE TRIGGER fail_link BEFORE INSERT ON linked_subtitles WHEN NEW.path='bad'
+        BEGIN SELECT RAISE(ABORT, 'failed'); END;").unwrap();
+    let err = link_downloads(&db, 1, "1", vec![item("1","bad"),item("2","good")],
+        vec!["Episode 3: disk full".into()]).unwrap_err().to_string();
+    assert!(err.contains("2 failed") && err.contains("Episode 1") && err.contains("Episode 3"));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM linked_subtitles WHERE path IN ('old','good')",
+        [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+}
+
 pub async fn jimaku_search_files(
     st: &AppState,
     anilist_id: i64,
@@ -315,15 +374,6 @@ pub async fn jimaku_download_and_process_opts(
     let ep_key_owned = ep_key.to_string();
     let file_name_owned = file_name.to_string();
 
-    struct PendingUpsert {
-        ep_key: String,
-        path: String,
-        lang: String,
-        cc: bool,
-        was_retimed: bool,
-        offset_ms: Option<i64>,
-    }
-
     let (
         mut saved_paths,
         mut linked_count,
@@ -444,6 +494,7 @@ pub async fn jimaku_download_and_process_opts(
     )
     .await??;
 
+    let mut failures = Vec::new();
     if let Some((pack_dir, extracted)) = extracted_pack {
         let preview = preview_subtitle_matches(&st.db_read(), anilist_id, Some(&pack_dir), "ja")?;
         let orig_dir = sub_originals_dir(&st.data_dir, anilist_id);
@@ -460,17 +511,18 @@ pub async fn jimaku_download_and_process_opts(
             .filter(|p| p.is_file())
         };
 
-        let (pack_paths, pack_count, pack_stripped, pack_rt, pack_upserts) = tokio::task::spawn_blocking(
-            move || -> Result<(Vec<String>, usize, usize, Option<RetimeReport>, Vec<PendingUpsert>)> {
+        let (pack_paths, pack_count, pack_stripped, pack_rt, pack_upserts, errors) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<String>, usize, usize, Option<RetimeReport>, Vec<PendingUpsert>, Vec<String>)> {
                 let mut sp = Vec::new();
                 let mut lc = 0usize;
                 let mut st_cnt = 0usize;
                 let mut rt_rep = None;
                 let mut ups = Vec::new();
+                let mut errors = Vec::new();
 
                 if !preview.matches.is_empty() {
-                    let mut first_err: Option<anyhow::Error> = None;
                     for m in preview.matches {
+                        let key = m.ep_key.clone();
                         let ep_res: Result<()> = (|| {
                             let src_pb = PathBuf::from(&m.source_path);
                             let ext = src_pb
@@ -546,14 +598,7 @@ pub async fn jimaku_download_and_process_opts(
                             Ok(())
                         })();
                         if let Err(e) = ep_res {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                    if lc == 0 {
-                        if let Some(e) = first_err {
-                            return Err(e);
+                            errors.push(format!("Episode {key}: {e}"));
                         }
                     }
                 } else if extracted.len() == 1 {
@@ -626,11 +671,12 @@ pub async fn jimaku_download_and_process_opts(
                     sp.push(p_str);
                     lc += 1;
                 }
-                Ok((sp, lc, st_cnt, rt_rep, ups))
+                Ok((sp, lc, st_cnt, rt_rep, ups, errors))
             },
         )
         .await??;
 
+        failures = errors;
         saved_paths.extend(pack_paths);
         linked_count += pack_count;
         stripped_bilingual_lines += pack_stripped;
@@ -640,33 +686,7 @@ pub async fn jimaku_download_and_process_opts(
         pending_upserts.extend(pack_upserts);
     }
 
-    if !pending_upserts.is_empty() {
-        let conn = st.db();
-        for u in pending_upserts {
-            // Clear any old Japanese subtitle rows for this episode so the newly chosen file replaces them cleanly
-            let _ = conn.execute(
-                "DELETE FROM linked_subtitles WHERE anilist_id = ?1 AND ep_key = ?2 AND lang IN ('ja', 'jpn') AND path != ?3",
-                params![anilist_id, u.ep_key, u.path],
-            );
-            let _ = upsert_linked_subtitle(
-                &conn,
-                anilist_id,
-                &u.ep_key,
-                &u.path,
-                &u.lang,
-                u.cc,
-                "jimaku",
-                u.was_retimed,
-                u.offset_ms,
-            );
-        }
-    }
-
-    // If mpv is currently playing this episode, hot-load the subtitle over IPC!
-    let ep_sub = episode_subtitle_paths(&st.db_read(), anilist_id, ep_key)
-        .into_iter()
-        .next()
-        .or_else(|| saved_paths.first().cloned());
+    let ep_sub = link_downloads(&st.db(), anilist_id, ep_key, pending_upserts, failures)?;
 
     let mut loaded_into_mpv = false;
     if let Some(ref sub_to_load) = ep_sub {
