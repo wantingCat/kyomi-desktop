@@ -90,7 +90,7 @@ pub struct Ep {
 fn first_owned_episode_after(conn: &Connection, id: i64, after: i64) -> Option<Ep> {
     conn.query_row(
         "SELECT ep_key, path FROM local_files
-         WHERE anilist_id = ?1 AND ep_key IS NOT NULL AND ep_key NOT LIKE 'S%' AND ep_key NOT LIKE 'extra:%'
+         WHERE anilist_id = ?1 AND ep_key IS NOT NULL AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
            AND CAST(ep_key AS INTEGER) > ?2
          ORDER BY CAST(ep_key AS INTEGER), path LIMIT 1",
         params![id, after],
@@ -101,13 +101,28 @@ fn first_owned_episode_after(conn: &Connection, id: i64, after: i64) -> Option<E
     .flatten()
 }
 
+fn next_after_episode_number(ep_key: &str) -> Option<i64> {
+    if let Ok(n) = ep_key.parse::<i64>() {
+        return Some(n);
+    }
+    let (whole, frac) = ep_key.split_once('.')?;
+    if !whole.is_empty()
+        && !frac.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return whole.parse::<i64>().ok();
+    }
+    None
+}
+
 /// Variant of `next_episode` accepting a preloaded franchise map to avoid repeated full-graph queries (`H-22`).
 pub fn next_episode_with_franchises(
     conn: &Connection,
     cur: &Ep,
     franchises: &HashMap<i64, franchise::Placement>,
 ) -> Option<Ep> {
-    let num: i64 = cur.ep_key.parse().ok()?;
+    let num = next_after_episode_number(&cur.ep_key)?;
     if let Some(e) = first_owned_episode_after(conn, cur.anilist_id, num) {
         return Some(e);
     }
@@ -126,7 +141,7 @@ pub fn next_episode_with_franchises(
 /// The next owned regular episode after `cur` — in the same entry, else the first one of the next
 /// owned season / movie of the franchise.
 pub fn next_episode(conn: &Connection, cur: &Ep) -> Option<Ep> {
-    let num: i64 = cur.ep_key.parse().ok()?; // specials ("S1") have no "next"
+    let num = next_after_episode_number(&cur.ep_key)?; // specials ("S1") have no "next"
     if let Some(e) = first_owned_episode_after(conn, cur.anilist_id, num) {
         return Some(e);
     }

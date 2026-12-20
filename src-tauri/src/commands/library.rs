@@ -309,14 +309,18 @@ pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<M
         let conn = st_arc.db_read();
         let sql = format!(
             "SELECT {MEDIA_CARD_BASE_COLS},
-                    COUNT(DISTINCT CASE WHEN f.ep_key NOT LIKE 'S%' AND f.ep_key NOT LIKE 'extra:%' THEN f.ep_key END) AS owned,
+                    COUNT(DISTINCT CASE WHEN f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != '' THEN f.ep_key END) AS owned,
                     MIN(f.added_at) AS added,
                     MIN(CASE WHEN g.manual = 1 THEN 1.0 ELSE COALESCE(g.confidence, 1.0) END) AS conf,
                     GROUP_CONCAT(DISTINCT f.library_id) AS libs,
-                    MAX(
-                      (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                      COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                    ) AS watched
+                    CASE
+                      WHEN (SELECT ae.status FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id) = 'REPEATING'
+                        THEN COALESCE((SELECT ae.progress FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
+                      ELSE MAX(
+                        (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
+                        COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
+                      )
+                    END AS watched
              FROM media m
              JOIN local_files f ON f.anilist_id = m.anilist_id
              LEFT JOIN match_groups g ON g.id = f.group_id
@@ -356,10 +360,13 @@ pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<M
             let extra_sql = format!(
                 "SELECT {MEDIA_CARD_BASE_COLS},
                         COALESCE((SELECT MAX(qd.added_at) FROM qbit_downloads qd WHERE qd.anilist_id = m.anilist_id), ae.updated_at, m.fetched_at) AS added,
-                        MAX(
-                          (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                          CASE WHEN ae.status = 'COMPLETED' THEN MAX(COALESCE(ae.progress, 0), COALESCE(m.episodes, 1)) ELSE COALESCE(ae.progress, 0) END
-                        ) AS watched
+                        CASE
+                          WHEN ae.status = 'REPEATING' THEN COALESCE(ae.progress, 0)
+                          ELSE MAX(
+                            (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
+                            CASE WHEN ae.status = 'COMPLETED' THEN MAX(COALESCE(ae.progress, 0), COALESCE(m.episodes, 1)) ELSE COALESCE(ae.progress, 0) END
+                          )
+                        END AS watched
                  FROM media m
                  LEFT JOIN anilist_entries ae ON ae.anilist_id = m.anilist_id
                  WHERE EXISTS(SELECT 1 FROM qbit_downloads qd WHERE qd.anilist_id = m.anilist_id)
@@ -1072,11 +1079,15 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
                         "SELECT m.anilist_id, m.title_romaji, m.title_english, m.title_native, m.format, m.status, m.season,
                                 m.season_year, m.episodes,
                                 (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f
-                                  WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%'),
-                                MAX(
-                                  (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                                  COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                                )
+                                  WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
+                                CASE
+                                  WHEN (SELECT ae.status FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id) = 'REPEATING'
+                                    THEN COALESCE((SELECT ae.progress FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
+                                  ELSE MAX(
+                                    (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
+                                    COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
+                                  )
+                                END
                          FROM media m WHERE m.anilist_id = ?1",
                     )
                     .map_err(err)?;
@@ -1458,7 +1469,7 @@ fn up_next_item(conn: &rusqlite::Connection, ep: &player::Ep, at: i64) -> Option
         "SELECT m.title_romaji, m.title_english, m.title_native, m.format, m.episodes, m.cover_url, m.cover_path,
                 m.cover_color, m.banner_url, m.banner_path,
                 COALESCE(e.title_en, e.title_romaji, e.title_ja), e.thumb_url, e.thumb_path, e.runtime,
-                (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%' AND f.ep_key NOT LIKE 'extra:%'),
+                (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
                 (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                 NULLIF(m.logo_url, ''), m.logo_path
          FROM media m LEFT JOIN episodes e ON e.anilist_id = m.anilist_id AND e.ep_key = ?2
@@ -1544,7 +1555,10 @@ pub async fn get_up_next(st: St<'_>, limit: Option<usize>) -> CmdResult<Vec<UpNe
                 .query_row(
                     "SELECT p.ep_key, f.path FROM watch_progress p
                      JOIN local_files f ON f.anilist_id = p.anilist_id AND f.ep_key = p.ep_key
-                     WHERE p.anilist_id = ?1 ORDER BY p.updated_at DESC, f.path LIMIT 1",
+                     LEFT JOIN watch_state w ON w.anilist_id = p.anilist_id AND w.ep_key = p.ep_key
+                     WHERE p.anilist_id = ?1
+                       AND (w.ep_key IS NULL OR COALESCE(p.updated_at_ms, p.updated_at * 1000) > COALESCE(w.watched_at_ms, w.watched_at * 1000))
+                     ORDER BY COALESCE(p.updated_at_ms, p.updated_at * 1000) DESC, f.path LIMIT 1",
                     [id],
                     |r| {
                         Ok(player::Ep {
@@ -1561,7 +1575,7 @@ pub async fn get_up_next(st: St<'_>, limit: Option<usize>) -> CmdResult<Vec<UpNe
                 None => {
                     let last: Option<String> = conn
                         .query_row(
-                            "SELECT ep_key FROM watch_state WHERE anilist_id = ?1 AND ep_key NOT LIKE 'S%' AND ep_key NOT LIKE 'extra:%'
+                            "SELECT ep_key FROM watch_state WHERE anilist_id = ?1 AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
                              ORDER BY CAST(ep_key AS INTEGER) DESC LIMIT 1",
                             [id],
                             |r| r.get(0),

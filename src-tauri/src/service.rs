@@ -760,10 +760,13 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
         // Older cached parses only retained a boolean. Recover the digit from the file.
         let digit = p.fraction_digit.or_else(|| crate::parser::parse_filename(h.file_name).fraction_digit);
         if let (Some(n), Some(d @ 1..=9)) = (p.episode, digit) {
-            let season = h.season.unwrap_or(1).max(1) as usize;
+            let season = h.season.or(p.season).unwrap_or(1).max(1) as usize;
             let id = if season > 1 {
                 franchise_chain(st, base).await?.get(season - 1).copied().unwrap_or(base)
             } else { base };
+            if id != base {
+                ensure_episodes(st, id).await?;
+            }
             return Ok(Some((id, format!("{n}.{d}"))));
         }
     }

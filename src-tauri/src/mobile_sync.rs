@@ -1281,8 +1281,12 @@ fn export_words(conn: &Connection) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn merge_mobile_progress(db: &mut Connection, items: &[Value], threshold: f64) -> Result<(usize, HashSet<i64>)> {
-    let mut newly_completed = HashSet::new();
+fn merge_mobile_progress(
+    db: &mut Connection,
+    items: &[Value],
+    threshold: f64,
+) -> Result<(usize, HashMap<i64, i64>)> {
+    let mut newly_completed: HashMap<i64, i64> = HashMap::new();
     let mut changes = 0;
     let conn = db.transaction()?;
     for it in items {
@@ -1302,12 +1306,9 @@ fn merge_mobile_progress(db: &mut Connection, items: &[Value], threshold: f64) -
         };
         let pos_ms = it.get("positionMs").and_then(|v| v.as_i64()).unwrap_or(0);
         let dur_ms = it.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
-        // A device can still be using the previous threshold on the first sync.
-        let completed = if dur_ms > 0 {
-            pos_ms as f64 / dur_ms as f64 >= threshold
-        } else {
-            it.get("completed").and_then(Value::as_bool).unwrap_or(false)
-        };
+        let explicit_completed = it.get("completed").and_then(Value::as_bool).unwrap_or(false);
+        let completed = explicit_completed
+            || (dur_ms > 0 && (pos_ms as f64 / dur_ms as f64) >= threshold);
         // Protocol v2 sends milliseconds. Legacy Desktop DB seconds are
         // converted at the SQL boundary, never by rounding incoming values.
         let updated_ms = it.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
@@ -1329,7 +1330,33 @@ fn merge_mobile_progress(db: &mut Connection, items: &[Value], threshold: f64) -
             .optional()?
             .unwrap_or(0);
 
-        if updated_ms > local_upd && (pos_ms > 0 || completed) {
+        if completed {
+            if updated_ms >= local_upd {
+                let changed = conn.execute(
+                    "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
+                     VALUES (?1, ?2, ?3 / 1000, ?3)
+                     ON CONFLICT(anilist_id, ep_key) DO UPDATE SET
+                        watched_at = excluded.watched_at,
+                        watched_at_ms = excluded.watched_at_ms
+                     WHERE excluded.watched_at_ms > COALESCE(watch_state.watched_at_ms, watch_state.watched_at * 1000)",
+                    params![aid, ep_key, updated_ms],
+                )?;
+                let cleared = conn.execute(
+                    "DELETE FROM watch_progress WHERE anilist_id = ?1 AND ep_key = ?2",
+                    params![aid, ep_key],
+                )?;
+                if changed > 0 || cleared > 0 {
+                    if ep_num.fract() == 0.0 {
+                        let ep_int = ep_num as i64;
+                        newly_completed
+                            .entry(aid)
+                            .and_modify(|cur| *cur = (*cur).max(ep_int))
+                            .or_insert(ep_int);
+                    }
+                    changes += 1;
+                }
+            }
+        } else if updated_ms > local_upd && pos_ms > 0 {
             let pos_s = (pos_ms as f64) / 1000.0;
             let dur_s = (dur_ms as f64) / 1000.0;
             conn.execute(
@@ -1342,18 +1369,6 @@ fn merge_mobile_progress(db: &mut Connection, items: &[Value], threshold: f64) -
                 params![aid, ep_key, pos_s, dur_s, updated_ms],
             )?;
             changes += 1;
-        }
-
-        if completed && updated_ms >= local_upd {
-            let inserted = conn.execute(
-                "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
-                     VALUES (?1, ?2, ?3 / 1000, ?3) ON CONFLICT(anilist_id, ep_key) DO NOTHING",
-                params![aid, ep_key, updated_ms],
-            )?;
-            if inserted > 0 {
-                if ep_num.fract() == 0.0 { newly_completed.insert(aid); }
-                changes += 1;
-            }
         }
     }
     conn.commit()?;
@@ -1415,26 +1430,39 @@ pub async fn sync_mobile_state(
     }
 
     let client = lan_upload_client();
-    let body = sync_request(
+    let playback = crate::player::prefs(&st.db());
+    let mut step_errors: Vec<String> = Vec::new();
+
+    // 1. Pull watch progress from Mobile (`GET /api/sync/progress`)
+    match sync_request(
         client.get(format!("{norm_base}/api/sync/progress")),
         "read watch progress",
     )
-    .await?;
-    let items = body
-        .get("items")
-        .unwrap_or(&body)
-        .as_array()
-        .context("Invalid watch progress from Kyomi Mobile.")?;
-    let playback = crate::player::prefs(&st.db());
-    let (changes, newly_completed) = merge_mobile_progress(&mut st.db(), items, playback.threshold)
-        .context("Could not save watch progress. No changes from this batch were applied.")?;
-    report.pulled_progress = changes;
-    if changes > 0 {
-        crate::backup::mark_dirty();
-        let _ = app.emit("library-changed", ());
-        for aid in newly_completed {
-            crate::anilist_sync::on_episode_watched(app, st, aid, None);
-        }
+    .await
+    {
+        Ok(body) => match body
+            .get("items")
+            .unwrap_or(&body)
+            .as_array()
+            .context("Invalid watch progress from Kyomi Mobile.")
+            .and_then(|items| {
+                merge_mobile_progress(&mut st.db(), items, playback.threshold).context(
+                    "Could not save watch progress. No changes from this batch were applied.",
+                )
+            }) {
+            Ok((changes, newly_completed)) => {
+                report.pulled_progress = changes;
+                if changes > 0 {
+                    crate::backup::mark_dirty();
+                    let _ = app.emit("library-changed", ());
+                    for (aid, max_ep) in newly_completed {
+                        crate::anilist_sync::on_episode_watched(app, st, aid, Some(max_ep));
+                    }
+                }
+            }
+            Err(e) => step_errors.push(e.to_string()),
+        },
+        Err(e) => step_errors.push(e.to_string()),
     }
 
     // 2. Push Desktop watch progress for series present on Mobile (`POST /api/sync/progress`)
@@ -1443,81 +1471,85 @@ pub async fn sync_mobile_state(
         .iter()
         .filter_map(|s| s.anilist_id.filter(|&id| id > 0))
         .collect();
-    {
+    let push_build: Result<Vec<Value>> = (|| {
         let mut push_items = Vec::new();
-        {
-            let conn = st.db_read();
-            for &aid in &remote_aids {
-                let series_name: String = conn
-                    .query_row(
-                        "SELECT COALESCE(title_english, title_romaji, title_native, '') FROM media WHERE anilist_id = ?1",
-                        [aid],
-                        |r| r.get(0),
-                    )
-                    .optional()?.unwrap_or_default();
-                let clean_s = crate::qbit::sanitize_save_folder_name(&series_name);
+        let conn = st.db_read();
+        for &aid in &remote_aids {
+            let series_name: String = conn
+                .query_row(
+                    "SELECT COALESCE(title_english, title_romaji, title_native, '') FROM media WHERE anilist_id = ?1",
+                    [aid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            let clean_s = crate::qbit::sanitize_save_folder_name(&series_name);
 
-                let mut stmt = conn.prepare(
-                    "SELECT COALESCE(wp.ep_key, ws.ep_key) AS ek,
-                            COALESCE(wp.position, 0.0),
-                            COALESCE(wp.duration, 0.0),
-                            MAX(COALESCE(wp.updated_at_ms, wp.updated_at * 1000, 0), COALESCE(ws.watched_at_ms, ws.watched_at * 1000)),
-                            wp.ep_key IS NULL OR COALESCE(ws.watched_at_ms, ws.watched_at * 1000)
-                                >= COALESCE(wp.updated_at_ms, wp.updated_at * 1000)
-                     FROM watch_state ws
-                     LEFT JOIN watch_progress wp ON wp.anilist_id = ws.anilist_id AND wp.ep_key = ws.ep_key
-                     WHERE ws.anilist_id = ?1
-                     UNION
-                     SELECT wp.ep_key, wp.position, wp.duration,
-                            MAX(COALESCE(wp.updated_at_ms, wp.updated_at * 1000), COALESCE(ws.watched_at_ms, ws.watched_at * 1000, 0)),
-                            COALESCE(ws.watched_at_ms, ws.watched_at * 1000, 0)
-                                >= COALESCE(wp.updated_at_ms, wp.updated_at * 1000)
-                     FROM watch_progress wp
-                     LEFT JOIN watch_state ws ON ws.anilist_id = wp.anilist_id AND ws.ep_key = wp.ep_key
-                     WHERE wp.anilist_id = ?1",
-                )?;
-                let rows = stmt.query_map([aid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, f64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (ek, pos_s, dur_s, upd_ms, is_done) = row?;
-                    let Ok(ep_num) = ek.trim().parse::<f64>() else {
-                        continue;
-                    };
-                    if !(ep_num > 0.0 && ep_num < 100_000.0) { continue; }
-                    let (p_ms, d_ms) = if is_done && dur_s <= 0.0 {
-                        (1440_000i64, 1440_000i64)
-                    } else if is_done {
-                        let d = (dur_s * 1000.0).round() as i64;
-                        (d, d)
-                    } else {
-                        (
-                            (pos_s * 1000.0).round() as i64,
-                            (dur_s * 1000.0).round() as i64,
-                        )
-                    };
-                    push_items.push(json!({
-                        "seriesName": clean_s,
-                        "anilistId": aid,
-                        "episodeNumber": if ep_num.fract() == 0.0 { json!(ep_num as i64) } else { json!(ep_num) },
-                        "completed": is_done,
-                        "positionMs": p_ms,
-                        "durationMs": d_ms,
-                        "updatedAt": upd_ms,
-                    }));
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(wp.ep_key, ws.ep_key) AS ek,
+                        COALESCE(wp.position, 0.0),
+                        COALESCE(wp.duration, 0.0),
+                        MAX(COALESCE(wp.updated_at_ms, wp.updated_at * 1000, 0), COALESCE(ws.watched_at_ms, ws.watched_at * 1000)),
+                        wp.ep_key IS NULL OR COALESCE(ws.watched_at_ms, ws.watched_at * 1000)
+                            >= COALESCE(wp.updated_at_ms, wp.updated_at * 1000)
+                 FROM watch_state ws
+                 LEFT JOIN watch_progress wp ON wp.anilist_id = ws.anilist_id AND wp.ep_key = ws.ep_key
+                 WHERE ws.anilist_id = ?1
+                 UNION
+                 SELECT wp.ep_key, wp.position, wp.duration,
+                        MAX(COALESCE(wp.updated_at_ms, wp.updated_at * 1000), COALESCE(ws.watched_at_ms, ws.watched_at * 1000, 0)),
+                        COALESCE(ws.watched_at_ms, ws.watched_at * 1000, 0)
+                            >= COALESCE(wp.updated_at_ms, wp.updated_at * 1000)
+                 FROM watch_progress wp
+                 LEFT JOIN watch_state ws ON ws.anilist_id = wp.anilist_id AND ws.ep_key = wp.ep_key
+                 WHERE wp.anilist_id = ?1",
+            )?;
+            let rows = stmt.query_map([aid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (ek, pos_s, dur_s, upd_ms, is_done) = row?;
+                let Ok(ep_num) = ek.trim().parse::<f64>() else {
+                    continue;
+                };
+                if !(ep_num > 0.0 && ep_num < 100_000.0) {
+                    continue;
                 }
+                let (p_ms, d_ms) = if is_done && dur_s <= 0.0 {
+                    (1440_000i64, 1440_000i64)
+                } else if is_done {
+                    let d = (dur_s * 1000.0).round() as i64;
+                    (d, d)
+                } else {
+                    (
+                        (pos_s * 1000.0).round() as i64,
+                        (dur_s * 1000.0).round() as i64,
+                    )
+                };
+                push_items.push(json!({
+                    "seriesName": clean_s,
+                    "anilistId": aid,
+                    "episodeNumber": if ep_num.fract() == 0.0 { json!(ep_num as i64) } else { json!(ep_num) },
+                    "completed": is_done,
+                    "positionMs": p_ms,
+                    "durationMs": d_ms,
+                    "updatedAt": upd_ms,
+                }));
             }
         }
+        Ok(push_items)
+    })();
 
-        // Send preferences even if Mobile has no episodes yet.
-        {
-            let response = sync_request(
+    match push_build {
+        Ok(push_items) => {
+            // Send preferences even if Mobile has no episodes yet.
+            match sync_request(
                 client
                     .post(format!("{norm_base}/api/sync/progress"))
                     .json(&json!({
@@ -1529,93 +1561,128 @@ pub async fn sync_mobile_state(
                     })),
                 "send watch progress",
             )
-            .await?;
-            report.pushed_progress = sync_count(&response, "updated")?;
+            .await
+            .and_then(|response| sync_count(&response, "updated"))
+            {
+                Ok(n) => report.pushed_progress = n,
+                Err(e) => step_errors.push(e.to_string()),
+            }
         }
+        Err(e) => step_errors.push(e.to_string()),
     }
 
-    let body = sync_request(
+    // 3. Two-way Saved Words sync (`/api/sync/words`)
+    match sync_request(
         client.get(format!("{norm_base}/api/sync/words?since=0")),
         "read saved words",
     )
-    .await?;
-    let words = body
-        .get("words")
-        .and_then(Value::as_array)
-        .context("Invalid saved words from Kyomi Mobile.")?;
+    .await
     {
-        let mut db_guard = st.db();
-        let conn = db_guard.transaction()?;
-        for w in words {
-            let expr = w
-                .get("expression")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let reading = w
-                .get("reading")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let gloss = w
-                .get("glossarySummary")
-                .or_else(|| w.get("glossary_summary"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let sentence = w
-                .get("sentence")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if expr.is_empty() {
-                continue;
+        Ok(body) => match body
+            .get("words")
+            .and_then(Value::as_array)
+            .context("Invalid saved words from Kyomi Mobile.")
+            .and_then(|words| -> Result<usize> {
+                let mut pulled = 0usize;
+                let mut db_guard = st.db();
+                let conn = db_guard.transaction()?;
+                for w in words {
+                    let expr = w
+                        .get("expression")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let reading = w
+                        .get("reading")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let gloss = w
+                        .get("glossarySummary")
+                        .or_else(|| w.get("glossary_summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let sentence = w
+                        .get("sentence")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if expr.is_empty() {
+                        continue;
+                    }
+                    let ts_sec = w
+                        .get("createdAt")
+                        .or_else(|| w.get("created_at"))
+                        .and_then(|v| v.as_i64())
+                        .map(|ms| if ms > 20_000_000_000 { ms / 1000 } else { ms })
+                        .unwrap_or_else(db::now);
+                    let gloss_json =
+                        serde_json::to_string(&vec![gloss]).unwrap_or_else(|_| "[]".into());
+                    let ins = conn.execute(
+                        "INSERT OR IGNORE INTO immersion_words (expression, reading, glossary_json, first_seen_at, last_seen_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)",
+                        params![expr, reading, gloss_json, ts_sec],
+                    )?;
+                    if ins > 0 {
+                        pulled += 1;
+                    }
+                    if !sentence.is_empty() {
+                        let wid = conn.query_row(
+                            "SELECT id FROM immersion_words WHERE expression = ?1 AND reading = ?2",
+                            params![expr, reading],
+                            |r| r.get::<_, i64>(0),
+                        )?;
+                        let position = w
+                            .get("timestampMs")
+                            .and_then(Value::as_u64)
+                            .map(|ms| ms as f64 / 1000.0);
+                        let inserted = conn.execute(
+                            "INSERT INTO immersion_contexts (word_id, sentence, matched_surface, created_at, position_sec)
+                             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(word_id, sentence) DO NOTHING",
+                            params![wid, sentence, expr, ts_sec, position],
+                        )?;
+                        if inserted > 0 && ins == 0 {
+                            pulled += 1;
+                        }
+                    }
+                }
+                conn.commit()?;
+                Ok(pulled)
+            }) {
+            Ok(pulled) => {
+                report.pulled_words = pulled;
+                if pulled > 0 {
+                    crate::backup::mark_dirty();
+                }
             }
-            let ts_sec = w
-                .get("createdAt")
-                .or_else(|| w.get("created_at"))
-                .and_then(|v| v.as_i64())
-                .map(|ms| if ms > 20_000_000_000 { ms / 1000 } else { ms })
-                .unwrap_or_else(db::now);
-            let gloss_json = serde_json::to_string(&vec![gloss]).unwrap_or_else(|_| "[]".into());
-            let ins = conn
-                            .execute(
-                                "INSERT OR IGNORE INTO immersion_words (expression, reading, glossary_json, first_seen_at, last_seen_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                                params![expr, reading, gloss_json, ts_sec],
-                            )?;
-            if ins > 0 {
-                report.pulled_words += 1;
-            }
-            if !sentence.is_empty() {
-                let wid = conn.query_row(
-                    "SELECT id FROM immersion_words WHERE expression = ?1 AND reading = ?2",
-                    params![expr, reading],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                let position = w.get("timestampMs").and_then(Value::as_u64).map(|ms| ms as f64 / 1000.0);
-                let inserted = conn.execute(
-                    "INSERT INTO immersion_contexts (word_id, sentence, matched_surface, created_at, position_sec)
-                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(word_id, sentence) DO NOTHING",
-                    params![wid, sentence, expr, ts_sec, position],
-                )?;
-                if inserted > 0 && ins == 0 { report.pulled_words += 1; }
-            }
-        }
-        conn.commit()?;
+            Err(e) => step_errors.push(e.to_string()),
+        },
+        Err(e) => step_errors.push(e.to_string()),
     }
 
-    if report.pulled_words > 0 { crate::backup::mark_dirty(); }
-    let desktop_words = export_words(&st.db_read())?;
-    for batch in desktop_words.chunks(200) {
-        let response = sync_request(
-            client
-                .post(format!("{norm_base}/api/sync/words"))
-                .json(&json!({ "words": batch })),
-            "send saved words",
-        )
-        .await?;
-        report.pushed_words += sync_count(&response, "inserted")?;
+    let exported_words = export_words(&st.db_read());
+    match exported_words {
+        Ok(desktop_words) => {
+            for batch in desktop_words.chunks(200) {
+                match sync_request(
+                    client
+                        .post(format!("{norm_base}/api/sync/words"))
+                        .json(&json!({ "words": batch })),
+                    "send saved words",
+                )
+                .await
+                .and_then(|response| sync_count(&response, "inserted"))
+                {
+                    Ok(n) => report.pushed_words += n,
+                    Err(e) => {
+                        step_errors.push(e.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => step_errors.push(e.to_string()),
     }
 
     // 4. Optional 1-click AniList token handoff if Desktop is logged in and Mobile isn't yet
@@ -1639,6 +1706,10 @@ pub async fn sync_mobile_state(
         }
     }
 
+    if !step_errors.is_empty() {
+        bail!("{}", step_errors.join(" "));
+    }
+
     Ok(report)
 }
 
@@ -1653,12 +1724,13 @@ mod tests {
         let rows = [json!({"anilistId": 7, "episodeNumber": 12.5,
             "positionMs": 8500, "durationMs": 10000, "updatedAt": 100501})];
         let (changes, completed) = merge_mobile_progress(&mut db, &rows, 0.85).unwrap();
-        assert_eq!(changes, 2);
+        assert_eq!(changes, 1);
         assert!(completed.is_empty());
         assert_eq!(merge_mobile_progress(&mut db, &rows, 0.85).unwrap().0, 0);
         let copy = crate::backup::snapshot(&db).unwrap();
         assert_eq!(copy.watched[0].ep_key, "12.5");
-        assert_eq!(copy.progress[0].updated_at_ms, Some(100501));
+        assert_eq!(copy.watched[0].watched_at_ms, Some(100501));
+        assert!(copy.progress.is_empty());
     }
 
     #[test]
@@ -1686,10 +1758,65 @@ mod tests {
             update(1700000000001_i64, 4000), update(1700000000005, 8600),
             update(1700000000002, 2000),
         ], 0.85).unwrap();
-        assert_eq!(changes, 3);
+        assert_eq!(changes, 2);
         assert!(completions.is_empty());
         let key: String = db.query_row("SELECT ep_key FROM watch_state", [], |r| r.get(0)).unwrap();
         assert_eq!(key, "12.5");
+        let prog_cnt: i64 = db.query_row("SELECT COUNT(*) FROM watch_progress WHERE ep_key = '12.5'", [], |r| r.get(0)).unwrap();
+        assert_eq!(prog_cnt, 0);
+    }
+
+    #[test]
+    fn mobile_rewatch_and_explicit_completed_update_watch_state_and_scrobble() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::db::migrate_for_tests(&db).unwrap();
+        // Previously watched on Desktop at t=1000ms with an in-progress rewatch row at t=1500ms
+        db.execute(
+            "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (42, '5', 1, 1000)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO watch_progress (anilist_id, ep_key, position, duration, updated_at, updated_at_ms) VALUES (42, '5', 40.0, 100.0, 1, 1500)",
+            [],
+        )
+        .unwrap();
+
+        let rows = [
+            // Finished rewatch on Mobile at t=2000ms
+            json!({"anilistId": 42, "episodeNumber": 5, "positionMs": 9000, "durationMs": 10000, "completed": true, "updatedAt": 2000}),
+            // Explicit mark-watched with position=0 and dur>0
+            json!({"anilistId": 99, "episodeNumber": 3, "positionMs": 0, "durationMs": 1440000, "completed": true, "updatedAt": 3000}),
+        ];
+        let (changes, completed) = merge_mobile_progress(&mut db, &rows, 0.85).unwrap();
+        assert_eq!(changes, 2);
+        assert_eq!(completed.get(&42), Some(&5));
+        assert_eq!(completed.get(&99), Some(&3));
+
+        let watched_ms: i64 = db
+            .query_row(
+                "SELECT watched_at_ms FROM watch_state WHERE anilist_id = 42 AND ep_key = '5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(watched_ms, 2000);
+        let leftover_prog: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM watch_progress WHERE anilist_id = 42 AND ep_key = '5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover_prog, 0);
+        let explicit_watched: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_state WHERE anilist_id = 99 AND ep_key = '3')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(explicit_watched);
     }
 
     #[test]

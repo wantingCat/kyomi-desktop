@@ -239,3 +239,29 @@ fn rewatch_refreshes_completion_time_without_counting_twice() {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM immersion_daily", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn fractional_recap_does_not_hijack_regular_autoplay_and_advances_after_recap() {
+    let conn = mem_db();
+    conn.execute_batch(
+        "INSERT INTO media VALUES (50, 'TV', '2020-01-01', 2020);
+         INSERT INTO local_files (anilist_id, ep_key, path) VALUES
+           (50, '11', '/anime/ep11.mkv'),
+           (50, '12.5', '/anime/a_ep12.5_recap.mkv'),
+           (50, '12', '/anime/z_ep12.mkv'),
+           (50, '13', '/anime/ep13.mkv');",
+    )
+    .unwrap();
+
+    // After Ep 11, autoplay must pick Ep 12 (never 12.5 even if 12.5 sorts alphabetically earlier)
+    let after_11 = next_episode(&conn, &Ep { anilist_id: 50, ep_key: "11".into(), path: String::new() }).unwrap();
+    assert_eq!(after_11.ep_key, "12");
+
+    // After Ep 12, autoplay picks Ep 13 (skipping fractional 12.5)
+    let after_12 = next_episode(&conn, &Ep { anilist_id: 50, ep_key: "12".into(), path: String::new() }).unwrap();
+    assert_eq!(after_12.ep_key, "13");
+
+    // After watching Ep 12.5 directly, autoplay still advances cleanly to Ep 13
+    let after_recap = next_episode(&conn, &Ep { anilist_id: 50, ep_key: "12.5".into(), path: String::new() }).unwrap();
+    assert_eq!(after_recap.ep_key, "13");
+}

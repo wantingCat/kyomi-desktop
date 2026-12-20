@@ -126,8 +126,8 @@ pub async fn get_seasonal_calendar(
             let mut stmt = conn
                 .prepare(
                     "SELECT m.anilist_id,
-                            (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%' AND f.ep_key NOT LIKE 'extra:%'),
-                            (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT LIKE 'S%' AND w.ep_key NOT LIKE 'extra:%'),
+                            (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
+                            (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
                             m.cover_path,
                             m.next_airing_episode,
                             m.next_airing_at
@@ -339,7 +339,7 @@ pub async fn get_person_works(st: St<'_>, staff_id: i64) -> CmdResult<PersonDeta
                 let mut stmt = conn
                     .prepare(
                         "SELECT m.anilist_id,
-                                (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT LIKE 'S%'),
+                                (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
                                 m.cover_path
                          FROM media m",
                     )
@@ -593,7 +593,7 @@ pub async fn browse_catalog(
             let sql = format!(
                 "SELECT anilist_id, COUNT(DISTINCT ep_key)
                  FROM local_files
-                 WHERE anilist_id IN ({placeholders}) AND ep_key NOT LIKE 'S%' AND ep_key NOT LIKE 'extra:%'
+                 WHERE anilist_id IN ({placeholders}) AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
                  GROUP BY anilist_id"
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -620,7 +620,7 @@ pub async fn browse_catalog(
             let sql = format!(
                 "SELECT anilist_id, COUNT(*)
                  FROM watch_state
-                 WHERE anilist_id IN ({placeholders}) AND ep_key NOT LIKE 'S%' AND ep_key NOT LIKE 'extra:%'
+                 WHERE anilist_id IN ({placeholders}) AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
                  GROUP BY anilist_id"
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
