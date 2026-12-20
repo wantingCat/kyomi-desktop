@@ -1,6 +1,8 @@
 use super::*;
 
 struct PendingUpsert {
+    staged: Option<tempfile::TempPath>,
+    video: Option<PathBuf>,
     ep_key: String,
     path: String,
     lang: String,
@@ -9,9 +11,17 @@ struct PendingUpsert {
     offset_ms: Option<i64>,
 }
 
+fn stage_for(dest: &Path) -> Result<tempfile::TempPath> {
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok(tempfile::NamedTempFile::new_in(dir)?.into_temp_path())
+}
+
 // Keep each episode independent. A failed replacement must leave the old link intact.
 fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<PendingUpsert>,
     mut failures: Vec<String>) -> Result<Option<String>> {
+    if updates.is_empty() && failures.is_empty() {
+        bail!("No subtitles in the archive matched an owned episode.");
+    }
     let mut selected = None;
     let mut linked = 0;
     for u in updates {
@@ -22,7 +32,26 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
                 params![id, u.ep_key, u.path],
             )?;
             upsert_linked_subtitle(&tx, id, &u.ep_key, &u.path, &u.lang, u.cc, "jimaku", u.was_retimed, u.offset_ms)?;
-            tx.commit()?;
+            if let Some(staged) = u.staged {
+                // Publish only after all SQL writes have succeeded. Keep the
+                // previous bytes until SQLite has made the new link durable.
+                let dest = Path::new(&u.path);
+                let previous = if dest.try_exists()? { Some(std::fs::read(dest)?) } else { None };
+                staged.persist(dest).context("Installing downloaded subtitle")?;
+                if let Err(error) = tx.commit() {
+                    if let Some(bytes) = previous {
+                        write_subtitle(dest, &bytes)?;
+                    } else {
+                        std::fs::remove_file(dest)?;
+                    }
+                    return Err(error.into());
+                }
+                if let Some(video) = &u.video {
+                    remove_stale_ja_sidecars_on_disk(video, dest);
+                }
+            } else {
+                tx.commit()?;
+            }
             Ok(())
         })();
         match result {
@@ -46,9 +75,11 @@ fn pack_links_are_independent_and_never_substitute_another_episode() {
     let db = Connection::open_in_memory().unwrap();
     crate::db::migrate_for_tests(&db).unwrap();
     let item = |key: &str, path: &str| PendingUpsert {
+        staged: None, video: None,
         ep_key: key.into(), path: path.into(), lang: "ja".into(), cc: false,
         was_retimed: false, offset_ms: None,
     };
+    assert!(link_downloads(&db, 1, "1", vec![], vec![]).is_err());
     assert_eq!(link_downloads(&db, 1, "2", vec![item("1", "old")], vec![]).unwrap(), None);
     db.execute_batch("CREATE TRIGGER fail_link BEFORE INSERT ON linked_subtitles WHEN NEW.path='bad'
         BEGIN SELECT RAISE(ABORT, 'failed'); END;").unwrap();
@@ -57,6 +88,30 @@ fn pack_links_are_independent_and_never_substitute_another_episode() {
     assert!(err.contains("2 failed") && err.contains("Episode 1") && err.contains("Episode 3"));
     assert_eq!(db.query_row("SELECT COUNT(*) FROM linked_subtitles WHERE path IN ('old','good')",
         [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn failed_pack_link_preserves_existing_files() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::migrate_for_tests(&db).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON linked_subtitles
+        BEGIN SELECT RAISE(ABORT, 'failed'); END;").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("show.mkv");
+    let path = dir.path().join("show.ja.srt");
+    let other = dir.path().join("show.ja.ass");
+    std::fs::write(&path, b"old").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let staged = stage_for(&path).unwrap();
+    write_subtitle(&staged, b"new").unwrap();
+    let item = PendingUpsert {
+        staged: Some(staged), video: Some(video), ep_key: "1".into(),
+        path: path.to_string_lossy().into_owned(), lang: "ja".into(),
+        cc: false, was_retimed: false, offset_ms: None,
+    };
+    assert!(link_downloads(&db, 1, "1", vec![item], vec![]).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"old");
+    assert_eq!(std::fs::read(other).unwrap(), b"other");
 }
 
 pub async fn jimaku_search_files(
@@ -439,14 +494,14 @@ pub async fn jimaku_download_and_process_opts(
                     orig_dir.join(format!("ep{safe_ep}_{safe_name}"))
                 };
 
-                let mut active_path = dest_path.clone();
+                let staged = stage_for(&dest_path)?;
                 let mut was_retimed = false;
                 let mut offset_ms = None;
 
                 if auto_retime {
                     if let Some(ref vpath) = local_video_path {
-                        if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &dest_path) {
-                            active_path = PathBuf::from(&rt.output_path);
+                        if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &staged) {
+                            rt.output_path = dest_path.to_string_lossy().into_owned();
                             was_retimed = true;
                             offset_ms = Some(rt.offset_ms);
                             retime_report = Some(rt);
@@ -454,16 +509,13 @@ pub async fn jimaku_download_and_process_opts(
                     }
                 }
                 if !was_retimed {
-                    write_subtitle(&dest_path, &std::fs::read(&working_src)?)?;
+                    write_subtitle(&staged, &std::fs::read(&working_src)?)?;
                 }
 
-                // Remove any stale `.ja.ass`/`.ja.srt` sidecar of a different extension next to this video!
-                if let Some(ref vpath) = local_video_path {
-                    remove_stale_ja_sidecars_on_disk(vpath, &active_path);
-                }
-
-                let p_str = active_path.to_string_lossy().to_string();
+                let p_str = dest_path.to_string_lossy().to_string();
                 upserts.push(PendingUpsert {
+                    staged: Some(staged),
+                    video: local_video_path,
                     ep_key: ep_key_owned,
                     path: p_str.clone(),
                     lang: "ja".to_string(),
@@ -496,7 +548,9 @@ pub async fn jimaku_download_and_process_opts(
 
     let mut failures = Vec::new();
     if let Some((pack_dir, extracted)) = extracted_pack {
-        let preview = preview_subtitle_matches(&st.db_read(), anilist_id, Some(&pack_dir), "ja")?;
+        let mut preview = preview_subtitle_matches(&st.db_read(), anilist_id, Some(&pack_dir), "ja")?;
+        // The general preview also searches sidecars in the library.
+        preview.matches.retain(|item| extracted.iter().any(|p| p == Path::new(&item.source_path)));
         let orig_dir = sub_originals_dir(&st.data_dir, anilist_id);
         let ep_key_owned = ep_key.to_string();
         let video_path: Option<PathBuf> = {
@@ -563,13 +617,13 @@ pub async fn jimaku_download_and_process_opts(
                                 PathBuf::from(&m.target_path)
                             };
 
-                            let mut final_path = sidecar_dest.clone();
+                            let staged = stage_for(&sidecar_dest)?;
                             let mut was_retimed = false;
                             let mut offset_ms = None;
 
                             if auto_retime && vpath.is_file() {
-                                if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
-                                    final_path = PathBuf::from(&rt.output_path);
+                                if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &staged) {
+                                    rt.output_path = sidecar_dest.to_string_lossy().into_owned();
                                     was_retimed = true;
                                     offset_ms = Some(rt.offset_ms);
                                     if m.ep_key == ep_key_owned {
@@ -578,14 +632,12 @@ pub async fn jimaku_download_and_process_opts(
                                 }
                             }
                             if !was_retimed {
-                                write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
+                                write_subtitle(&staged, &std::fs::read(&working_src)?)?;
                             }
-                            if vpath.is_file() {
-                                remove_stale_ja_sidecars_on_disk(vpath, &final_path);
-                            }
-
-                            let p_str = final_path.to_string_lossy().to_string();
+                            let p_str = sidecar_dest.to_string_lossy().to_string();
                             ups.push(PendingUpsert {
+                                staged: Some(staged),
+                                video: vpath.is_file().then(|| vpath.to_path_buf()),
                                 ep_key: m.ep_key,
                                 path: p_str.clone(),
                                 lang: "ja".to_string(),
@@ -639,28 +691,32 @@ pub async fn jimaku_download_and_process_opts(
                     };
 
                     let mut final_path = working_src.clone();
+                    let mut staged = None;
                     let mut was_retimed = false;
                     let mut offset_ms = None;
 
                     if let Some(ref vpath) = video_path {
                         let sidecar_dest = build_target_sub_path(vpath, "ja", cc, &ext);
+                        let temp = stage_for(&sidecar_dest)?;
                         if auto_retime {
-                            if let Ok(rt) = retime_subtitle_file(&working_src, vpath, &sidecar_dest) {
-                                final_path = PathBuf::from(&rt.output_path);
+                            if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &temp) {
+                                rt.output_path = sidecar_dest.to_string_lossy().into_owned();
                                 was_retimed = true;
                                 offset_ms = Some(rt.offset_ms);
                                 rt_rep = Some(rt);
                             }
                         }
                         if !was_retimed {
-                            write_subtitle(&sidecar_dest, &std::fs::read(&working_src)?)?;
-                            final_path = sidecar_dest;
+                            write_subtitle(&temp, &std::fs::read(&working_src)?)?;
                         }
-                        remove_stale_ja_sidecars_on_disk(vpath, &final_path);
+                        final_path = sidecar_dest;
+                        staged = Some(temp);
                     }
 
                     let p_str = final_path.to_string_lossy().to_string();
                     ups.push(PendingUpsert {
+                        staged,
+                        video: video_path,
                         ep_key: ep_key_owned,
                         path: p_str.clone(),
                         lang: "ja".to_string(),
