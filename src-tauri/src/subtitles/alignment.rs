@@ -284,8 +284,9 @@ fn span_overlap_score(sp: Span, offset_ms: i64, ref_spans: &[Span]) -> i64 {
             return -300;
         }
     }
-    // Binary search for first reference span whose end_ms > s - 500
-    let idx = ref_spans.partition_point(|r| r.end_ms < s - 500);
+    // End times are not sorted for nested dialogue. Search by start, allowing
+    // the full 15-second dialogue duration plus the scoring margin.
+    let idx = ref_spans.partition_point(|r| r.start_ms < s - 15_500);
     let mut best = 0;
     for r in &ref_spans[idx..] {
         if r.start_ms > e + 500 {
@@ -433,6 +434,7 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
     // Step 2: Alass-style Viterbi / dynamic programming piecewise commercial-break segmentation
     // across the refined candidate offsets (`SPLIT_PENALTY` prevents false splits on jitter while
     // cleanly splitting at mid-episode sponsor / eyecatch breaks!).
+    let mut supported_split = false;
     let segments: Vec<(i64, i64)> = if target.len() >= 20 && candidates.len() >= 2 {
         const SPLIT_PENALTY: i64 = 9_500;
         let n = target.len();
@@ -501,6 +503,15 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
                         }
                     }
                 }
+                // A short corrected scene cannot lift the entire episode by 18%.
+                // Require a local gain above the split cost and strong coverage.
+                if off != 0 {
+                    let original = score(0);
+                    let hits = target[i..end].iter()
+                        .filter(|&&cue| span_overlap_score(cue, off, reference) > 250).count();
+                    supported_split |= peak - original > SPLIT_PENALTY
+                        && peak * 100 >= original * 118 && hits * 10 >= (end - i) * 7;
+                }
             }
             if segs.last().map(|&(_, prev_off)| prev_off != off).unwrap_or(true) {
                 let seg_start = if i == 0 { 0 } else { target[i].start_ms };
@@ -527,7 +538,8 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
     let score: i64 = target.iter().map(|&sp| {
         span_overlap_score(sp, model.apply(sp.start_ms) - sp.start_ms, reference)
     }).sum();
-    if score <= 0 || score * 100 < zero_score * 118 {
+    let local_gain = supported_split && model.segments.len() > 1 && score > zero_score;
+    if score <= 0 || (!local_gain && score * 100 < zero_score * 118) {
         model.segments = vec![(0, 0)];
         model.primary_offset_ms = 0;
     }
@@ -684,4 +696,11 @@ pub fn compute_live_mkv_cue_offset_sec(target_cues: &[SubtitleCue], video_path: 
         LiveMkvAlignOutcome::Aligned(off) => Some(off),
         LiveMkvAlignOutcome::NoEmbeddedSubTracks | LiveMkvAlignOutcome::NotReady => None,
     }
+}
+
+#[test]
+fn containing_reference_cue_is_scored_even_when_inner_cues_have_ended() {
+    let reference = [Span {start_ms: 0, end_ms: 9000},
+        Span {start_ms: 1000, end_ms: 1500}, Span {start_ms: 2000, end_ms: 2500}];
+    assert_eq!(span_overlap_score(Span {start_ms: 5000, end_ms: 6500}, 0, &reference), 1500);
 }
