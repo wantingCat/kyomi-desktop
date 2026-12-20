@@ -471,7 +471,17 @@ pub fn apply(conn: &Connection, b: &Backup, o: &ImportOptions) -> Result<ImportR
     if o.history {
         for w in &b.watched {
             rep.watched_added += tx.execute(
-                "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(anilist_id, ep_key) DO UPDATE SET
+                   watched_at = excluded.watched_at, watched_at_ms = excluded.watched_at_ms
+                 WHERE COALESCE(excluded.watched_at_ms, excluded.watched_at * 1000)
+                     > COALESCE(watch_state.watched_at_ms, watch_state.watched_at * 1000)",
+                params![w.anilist_id, w.ep_key, w.watched_at, w.watched_at_ms],
+            )?;
+            tx.execute(
+                "DELETE FROM watch_progress WHERE anilist_id = ?1 AND ep_key = ?2
+                   AND COALESCE(updated_at_ms, updated_at * 1000) <= COALESCE(?4, ?3 * 1000)",
                 params![w.anilist_id, w.ep_key, w.watched_at, w.watched_at_ms],
             )?;
         }

@@ -235,3 +235,22 @@ fn protection_alone_survives_safety_restore() {
     assert_eq!(snapshot(&conn).unwrap().protected_media, vec![42]);
     assert!(!restore_if_needed(&conn, dir.path()).unwrap());
 }
+
+#[test]
+fn restoring_a_completion_only_clears_superseded_progress() {
+    let db = database();
+    apply(&db, &history(), &ImportOptions::ALL).unwrap();
+    let mut backup = history();
+    backup.progress.clear();
+    for (ms, remaining, latest) in [
+        (100100, 1, 100100), (100700, 0, 100700), (100200, 0, 100700)
+    ] {
+        backup.watched = vec![WatchedRow {
+            anilist_id: 9, ep_key: "12.5".into(), watched_at: 100, watched_at_ms: Some(ms),
+        }];
+        apply(&db, &backup, &ImportOptions::ALL).unwrap();
+        let snap = snapshot(&db).unwrap();
+        assert_eq!(snap.progress.len(), remaining);
+        assert_eq!(snap.watched[0].watched_at_ms, Some(latest));
+    }
+}

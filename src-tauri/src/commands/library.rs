@@ -1196,6 +1196,36 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
     Ok(detail)
 }
 
+// Return whether this is a first completion for lifetime statistics.
+fn record_manual_completion(
+    tx: &rusqlite::Transaction<'_>, id: i64, key: &str, ms: i64,
+) -> rusqlite::Result<bool> {
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
+         VALUES (?1, ?2, ?3 / 1000, ?3)", params![id, key, ms],
+    )?;
+    if inserted == 0 {
+        tx.execute(
+            "UPDATE watch_state SET watched_at = ?3 / 1000, watched_at_ms = ?3
+             WHERE anilist_id = ?1 AND ep_key = ?2
+               AND COALESCE(watched_at_ms, watched_at * 1000) < ?3",
+            params![id, key, ms],
+        )?;
+    }
+    Ok(inserted > 0)
+}
+
+#[test]
+fn manually_finishing_a_rewatch_advances_sync_clock_once_per_completion() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::migrate_for_tests(&db).unwrap();
+    let tx = db.transaction().unwrap();
+    assert!(record_manual_completion(&tx, 1, "4", 1001).unwrap());
+    assert!(!record_manual_completion(&tx, 1, "4", 1999).unwrap());
+    let clock: i64 = tx.query_row("SELECT watched_at_ms FROM watch_state", [], |r| r.get(0)).unwrap();
+    assert_eq!(clock, 1999);
+}
+
 #[tauri::command]
 pub async fn set_watched(
     app: AppHandle,
@@ -1210,13 +1240,9 @@ pub async fn set_watched(
     let regular = ep_keys.iter().filter_map(|k| k.parse::<i64>().ok()).max();
     for key in ep_keys {
         if watched {
-            let ins = tx
-                .execute(
-                    "INSERT OR IGNORE INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (?1, ?2, ?3 / 1000, ?3)",
-                    params![anilist_id, key, chrono::Utc::now().timestamp_millis()],
-                )
+            let first = record_manual_completion(&tx, anilist_id, &key, chrono::Utc::now().timestamp_millis())
                 .map_err(err)?;
-            if ins > 0 && !key.starts_with("extra:") {
+            if first && !key.starts_with("extra:") {
                 newly_completed += 1;
             }
         } else {
