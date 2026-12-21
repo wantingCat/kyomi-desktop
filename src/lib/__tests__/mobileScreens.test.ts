@@ -68,3 +68,34 @@ it.each(["settings", "picker"])("%s displays partial sync results", async (scree
     await unmount(view);
   }
 });
+
+it("offers verified phones before discovery ends and preserves the choice", async () => {
+  const tablet = { ...phone, baseUrl: "http://127.0.0.1:8088", deviceName: "Tablet" };
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  mockIPC(async (cmd, args) => {
+    if (cmd !== "mobile_discover_all") return {};
+    const { onDevices } = args as { onDevices: { onmessage: (list: unknown[]) => void } };
+    onDevices.onmessage([phone, tablet]);
+    await pending;
+    return [phone, tablet, { ...phone, baseUrl: "http://127.0.0.1:8765", deviceName: "Later" }];
+  }, { shouldMockEvents: true });
+  const target = document.body.appendChild(document.createElement("div"));
+  const view = mount(Picker, {
+    target, props: {
+      detail: { episodeList: [] } as unknown as MediaDetail,
+      title: "Show", onclose: () => {},
+    },
+  });
+  try {
+    await vi.waitFor(() => expect(button("Tablet")).toBeDefined());
+    button("Tablet")!.click();
+    finish();
+    await vi.waitFor(() => expect(button("Later")).toBeDefined());
+    expect(target.querySelector(".dev-pill.active")?.textContent).toContain("Tablet");
+    expect(button("Send Yomitan Dicts")?.disabled).toBe(false);
+  } finally {
+    finish();
+    await unmount(view);
+  }
+});

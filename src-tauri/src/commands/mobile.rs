@@ -20,10 +20,13 @@ pub async fn mobile_discover(
 pub async fn mobile_discover_all(
     st: St<'_>,
     manual_hint: Option<String>,
+    on_devices: tauri::ipc::Channel<Vec<MobileStatus>>,
 ) -> CmdResult<Vec<MobileStatus>> {
-    mobile_sync::discover_mobile_devices(&st, manual_hint)
-        .await
-        .map_err(err)
+    mobile_sync::discover_mobile_devices(&st, manual_hint, &|devices| {
+        let _ = on_devices.send(devices.to_vec());
+    })
+    .await
+    .map_err(err)
 }
 
 #[tauri::command]

@@ -120,7 +120,7 @@ async fn cached_and_udp_lookups_do_not_wait_for_bonjour() {
                 known,
                 ready(vec![url.clone()]),
                 pending(),
-                false,
+                None,
                 &MOBILE_HTTP_PORTS,
                 |_, _| panic!("unexpected scan"),
             ),
@@ -137,11 +137,21 @@ async fn picker_preserves_priority_and_includes_later_ports() {
     let first = phone(vec![(70, 200)], None).await;
     let second = phone(vec![(0, 200)], None).await;
     let third = phone(vec![(0, 200)], None).await;
+    let early = Mutex::new(Vec::new());
+    let record = |devices: &[MobileStatus]| {
+        *early.lock().unwrap() = devices
+            .iter()
+            .map(|d| d.base_url.clone())
+            .collect::<Vec<_>>();
+    };
     let found = discovery::resolve(
         vec![first.clone(), second.clone()],
         ready(vec![first.clone()]),
-        ready(vec![third.clone()]),
-        true,
+        async {
+            assert_eq!(*early.lock().unwrap(), [first.clone(), second.clone()]);
+            vec![third.clone()]
+        },
+        Some(&record),
         &MOBILE_HTTP_PORTS,
         |_, _| panic!("unexpected scan"),
     )
@@ -157,7 +167,7 @@ async fn picker_preserves_priority_and_includes_later_ports() {
         vec![],
         ready(vec![]),
         ready(vec![]),
-        true,
+        Some(&record),
         &MOBILE_HTTP_PORTS,
         |port, _| match port {
             8080 => vec![a.clone()],

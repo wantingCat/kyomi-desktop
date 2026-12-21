@@ -110,17 +110,22 @@
   async function discover(hint?: string) {
     discovering = true;
     localError = null;
+    devices = [];
+    mobile = null;
+    let finished = false;
+    const showDevices = (found: MobileStatus[]) => {
+      if (finished) return;
+      // Keep the selection and any newer status from transfers started during discovery.
+      const selected = mobile;
+      devices = found.map(dev => selected?.baseUrl === dev.baseUrl ? selected : dev);
+      if (!selected && devices[0]) selectDevice(devices[0]);
+    };
     try {
-      const foundList = await api.mobileDiscoverAll(hint?.trim() || null);
-      devices = foundList;
-      const first = foundList[0] ?? null;
-      mobile = first;
-      if (first) {
-        manualHost = first.baseUrl.replace(/^https?:\/\//, "");
-      }
+      showDevices(await api.mobileDiscoverAll(hint?.trim() || null, showDevices));
     } catch (e) {
       localError = String(e);
     } finally {
+      finished = true;
       discovering = false;
     }
   }
@@ -250,7 +255,7 @@
     <section class="device-card">
       <div class="dev-top">
         <div class="dev-status">
-          {#if discovering}
+          {#if discovering && !mobile?.reachable}
             <span class="spinner spinner-sm"></span>
             <strong>Scanning local Wi-Fi for Kyomi Mobile…</strong>
           {:else if mobile?.reachable}
@@ -295,7 +300,7 @@
         class="manual-row"
         onsubmit={(e) => {
           e.preventDefault();
-          discover(manualHost);
+          if (!discovering && !transferActive) discover(manualHost);
         }}
       >
         <input

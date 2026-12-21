@@ -61,11 +61,15 @@ async fn verified_devices(urls: Vec<String>) -> Vec<MobileStatus> {
     verified.into_iter().map(|(_, device)| device).collect()
 }
 
+// A single-device lookup stops at the first successful group. The picker
+// receives verified groups as they arrive while the remaining ports are checked.
+pub type Updates<'a> = &'a (dyn Fn(&[MobileStatus]) + Sync);
+
 pub(super) async fn resolve(
     known: Vec<String>,
     udp: impl std::future::Future<Output = Vec<String>>,
     bonjour: impl std::future::Future<Output = Vec<String>>,
-    all: bool,
+    updates: Option<Updates<'_>>,
     ports: &[u16],
     mut fallback: impl FnMut(u16, &mut HashSet<String>) -> Vec<String>,
 ) -> Vec<MobileStatus> {
@@ -79,23 +83,28 @@ pub(super) async fn resolve(
 
     // Both discovery workers are already listening while known hosts are probed.
     let mut found = verified_devices(candidates(known)).await;
-    if !all && !found.is_empty() {
-        return found;
+    if !found.is_empty() {
+        let Some(send) = updates else { return found };
+        send(&found);
     }
     let mut broadcast = candidates(udp.await);
     broadcast.sort();
-    found.extend(verified_devices(broadcast).await);
-    if !all && !found.is_empty() {
-        return found;
+    let extra = verified_devices(broadcast).await;
+    if !extra.is_empty() {
+        found.extend(extra);
+        let Some(send) = updates else { return found };
+        send(&found);
     }
     let mut advertised = candidates(bonjour.await);
     advertised.sort();
     found.extend(verified_devices(advertised).await);
     if found.is_empty() {
         for &port in ports {
-            found.extend(verified_devices(fallback(port, &mut tried)).await);
-            if !all && !found.is_empty() {
-                break;
+            let extra = verified_devices(fallback(port, &mut tried)).await;
+            if !extra.is_empty() {
+                found.extend(extra);
+                let Some(send) = updates else { break };
+                send(&found);
             }
         }
     }

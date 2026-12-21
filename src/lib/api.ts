@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // ---------------------------------------------------------------------------
@@ -1467,8 +1467,11 @@ export const api = {
   // 1-Click Send & Two-Way Sync with Kyomi Mobile (iOS & Android)
   mobileDiscover: (manualHint?: string | null) =>
     invoke<MobileStatus | null>("mobile_discover", { manualHint: manualHint ?? null }),
-  mobileDiscoverAll: (manualHint?: string | null) =>
-    invoke<MobileStatus[]>("mobile_discover_all", { manualHint: manualHint ?? null }),
+  mobileDiscoverAll: (manualHint?: string | null, onDevices?: (found: MobileStatus[]) => void) =>
+    invoke<MobileStatus[]>("mobile_discover_all", {
+      manualHint: manualHint ?? null,
+      onDevices: new Channel<MobileStatus[]>(onDevices),
+    }),
   mobileStatus: (overrideUrl?: string | null) =>
     invoke<MobileStatus | null>("mobile_status", { overrideUrl: overrideUrl ?? null }),
   mobileTransferEpisodes: (opts: {

@@ -436,7 +436,11 @@ pub async fn check_mobile_status(st: &AppState, override_url: Option<String>) ->
     Some(status)
 }
 
-async fn discover_devices(st: &AppState, manual_hint: Option<String>, all: bool) -> Vec<MobileStatus> {
+async fn discover_devices(
+    st: &AppState,
+    manual_hint: Option<String>,
+    updates: Option<discovery::Updates<'_>>,
+) -> Vec<MobileStatus> {
     let ip = local_lan_ipv4();
     let bonjour = tokio::task::spawn_blocking(discovery::bonjour_urls);
     let udp = tokio::task::spawn_blocking(move || udp_discover_urls(ip));
@@ -445,7 +449,7 @@ async fn discover_devices(st: &AppState, manual_hint: Option<String>, all: bool)
         manual_hint.into_iter().chain(recent).collect(),
         async { udp.await.unwrap_or_default() },
         async { bonjour.await.unwrap_or_default() },
-        all,
+        updates,
         &MOBILE_HTTP_PORTS,
         |port, tried| ip.map(|ip| discovery::fallback_urls(ip, port, tried)).unwrap_or_default(),
     ).await;
@@ -463,12 +467,13 @@ async fn discover_devices(st: &AppState, manual_hint: Option<String>, all: bool)
 pub async fn discover_mobile_devices(
     st: &AppState,
     manual_hint: Option<String>,
+    updates: discovery::Updates<'_>,
 ) -> Result<Vec<MobileStatus>> {
-    Ok(discover_devices(st, manual_hint, true).await)
+    Ok(discover_devices(st, manual_hint, Some(updates)).await)
 }
 
 pub async fn discover_mobile(st: &AppState, manual_hint: Option<String>) -> Result<Option<MobileStatus>> {
-    Ok(discover_devices(st, manual_hint, false).await.into_iter().next())
+    Ok(discover_devices(st, manual_hint, None).await.into_iter().next())
 }
 
 fn build_series_metadata_payload(conn: &Connection, anilist_id: i64, clean_series: &str) -> Value {
