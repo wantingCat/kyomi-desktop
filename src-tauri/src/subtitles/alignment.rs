@@ -265,6 +265,10 @@ impl AlignmentModel {
         offset
     }
 
+    fn score(&self, cue: Span, reference: &[Span]) -> i64 {
+        span_overlap_score(cue, self.offset_at(cue.start_ms), reference)
+    }
+
     pub fn apply(&self, t_ms: i64) -> i64 {
         (t_ms + self.offset_at(t_ms)).max(0)
     }
@@ -536,7 +540,7 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
 
     // Judge the whole piecewise fit against leaving the original alone.
     let score: i64 = target.iter().map(|&sp| {
-        span_overlap_score(sp, model.apply(sp.start_ms) - sp.start_ms, reference)
+        model.score(sp, reference)
     }).sum();
     let local_gain = supported_split && model.segments.len() > 1 && score > zero_score;
     if score <= 0 || (!local_gain && score * 100 < zero_score * 118) {
@@ -546,8 +550,7 @@ pub fn align_subtitle_spans(target: &[Span], reference: &[Span]) -> Option<Align
     let matched_cues = target
         .iter()
         .filter(|&&sp| {
-            let applied_off = model.apply(sp.start_ms) - sp.start_ms;
-            span_overlap_score(sp, applied_off, reference) > 250
+            model.score(sp, reference) > 250
         })
         .count();
 
@@ -703,4 +706,11 @@ fn containing_reference_cue_is_scored_even_when_inner_cues_have_ended() {
     let reference = [Span {start_ms: 0, end_ms: 9000},
         Span {start_ms: 1000, end_ms: 1500}, Span {start_ms: 2000, end_ms: 2500}];
     assert_eq!(span_overlap_score(Span {start_ms: 5000, end_ms: 6500}, 0, &reference), 1500);
+}
+
+#[test]
+fn scoring_penalizes_dialogue_shifted_entirely_before_zero() {
+    let model = AlignmentModel { segments: vec![(0,-3000)], primary_offset_ms: -3000, matched_cues: 0 };
+    let cue = Span { start_ms: 500, end_ms: 1200 };
+    assert_eq!(model.score(cue, &[cue]), -400);
 }
