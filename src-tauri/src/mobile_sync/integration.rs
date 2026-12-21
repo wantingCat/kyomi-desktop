@@ -273,3 +273,38 @@ async fn discovery_includes_uncached_devices_without_changing_the_last_used_phon
     assert_eq!(found.len(), 3);
     assert_eq!(found[2].base_url, c);
 }
+
+#[tokio::test]
+async fn cancelling_after_the_last_body_waits_for_actual_import_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    crate::dictionary::persist_shared_dict_zip(&st.data_dir, "Only", b"test archive");
+    let events = Recorder::default();
+    let url = phone(
+        vec![(0, 200), (350, 200)],
+        Some(st.mobile_transfer_cancel.clone()),
+    )
+    .await;
+    assert_eq!(transfer_dictionaries(&events, &st, &url).await.unwrap(), 1);
+    assert_eq!(events.0.lock().unwrap().last().unwrap().stage, "done");
+}
+
+#[tokio::test]
+async fn cancelling_during_import_counts_the_receipt_and_stops_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    for name in ["One", "Two"] {
+        crate::dictionary::persist_shared_dict_zip(&st.data_dir, name, b"test archive");
+    }
+    let events = Recorder::default();
+    let url = phone(
+        vec![(0, 200), (350, 200)],
+        Some(st.mobile_transfer_cancel.clone()),
+    )
+    .await;
+    let error = transfer_dictionaries(&events, &st, &url).await.unwrap_err();
+    assert!(error.to_string().contains("1 confirmed"));
+    let log = events.0.lock().unwrap();
+    assert_eq!(log.last().unwrap().stage, "cancelled");
+    assert!(log.iter().all(|event| event.file_index <= 1));
+}

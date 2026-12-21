@@ -136,3 +136,17 @@ it("a late status after an episode transfer cannot switch the selected device", 
     await unmount(view);
   }
 });
+
+it("shows how many imports finished before stopping the dictionary queue", async () => {
+  const summary = "Dictionary transfer cancelled. 1 confirmed, 0 failed.";
+  mockIPC(cmd => {
+    if (cmd === "mobile_transfer_dictionaries") throw new Error(summary);
+    return {};
+  });
+  const toast = vi.spyOn(app, "toast").mockImplementation(() => {});
+  await app.startMobileDictTransfer(phone.baseUrl);
+  expect(app.mobileTransfer.active).toBe(false);
+  expect(app.mobileTransfer.lastNote).toBe(summary);
+  expect(app.mobileTransfer.lastError).toBeNull();
+  expect(toast).toHaveBeenCalledWith(summary, "info", 6500);
+});

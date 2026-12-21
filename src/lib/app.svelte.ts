@@ -927,16 +927,17 @@ class AppStore {
       return count;
     } catch (e) {
       const msg = String(e);
-      const cancelled = /^(?:Error: )?(?:Dictionary )?transfer cancel(?:led|ed)\.?$/i.test(msg);
+      const summary = msg.replace(/^Error: /i, "").trim();
+      const cancelled = /^(?:Dictionary )?transfer cancel(?:led|ed)(?:\.|$)/i.test(summary);
       this.mobileTransfer = {
         ...this.mobileTransfer,
         active: false,
         cancelling: false,
-        lastNote: cancelled ? "Dictionary sync cancelled." : null,
+        lastNote: cancelled ? summary : null,
         lastError: cancelled ? null : msg,
       };
       if (cancelled) {
-        this.toast("Mobile dictionary sync cancelled.", "info", 4000);
+        this.toast(summary, "info", 6500);
       } else {
         this.toast(`Mobile dictionary sync failed: ${msg}`, "error", 7000);
       }

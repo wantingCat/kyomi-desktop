@@ -95,6 +95,7 @@ struct BatchTransferCtx {
     device_name: Option<String>,
     ep_key: Option<String>,
     streamed: Arc<AtomicU64>,
+    body_complete: Arc<AtomicBool>,
     batch_bytes_before: u64,
     batch_total_bytes: u64,
     batch_started: Instant,
@@ -731,6 +732,9 @@ async fn stream_file_to_endpoint(
         if let Ok(ref bytes) = chunk_res {
             sent = sent.saturating_add(bytes.len() as u64);
             batch_prog.streamed.store(sent, Ordering::Relaxed);
+            if sent == total_bytes {
+                batch_prog.body_complete.store(true, Ordering::Release);
+            }
             if last_emit.elapsed() >= Duration::from_millis(100) || sent >= total_bytes {
                 last_emit = Instant::now();
                 let batch_sent = batch_prog.batch_bytes_before.saturating_add(sent);
@@ -779,7 +783,9 @@ async fn stream_file_to_endpoint(
         .send()
         .await
         .map_err(|e| {
-            if cancel.load(Ordering::SeqCst) {
+            if batch.kind == "dictionaries" && batch.body_complete.load(Ordering::Acquire) {
+                anyhow!("Mobile did not confirm importing {display_file_name}. Check the device before retrying.")
+            } else if cancel.load(Ordering::SeqCst) {
                 anyhow!("Transfer cancelled")
             } else {
                 anyhow!("Transfer failed for {display_file_name}: {}", e.without_url())
@@ -1003,6 +1009,7 @@ pub async fn transfer_episodes(
             device_name: device_name.clone(),
             ep_key: Some(ep_key.clone()),
             streamed: Arc::default(),
+            body_complete: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1215,6 +1222,7 @@ pub async fn transfer_dictionaries(
             device_name: device_name.clone(),
             ep_key: None,
             streamed: Arc::default(),
+            body_complete: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1230,26 +1238,43 @@ pub async fn transfer_dictionaries(
             st.mobile_transfer_cancel.clone(),
             &batch_ctx,
         );
-        // Also honour cancellation while waiting for the phone to finish importing.
+        // Once the complete request has left the reader, Mobile may already
+        // be committing the dictionary. Stop the queue but keep its receipt.
+        tokio::pin!(transfer);
         let result = tokio::select! {
-            result = transfer => result,
+            result = &mut transfer => result,
             _ = async {
                 while !st.mobile_transfer_cancel.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-            } => Err(anyhow!("Dictionary transfer cancelled")),
+            } => {
+                if !batch_ctx.body_complete.load(Ordering::Acquire) {
+                    Err(anyhow!("Dictionary transfer cancelled"))
+                } else {
+                    tokio::time::timeout(Duration::from_secs(60), &mut transfer)
+                        .await.unwrap_or_else(|_| Err(anyhow!(
+                            "Mobile did not confirm the import. Check the device before retrying."
+                        )))
+                }
+            }
         };
         // A rejected import can still have consumed some or all of the HTTP body.
         batch_bytes_done = batch_bytes_done.saturating_add(batch_ctx.streamed.load(Ordering::Relaxed));
-        if st.mobile_transfer_cancel.load(Ordering::SeqCst) && (result.is_err() || attempted < total) {
+        let stopping = st.mobile_transfer_cancel.load(Ordering::SeqCst);
+        if stopping && result.is_err() && !batch_ctx.body_complete.load(Ordering::Acquire) {
             cancelled = true;
             break;
         }
         batch.record(&fname, result.map(|_| ()));
+        if stopping && attempted < total {
+            cancelled = true;
+            break;
+        }
     }
 
     let outcome = if cancelled {
-        Err(anyhow!("Dictionary transfer cancelled"))
+        Err(anyhow!("Dictionary transfer cancelled. {} confirmed, {} failed. {}",
+            batch.sent, batch.failures.len(), batch.failures.join("; ")))
     } else {
         batch.finish()
     };
