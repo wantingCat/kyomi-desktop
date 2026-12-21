@@ -188,9 +188,11 @@
     localError = null;
     localNote = null;
     const baseUrl = mobile.baseUrl;
-    const count = await app.startMobileDictTransfer(baseUrl, formatDeviceLabel(mobile));
-    if (count !== null) {
-      mobile = (await api.mobileStatus(baseUrl).catch(() => null)) ?? mobile;
+    await app.startMobileDictTransfer(baseUrl, formatDeviceLabel(mobile));
+    const status = await api.mobileStatus(baseUrl).catch(() => null);
+    if (status) {
+      devices = devices.map(dev => dev.baseUrl === baseUrl ? status : dev);
+      if (mobile?.baseUrl === baseUrl) mobile = status;
     }
   }
 

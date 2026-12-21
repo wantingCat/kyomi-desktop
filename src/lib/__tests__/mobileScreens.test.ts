@@ -22,6 +22,8 @@ afterEach(() => {
 });
 
 it.each(["settings", "picker"])("%s displays partial sync results", async (screen) => {
+  let installed = 0;
+  const failure = "Synced 1 dictionaries. 1 failed. cancel.zip: HTTP 400";
   mockIPC(cmd => {
     switch (cmd) {
       case "mobile_discover": return phone;
@@ -30,7 +32,10 @@ it.each(["settings", "picker"])("%s displays partial sync results", async (scree
         protocolVersion: 2, pulledProgress: 2, pushedProgress: 3, pulledWords: 4, pushedWords: 5,
         linkedAnilist: false, anilistWarning: warning,
       };
-      case "mobile_status": return phone;
+      case "mobile_transfer_dictionaries":
+        installed = 1;
+        throw new Error(failure);
+      case "mobile_status": return { ...phone, dictionaryCount: installed };
       default: return {};
     }
   }, { shouldMockEvents: true });
@@ -51,6 +56,14 @@ it.each(["settings", "picker"])("%s displays partial sync results", async (scree
     ));
     expect(toast.mock.calls.at(-1)?.[0]).toContain("progress (\u21932 / \u21913)");
     if (screen === "picker") expect(target.textContent).toContain(warning);
+
+    button("Send Yomitan Dicts")!.click();
+    await vi.waitFor(() => expect(target.textContent).toContain(
+      screen === "picker" ? "1 Yomitan dict" : "1 dictionary installed",
+    ));
+    expect(app.mobileTransfer.lastError).toContain(failure);
+    expect(app.mobileTransfer.active).toBe(false);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining(failure), "error", 7000);
   } finally {
     await unmount(view);
   }

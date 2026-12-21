@@ -222,10 +222,10 @@
   async function sendDictsToMobile() {
     const base = mobileStatus?.baseUrl || mobileHint.trim();
     if (!base || mobileTransfer.active) return;
-    const sent = await app.startMobileDictTransfer(base, mobileStatus?.deviceName || "Kyomi Mobile");
-    if (sent !== null) {
-      mobileStatus = await api.mobileStatus(base).catch(() => mobileStatus);
-    }
+    await app.startMobileDictTransfer(base, mobileStatus?.deviceName || "Kyomi Mobile");
+    // A failed batch can still install some dictionaries.
+    const status = await api.mobileStatus(base).catch(() => null);
+    if (status && (mobileStatus?.baseUrl || mobileHint.trim()) === base) mobileStatus = status;
   }
 
   async function syncMobileProgressAndWords() {
@@ -421,7 +421,7 @@
       <div class="ok-note">
         <Icon name="check" size={15} />
         <span>
-          Connected to {mobileStatus.deviceName || "Kyomi Mobile"}{mobileStatus.platform ? ` (${mobileStatus.platform.toUpperCase()})` : ""} at <code>{mobileStatus.baseUrl}</code> · {mobileStatus.seriesCount} series ({mobileStatus.totalFormatted}) · {mobileStatus.dictionaryCount} dictionaries installed
+          Connected to {mobileStatus.deviceName || "Kyomi Mobile"}{mobileStatus.platform ? ` (${mobileStatus.platform.toUpperCase()})` : ""} at <code>{mobileStatus.baseUrl}</code> · {mobileStatus.seriesCount} series ({mobileStatus.totalFormatted}) · {mobileStatus.dictionaryCount} {mobileStatus.dictionaryCount === 1 ? "dictionary" : "dictionaries"} installed
         </span>
       </div>
     {/if}

@@ -927,7 +927,7 @@ class AppStore {
       return count;
     } catch (e) {
       const msg = String(e);
-      const cancelled = /cancel/i.test(msg);
+      const cancelled = /^(?:Error: )?(?:Dictionary )?transfer cancel(?:led|ed)\.?$/i.test(msg);
       this.mobileTransfer = {
         ...this.mobileTransfer,
         active: false,
