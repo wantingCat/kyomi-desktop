@@ -680,6 +680,7 @@ export interface MobileSyncStateReport {
   pulledWords: number;
   pushedWords: number;
   linkedAnilist: boolean;
+  anilistWarning: string | null;
 }
 
 export interface MobileTransferReport {

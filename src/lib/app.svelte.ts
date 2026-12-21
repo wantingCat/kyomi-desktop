@@ -853,7 +853,8 @@ class AppStore {
         rep.skippedFiles > 0
           ? ` (skipped ${rep.skippedFiles} identical file${rep.skippedFiles === 1 ? "" : "s"} already on device)`
           : "";
-      const note = `Transferred ${rep.uploadedFiles} file${rep.uploadedFiles === 1 ? "" : "s"} to ${opts.deviceLabel || "Kyomi Mobile"}${skipPart}!`;
+      const note = `Transferred ${rep.uploadedFiles} file${rep.uploadedFiles === 1 ? "" : "s"} to ${opts.deviceLabel || "Kyomi Mobile"}${skipPart}!` +
+        (rep.syncReport?.anilistWarning ? " " + rep.syncReport.anilistWarning : "");
       this.mobileTransfer = {
         ...this.mobileTransfer,
         active: false,

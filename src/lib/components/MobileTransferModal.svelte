@@ -205,7 +205,8 @@
       } else {
         localNote = `Two-way sync complete: progress (↓${rep.pulledProgress} / ↑${rep.pushedProgress}), saved words (↓${rep.pulledWords} / ↑${rep.pushedWords})${rep.linkedAnilist ? " · Linked AniList!" : ""}`;
       }
-      app.toast(localNote, "info", 5500);
+      if (rep.anilistWarning) localNote += " " + rep.anilistWarning;
+      app.toast(localNote, "info", rep.anilistWarning ? 10000 : 5500);
       mobile = (await api.mobileStatus(mobile.baseUrl)) ?? mobile;
     } catch (e) {
       localError = String(e);

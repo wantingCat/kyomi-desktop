@@ -144,6 +144,7 @@ pub struct MobileSyncStateReport {
     pub pulled_words: usize,
     pub pushed_words: usize,
     pub linked_anilist: bool,
+    pub anilist_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1398,8 +1399,15 @@ fn merge_mobile_progress(
 }
 
 async fn sync_request(request: reqwest::RequestBuilder, action: &str) -> Result<Value> {
+    sync_request_with_timeout(request, action, Duration::from_secs(6)).await
+}
+
+// Mobile can spend 8 seconds connecting and another 10 validating the account.
+const ANILIST_HANDOFF_TIMEOUT: Duration = Duration::from_secs(25);
+
+async fn sync_request_with_timeout(request: reqwest::RequestBuilder, action: &str, timeout: Duration) -> Result<Value> {
     let response = request
-        .timeout(Duration::from_secs(6))
+        .timeout(timeout)
         .send()
         .await
         .with_context(|| {
@@ -1415,6 +1423,13 @@ async fn sync_request(request: reqwest::RequestBuilder, action: &str) -> Result<
         .json()
         .await
         .with_context(|| format!("Invalid mobile response while trying to {action}."))
+}
+
+fn record_handoff(report: &mut MobileSyncStateReport, result: Result<Value>) {
+    match confirm_anilist_handoff(result) {
+        Ok(()) => report.linked_anilist = true,
+        Err(error) => report.anilist_warning = Some(error.to_string()),
+    }
 }
 
 fn confirm_anilist_handoff(response: Result<Value>) -> Result<()> {
@@ -1720,20 +1735,18 @@ pub async fn sync_mobile_state(
         let desktop_token = db::get_setting(&st.db_read(), "anilist.token");
         match desktop_token {
             Ok(Some(tok)) if !tok.trim().is_empty() => {
-                let response = sync_request(
+                let response = sync_request_with_timeout(
                     client
                         .post(format!("{norm_base}/api/sync/anilist-auth"))
                         .json(&json!({ "token": tok })),
                     "link AniList on mobile",
+                    ANILIST_HANDOFF_TIMEOUT,
                 )
                 .await;
-                match confirm_anilist_handoff(response) {
-                    Ok(()) => report.linked_anilist = true,
-                    Err(e) => step_errors.push(e.to_string()),
-                }
+                record_handoff(&mut report, response);
             }
             Ok(_) => {}
-            Err(_) => step_errors.push("Could not read the desktop AniList session.".into()),
+            Err(_) => report.anilist_warning = Some("Could not read the desktop AniList session.".into()),
         }
     }
 
@@ -1747,6 +1760,18 @@ pub async fn sync_mobile_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_anilist_preserves_progress_and_word_counts() {
+        assert!(ANILIST_HANDOFF_TIMEOUT > Duration::from_secs(18));
+        let mut report = MobileSyncStateReport { pulled_progress: 2, pushed_words: 4, ..Default::default() };
+        record_handoff(&mut report, Err(anyhow!("AniList offline")));
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["anilistWarning"], "AniList offline");
+        assert_eq!(wire["pulledProgress"], 2);
+        assert_eq!(wire["pushedWords"], 4);
+        assert!(!report.linked_anilist);
+    }
 
     #[test]
     fn anilist_handoff_requires_confirmation_and_reports_transport_errors() {
