@@ -6,6 +6,7 @@ const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig(() => ({
   plugins: [sveltekit()],
+  resolve: process.env.VITEST ? { conditions: ["browser", "module", "development"] } : {},
   clearScreen: false,
   server: {
     port: 1420,

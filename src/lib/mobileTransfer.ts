@@ -1,4 +1,4 @@
-import type { MobileTransferProgress } from "./api";
+import type { MobileSyncStateReport, MobileTransferProgress } from "./api";
 import type { MobileEpisodeTransferStatus } from "./app.svelte";
 
 // An episode was sent if either its video or its paired subtitle changed.
@@ -18,4 +18,18 @@ export function nextEpisodeStatus(
     default:
       return previous;
   }
+}
+
+// Keep the completed local sync visible even if linking AniList failed.
+export function syncFeedback(report: MobileSyncStateReport) {
+  const legacy = report.protocolVersion < 2;
+  const summary = legacy
+    ? "Update Kyomi Mobile to enable two-way progress and vocabulary sync."
+    : `Synced progress (\u2193${report.pulledProgress} / \u2191${report.pushedProgress}) and words (\u2193${report.pulledWords} / \u2191${report.pushedWords}).`;
+  const link = report.anilistWarning || (report.linkedAnilist ? "Linked AniList!" : "");
+  return {
+    message: [summary, link].filter(Boolean).join(" "),
+    level: legacy || report.anilistWarning ? "warn" as const : "info" as const,
+    duration: report.anilistWarning ? 10000 : 5500,
+  };
 }

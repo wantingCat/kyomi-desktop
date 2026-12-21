@@ -6,6 +6,7 @@
     type MediaDetail,
     type MobileStatus,
   } from "$lib/api";
+  import { syncFeedback } from "$lib/mobileTransfer";
   import { app } from "$lib/app.svelte";
   import { epTitle, formatBytes } from "$lib/format";
   import Icon from "./Icon.svelte";
@@ -199,15 +200,12 @@
     localError = null;
     localNote = null;
     try {
-      const rep = await api.mobileSyncState(mobile.baseUrl);
-      if (rep.protocolVersion < 2) {
-        localNote = "Connected device is running Protocol v1 — update Kyomi Mobile for two-way progress & vocabulary sync.";
-      } else {
-        localNote = `Two-way sync complete: progress (↓${rep.pulledProgress} / ↑${rep.pushedProgress}), saved words (↓${rep.pulledWords} / ↑${rep.pushedWords})${rep.linkedAnilist ? " · Linked AniList!" : ""}`;
-      }
-      if (rep.anilistWarning) localNote += " " + rep.anilistWarning;
-      app.toast(localNote, "info", rep.anilistWarning ? 10000 : 5500);
-      mobile = (await api.mobileStatus(mobile.baseUrl)) ?? mobile;
+      const base = mobile.baseUrl;
+      const feedback = syncFeedback(await api.mobileSyncState(base));
+      localNote = feedback.message;
+      app.toast(feedback.message, feedback.level, feedback.duration);
+      const status = await api.mobileStatus(base).catch(() => null);
+      if (status && mobile?.baseUrl === base) mobile = status;
     } catch (e) {
       localError = String(e);
     } finally {

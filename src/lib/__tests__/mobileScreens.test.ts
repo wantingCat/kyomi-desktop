@@ -1,0 +1,57 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from "vitest";
+import { mount, unmount } from "svelte";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { app } from "../app.svelte";
+import type { MediaDetail } from "../api";
+import Settings from "../../routes/settings/IntegrationsSettings.svelte";
+import Picker from "../components/MobileTransferModal.svelte";
+
+const phone = {
+  baseUrl: "http://127.0.0.1:8080", reachable: true, protocolVersion: 2,
+  series: [], seriesCount: 0, dictionaryCount: 0, totalFormatted: "0 MB",
+};
+const warning = "AniList linking failed. Please reconnect.";
+const button = (label: string) => Array.from(document.querySelectorAll("button"))
+  .find(b => b.textContent?.includes(label));
+
+afterEach(() => {
+  clearMocks();
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
+});
+
+it.each(["settings", "picker"])("%s displays partial sync results", async (screen) => {
+  mockIPC(cmd => {
+    switch (cmd) {
+      case "mobile_discover": return phone;
+      case "mobile_discover_all": return [phone];
+      case "mobile_sync_state": return {
+        protocolVersion: 2, pulledProgress: 2, pushedProgress: 3, pulledWords: 4, pushedWords: 5,
+        linkedAnilist: false, anilistWarning: warning,
+      };
+      case "mobile_status": return phone;
+      default: return {};
+    }
+  }, { shouldMockEvents: true });
+  const toast = vi.spyOn(app, "toast").mockImplementation(() => {});
+  const target = document.body.appendChild(document.createElement("div"));
+  const view = screen === "settings" ? mount(Settings, { target }) : mount(Picker, {
+    target, props: {
+      detail: { episodeList: [] } as unknown as MediaDetail,
+      title: "Show", onclose: () => {},
+    },
+  });
+  try {
+    if (screen === "settings") button("Find Device")!.click();
+    await vi.waitFor(() => expect(button("Sync Progress & Words")).toBeDefined());
+    button("Sync Progress & Words")!.click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(
+      expect.stringContaining(warning), "warn", 10000,
+    ));
+    expect(toast.mock.calls.at(-1)?.[0]).toContain("progress (\u21932 / \u21913)");
+    if (screen === "picker") expect(target.textContent).toContain(warning);
+  } finally {
+    await unmount(view);
+  }
+});

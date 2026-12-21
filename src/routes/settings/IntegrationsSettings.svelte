@@ -9,6 +9,7 @@
     type AnilistSyncReport,
     type MobileStatus,
   } from "$lib/api";
+  import { syncFeedback } from "$lib/mobileTransfer";
   import { app } from "$lib/app.svelte";
   import { formatBytes, relativeTime } from "$lib/format";
   import Icon from "$lib/components/Icon.svelte";
@@ -232,17 +233,10 @@
     if (!base || mobileSyncingState) return;
     mobileSyncingState = true;
     try {
-      const rep = await api.mobileSyncState(base);
-      mobileStatus = await api.mobileStatus(base).catch(() => mobileStatus);
-      if (rep.protocolVersion < 2) {
-        app.toast("Connected device uses Protocol v1 — update Kyomi Mobile to enable two-way progress & vocabulary sync.", "warn", 6000);
-      } else {
-        app.toast(
-          `Synced with Kyomi Mobile: progress (↓${rep.pulledProgress} / ↑${rep.pushedProgress}), words (↓${rep.pulledWords} / ↑${rep.pushedWords})${rep.linkedAnilist ? " · Linked AniList!" : ""}`,
-          "info",
-          5500,
-        );
-      }
+      const feedback = syncFeedback(await api.mobileSyncState(base));
+      app.toast(feedback.message, feedback.level, feedback.duration);
+      const status = await api.mobileStatus(base).catch(() => null);
+      if (status && (mobileStatus?.baseUrl || mobileHint.trim()) === base) mobileStatus = status;
     } catch (e) {
       app.toast(`Mobile sync failed: ${e}`, "error", 6500);
     } finally {
