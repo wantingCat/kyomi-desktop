@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -94,6 +94,7 @@ struct BatchTransferCtx {
     kind: String,
     device_name: Option<String>,
     ep_key: Option<String>,
+    streamed: Arc<AtomicU64>,
     batch_bytes_before: u64,
     batch_total_bytes: u64,
     batch_started: Instant,
@@ -699,6 +700,7 @@ async fn stream_file_to_endpoint(
         }
         if let Ok(ref bytes) = chunk_res {
             sent = sent.saturating_add(bytes.len() as u64);
+            batch_prog.streamed.store(sent, Ordering::Relaxed);
             if last_emit.elapsed() >= Duration::from_millis(100) || sent >= total_bytes {
                 last_emit = Instant::now();
                 let batch_sent = batch_prog.batch_bytes_before.saturating_add(sent);
@@ -970,6 +972,7 @@ pub async fn transfer_episodes(
             kind: "episodes".into(),
             device_name: device_name.clone(),
             ep_key: Some(ep_key.clone()),
+            streamed: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1089,17 +1092,10 @@ struct DictionaryBatch {
 }
 
 impl DictionaryBatch {
-    fn record(&mut self, name: &str, result: Result<u64>, cancelled: bool) -> Result<u64> {
+    fn record(&mut self, name: &str, result: Result<()>) {
         match result {
-            Ok(bytes) => {
-                self.sent += 1;
-                Ok(bytes)
-            }
-            Err(err) if cancelled => Err(err),
-            Err(err) => {
-                self.failures.push(format!("{name}: {err}"));
-                Ok(0)
-            }
+            Ok(()) => self.sent += 1,
+            Err(err) => self.failures.push(format!("{name}: {err}")),
         }
     }
 
@@ -1115,11 +1111,10 @@ impl DictionaryBatch {
 #[test]
 fn a_rejected_dictionary_does_not_block_the_next_archive() {
     let mut batch = DictionaryBatch::default();
-    assert_eq!(batch.record("old.zip", Err(anyhow!("HTTP 400")), false).unwrap(), 0);
-    assert_eq!(batch.record("new.zip", Ok(123), false).unwrap(), 123);
+    batch.record("old.zip", Err(anyhow!("HTTP 400")));
+    batch.record("new.zip", Ok(()));
     let summary = batch.finish().unwrap_err().to_string();
     assert!(summary.contains("Synced 1") && summary.contains("old.zip"));
-    assert!(DictionaryBatch::default().record("cancel.zip", Err(anyhow!("cancelled")), true).is_err());
 }
 
 /// 1-click "Send Yomitan Dictionaries to Mobile" (`POST /api/upload-dictionary?filename=<dict.zip>`).
@@ -1170,7 +1165,14 @@ pub async fn transfer_dictionaries(
     let batch_started = Instant::now();
     let mut batch_bytes_done: u64 = 0;
     let mut batch = DictionaryBatch::default();
+    let mut attempted = 0;
+    let mut cancelled = false;
     for (idx, zip_path) in zips.into_iter().enumerate() {
+        if st.mobile_transfer_cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        attempted = idx + 1;
         let fname = zip_path
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
@@ -1182,6 +1184,7 @@ pub async fn transfer_dictionaries(
             kind: "dictionaries".into(),
             device_name: device_name.clone(),
             ep_key: None,
+            streamed: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1196,31 +1199,53 @@ pub async fn transfer_dictionaries(
             total,
             st.mobile_transfer_cancel.clone(),
             &batch_ctx,
-        )
-        .await;
-        let cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
-        batch_bytes_done = batch_bytes_done.saturating_add(batch.record(&fname, transfer.map(|r| r.bytes), cancelled)?);
+        );
+        // Also honour cancellation while waiting for the phone to finish importing.
+        let result = tokio::select! {
+            result = transfer => result,
+            _ = async {
+                while !st.mobile_transfer_cancel.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } => Err(anyhow!("Dictionary transfer cancelled")),
+        };
+        // A rejected import can still have consumed some or all of the HTTP body.
+        batch_bytes_done = batch_bytes_done.saturating_add(batch_ctx.streamed.load(Ordering::Relaxed));
+        if st.mobile_transfer_cancel.load(Ordering::SeqCst) && (result.is_err() || attempted < total) {
+            cancelled = true;
+            break;
+        }
+        batch.record(&fname, result.map(|_| ()));
     }
 
-    let outcome = batch.finish();
+    let outcome = if cancelled {
+        Err(anyhow!("Dictionary transfer cancelled"))
+    } else {
+        batch.finish()
+    };
+    let pct = if cancelled {
+        compute_batch_metrics(batch_bytes_done, batch_total_bytes, 0.0).0.min(99.9)
+    } else {
+        100.0
+    };
     remember_mobile_device(&st.db(), &norm_base);
     app.progress(MobileTransferProgress {
         file_name: String::new(),
         series_name: "Yomitan Dictionaries".into(),
-        file_index: total,
+        file_index: attempted,
         total_files: total,
         bytes_sent: batch_bytes_done,
         total_bytes: batch_total_bytes,
-        pct: 100.0,
+        pct,
         batch_bytes_sent: batch_bytes_done,
         batch_total_bytes,
-        batch_pct: 100.0,
+        batch_pct: pct,
         mbps: 0.0,
-        eta_secs: Some(0),
+        eta_secs: (!cancelled).then_some(0),
         ep_key: None,
         device_name,
         kind: "dictionaries".into(),
-        stage: if outcome.is_ok() { "done" } else { "error" }.into(),
+        stage: if cancelled { "cancelled" } else if outcome.is_ok() { "done" } else { "error" }.into(),
         message: Some(match &outcome {
             Ok(sent) => format!("Synced {sent} dictionary archive(s)"),
             Err(error) => error.to_string(),

@@ -171,3 +171,52 @@ async fn picker_preserves_priority_and_includes_later_ports() {
         [a, b]
     );
 }
+
+#[tokio::test]
+async fn rejected_or_cancelled_dictionary_batches_finish_once_without_rewinding() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        for title in ["First", "Second"] {
+            crate::dictionary::persist_shared_dict_zip(&st.data_dir, title, b"test archive");
+        }
+        let events = Recorder::default();
+        let url = phone(
+            vec![(0, 200), (0, 400), (0, 200)],
+            cancel.then(|| st.mobile_transfer_cancel.clone()),
+        )
+        .await;
+        let error = transfer_dictionaries(&events, &st, &url)
+            .await
+            .unwrap_err()
+            .to_string();
+        let log = events.0.lock().unwrap();
+        assert!(log
+            .windows(2)
+            .all(|pair| pair[0].batch_pct <= pair[1].batch_pct
+                && pair[0].batch_bytes_sent <= pair[1].batch_bytes_sent));
+        assert_eq!(
+            log.iter()
+                .filter(|p| matches!(p.stage.as_str(), "cancelled" | "error" | "done"))
+                .count(),
+            1
+        );
+        let last = log.last().unwrap();
+        assert_eq!(last.message.as_deref(), Some(error.as_str()));
+        if cancel {
+            assert_eq!(last.stage, "cancelled");
+            assert_eq!(last.file_index, 1);
+            assert!(last.batch_pct < 100.0);
+            assert!(log.iter().all(|p| p.file_index < 2));
+        } else {
+            assert_eq!(last.stage, "error");
+            assert_eq!(last.batch_bytes_sent, last.batch_total_bytes);
+            assert!(
+                error.contains("Synced 1") && error.contains("1 failed") && error.contains("400")
+            );
+            assert!(log
+                .iter()
+                .any(|p| p.file_index == 2 && p.stage == "completed"));
+        }
+    }
+}
