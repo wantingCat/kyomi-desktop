@@ -5,6 +5,12 @@ param(
     [string]$Flutter = 'flutter'
 )
 $ErrorActionPreference = 'Stop'
+$desktopCases = Join-Path $PSScriptRoot '../src-tauri/tests/fixtures/episode_identity.json'
+$mobileCases = Join-Path $MobileRoot 'test/fixtures/episode_identity.json'
+if ((Get-Content -LiteralPath $desktopCases -Raw -Encoding UTF8).Replace("`r", '') -cne
+    (Get-Content -LiteralPath $mobileCases -Raw -Encoding UTF8).Replace("`r", '')) {
+    throw 'Desktop and mobile episode identity fixtures have diverged.'
+}
 $manifest = Join-Path $PSScriptRoot '../src-tauri/Cargo.toml'
 $artifacts = cargo test --manifest-path $manifest --lib --no-run --message-format=json-render-diagnostics |
     ForEach-Object { ConvertFrom-Json -InputObject $_ } |
