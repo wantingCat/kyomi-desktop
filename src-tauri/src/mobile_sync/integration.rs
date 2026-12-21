@@ -153,7 +153,10 @@ async fn picker_preserves_priority_and_includes_later_ports() {
         },
         Some(&record),
         &MOBILE_HTTP_PORTS,
-        |_, _| panic!("unexpected scan"),
+        |_, tried| {
+            assert!(tried.contains(&first) && tried.contains(&third));
+            vec![]
+        },
     )
     .await;
     assert_eq!(
@@ -229,4 +232,44 @@ async fn rejected_or_cancelled_dictionary_batches_finish_once_without_rewinding(
                 .any(|p| p.file_index == 2 && p.stage == "completed"));
         }
     }
+}
+
+#[tokio::test]
+async fn cold_status_scan_can_take_longer_than_tcp_connect() {
+    let url = phone(vec![(1100, 200)], None).await;
+    assert!(probe_kyomi_mobile(&url).await.is_some());
+}
+
+#[tokio::test]
+async fn discovery_includes_uncached_devices_without_changing_the_last_used_phone() {
+    use std::future::ready;
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let a = phone(vec![(0, 200)], None).await;
+    let b = phone(vec![(0, 200)], None).await;
+    let c = phone(vec![(0, 200)], None).await;
+    let select = |devices: &[MobileStatus]| {
+        if devices.len() == 2 {
+            remember_mobile_device(&st.db(), &devices[1].base_url);
+        }
+    };
+    let found = discovery::resolve(
+        vec![a.clone(), b.clone()],
+        ready(vec![]),
+        ready(vec![]),
+        Some(&select),
+        &MOBILE_HTTP_PORTS,
+        |port, _| {
+            if port == 8765 {
+                vec![c.clone()]
+            } else {
+                vec![]
+            }
+        },
+    )
+    .await;
+    remember_discovery(&st, &found);
+    assert_eq!(read_saved_last_url(&st.db()).as_deref(), Some(b.as_str()));
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[2].base_url, c);
 }

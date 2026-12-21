@@ -163,7 +163,9 @@ fn lan_probe_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_millis(380))
-            .timeout(Duration::from_millis(750))
+            // Reachability is bounded by connect_timeout. After connecting,
+            // allow a cold library scan and the complete status body to arrive.
+            .timeout(Duration::from_secs(8))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -219,9 +221,8 @@ fn read_recent_device_urls(conn: &Connection) -> Vec<String> {
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default();
     if let Some(last) = read_saved_last_url(conn) {
-        if !urls.iter().any(|u| u.eq_ignore_ascii_case(&last)) {
-            urls.insert(0, last);
-        }
+        urls.retain(|url| !url.eq_ignore_ascii_case(&last));
+        urls.insert(0, last);
     }
     urls
 }
@@ -453,15 +454,39 @@ async fn discover_devices(
         &MOBILE_HTTP_PORTS,
         |port, tried| ip.map(|ip| discovery::fallback_urls(ip, port, tried)).unwrap_or_default(),
     ).await;
-    if !found.is_empty() {
-        let db = st.db();
-        // Each insert moves its URL to the front of the recent list.
-        for device in found.iter().rev() {
-            remember_mobile_device(&db, &device.base_url);
-        }
+    if updates.is_some() {
+        remember_discovery(st, &found);
+    } else if let Some(device) = found.first() {
+        remember_mobile_device(&st.db(), &device.base_url);
         crate::backup::mark_dirty();
     }
     found
+}
+
+// Discovery can finish after the user has started a transfer to a different
+// device. Update the candidate cache without writing the last-used setting.
+fn remember_discovery(st: &AppState, found: &[MobileStatus]) {
+    if found.is_empty() {
+        return;
+    }
+    let db = st.db();
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for url in read_saved_last_url(&db).into_iter()
+        .chain(found.iter().map(|device| device.base_url.clone()))
+        .chain(read_recent_device_urls(&db))
+    {
+        if seen.insert(url.to_ascii_lowercase()) {
+            urls.push(url);
+            if urls.len() == 6 {
+                break;
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&urls) {
+        let _ = db::set_setting(&db, "pref.mobile_recent_devices", &json);
+    }
+    crate::backup::mark_dirty();
 }
 
 pub async fn discover_mobile_devices(
