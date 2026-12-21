@@ -255,7 +255,16 @@ const MEDIA_CARD_BASE_COLS: &str =
      m.cover_color, m.banner_url, m.banner_path, m.description,
      NULLIF(m.logo_url, ''), m.logo_path, m.tags, m.studios,
      (SELECT MAX(watched_at) FROM watch_state w WHERE w.anilist_id = m.anilist_id) AS last_watched,
-     (SELECT ae.status FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id) AS al_status";
+     ae.status AS al_status";
+
+// All three views join only active rewatch rows, keeping lifetime history local.
+const WATCHED_COUNT: &str = "CASE WHEN ae.status = 'REPEATING' THEN ae.progress
+    ELSE MAX(
+        (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id
+            AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
+        CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1))
+            ELSE COALESCE(ae.progress, 0) END)
+    END";
 
 fn map_media_card_row(
     r: &Row<'_>,
@@ -304,33 +313,31 @@ fn map_media_card_row(
 
 #[tauri::command]
 pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<MediaCard>> {
-    let st_arc = st.inner().clone();
+    library_cards(st.inner().clone(), library_id).await
+}
+
+async fn library_cards(st_arc: std::sync::Arc<AppState>, library_id: Option<i64>) -> CmdResult<Vec<MediaCard>> {
     tokio::task::spawn_blocking(move || -> CmdResult<Vec<MediaCard>> {
         let conn = st_arc.db_read();
+        let connected = crate::anilist_sync::get_account(&conn).connected;
         let sql = format!(
             "SELECT {MEDIA_CARD_BASE_COLS},
                     COUNT(DISTINCT CASE WHEN f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != '' THEN f.ep_key END) AS owned,
                     MIN(f.added_at) AS added,
                     MIN(CASE WHEN g.manual = 1 THEN 1.0 ELSE COALESCE(g.confidence, 1.0) END) AS conf,
                     GROUP_CONCAT(DISTINCT f.library_id) AS libs,
-                    CASE
-                      WHEN (SELECT ae.status FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id) = 'REPEATING'
-                        THEN COALESCE((SELECT ae.progress FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                      ELSE MAX(
-                        (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                        COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                      )
-                    END AS watched
+                    {WATCHED_COUNT} AS watched
              FROM media m
              JOIN local_files f ON f.anilist_id = m.anilist_id
              LEFT JOIN match_groups g ON g.id = f.group_id
+             LEFT JOIN anilist_entries ae ON ae.anilist_id = m.anilist_id AND (ae.status != 'REPEATING' OR ?2)
              WHERE (?1 IS NULL OR f.library_id = ?1)
              GROUP BY m.anilist_id"
         );
         let mut stmt = conn.prepare(&sql).map_err(err)?;
         let franchises = franchise::load(&conn).map_err(err)?;
         let mut rows = stmt
-            .query_map([library_id], |r: &Row| {
+            .query_map(params![library_id, connected], |r: &Row| {
                 let owned: i64 = r.get(24)?;
                 let added: i64 = r.get::<_, Option<i64>>(25)?.unwrap_or(0);
                 let conf: f64 = r.get(26)?;
@@ -360,20 +367,14 @@ pub async fn get_library(st: St<'_>, library_id: Option<i64>) -> CmdResult<Vec<M
             let extra_sql = format!(
                 "SELECT {MEDIA_CARD_BASE_COLS},
                         COALESCE((SELECT MAX(qd.added_at) FROM qbit_downloads qd WHERE qd.anilist_id = m.anilist_id), ae.updated_at, m.fetched_at) AS added,
-                        CASE
-                          WHEN ae.status = 'REPEATING' THEN COALESCE(ae.progress, 0)
-                          ELSE MAX(
-                            (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                            CASE WHEN ae.status = 'COMPLETED' THEN MAX(COALESCE(ae.progress, 0), COALESCE(m.episodes, 1)) ELSE COALESCE(ae.progress, 0) END
-                          )
-                        END AS watched
+                        {WATCHED_COUNT} AS watched
                  FROM media m
-                 LEFT JOIN anilist_entries ae ON ae.anilist_id = m.anilist_id
+                 LEFT JOIN anilist_entries ae ON ae.anilist_id = m.anilist_id AND (ae.status != 'REPEATING' OR ?1)
                  WHERE EXISTS(SELECT 1 FROM qbit_downloads qd WHERE qd.anilist_id = m.anilist_id)
                     OR EXISTS(SELECT 1 FROM rss_subscriptions rs WHERE rs.anilist_id = m.anilist_id AND rs.enabled = 1)"
             );
             if let Ok(mut s_stmt) = conn.prepare(&extra_sql) {
-                if let Ok(extra_iter) = s_stmt.query_map([], |r: &Row| {
+                if let Ok(extra_iter) = s_stmt.query_map([connected], |r: &Row| {
                     let added = r.get::<_, Option<i64>>(24)?.unwrap_or(0);
                     let watched = r.get::<_, Option<i64>>(25)?.unwrap_or(0);
                     map_media_card_row(r, 0, added, watched, false, Vec::new())
@@ -685,8 +686,15 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
         });
     }
 
-    let st_arc = st.inner().clone();
-    let res = tokio::task::spawn_blocking(move || -> CmdResult<MediaDetail> {
+    let detail = load_detail(st.inner().clone(), anilist_id).await?;
+    if detail.episode_list.iter().any(|e| !e.files.is_empty()) || !detail.extras.is_empty() {
+        crate::player::warm_standby_delayed(app, st.inner().clone(), 300);
+    }
+    Ok(detail)
+}
+
+async fn load_detail(st_arc: std::sync::Arc<AppState>, anilist_id: i64) -> CmdResult<MediaDetail> {
+    tokio::task::spawn_blocking(move || -> CmdResult<MediaDetail> {
         let has_remote_entry: bool = st_arc
             .db_read()
             .query_row("SELECT EXISTS(SELECT 1 FROM anilist_entries WHERE anilist_id = ?1)", [anilist_id], |r| r.get(0))
@@ -1074,26 +1082,22 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
                     .map(|(id, p)| (p.index, *id))
                     .collect();
                 members.sort();
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT m.anilist_id, m.title_romaji, m.title_english, m.title_native, m.format, m.status, m.season,
+                let connected = crate::anilist_sync::get_account(&conn).connected;
+            let sql = format!(
+                "SELECT m.anilist_id, m.title_romaji, m.title_english, m.title_native, m.format, m.status, m.season,
                                 m.season_year, m.episodes,
                                 (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f
                                   WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
-                                CASE
-                                  WHEN (SELECT ae.status FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id) = 'REPEATING'
-                                    THEN COALESCE((SELECT ae.progress FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                                  ELSE MAX(
-                                    (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != ''),
-                                    COALESCE((SELECT CASE WHEN ae.status = 'COMPLETED' THEN MAX(ae.progress, COALESCE(m.episodes, 1)) ELSE ae.progress END FROM anilist_entries ae WHERE ae.anilist_id = m.anilist_id), 0)
-                                  )
-                                END
-                         FROM media m WHERE m.anilist_id = ?1",
-                    )
-                    .map_err(err)?;
+                                {WATCHED_COUNT}
+                     FROM media m LEFT JOIN anilist_entries ae ON ae.anilist_id = m.anilist_id
+                       AND (ae.status != 'REPEATING' OR ?2)
+                     WHERE m.anilist_id = ?1"
+            );
+            let mut stmt = conn.prepare(&sql)
+                .map_err(err)?;
                 for (_, id) in members {
                     let entry = stmt
-                        .query_row([id], |r| {
+                        .query_row(params![id, connected], |r| {
                             Ok(FranchiseEntry {
                                 anilist_id: r.get(0)?,
                                 title_romaji: r.get(1)?,
@@ -1189,13 +1193,7 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
         Ok(d)
     })
     .await
-    .map_err(err)?;
-
-    let detail = res?;
-    if detail.episode_list.iter().any(|e| !e.files.is_empty()) || !detail.extras.is_empty() {
-        crate::player::warm_standby_delayed(app, st.inner().clone(), 300);
-    }
-    Ok(detail)
+    .map_err(err)?
 }
 
 // Return whether this is a first completion for lifetime statistics.
@@ -1700,6 +1698,32 @@ fn collect_up_next(conn: &rusqlite::Connection, limit: usize) -> CmdResult<Vec<U
         }
     }
     Ok(out)
+}
+
+#[tokio::test]
+async fn disconnect_restores_history_on_cards_detail_and_franchise_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("kyomi.db")).unwrap();
+    db.execute_batch("INSERT INTO settings VALUES('anilist.token','test'),('anilist.user_id','7');
+        INSERT INTO libraries(id,name,created_at) VALUES(1,'test',0);
+        INSERT INTO media(anilist_id,format,season_year,fetched_at) VALUES(1,'TV',2021,0),(2,'TV',2022,0);
+        INSERT INTO media_relations(anilist_id,related_id,relation_type,format,media_type)
+            VALUES(1,2,'SEQUEL','TV','ANIME');
+        INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+            VALUES(1,'first',1,0,'{}',1,'1',0),(1,'second',1,0,'{}',2,'1',0);
+        INSERT INTO anilist_entries(anilist_id,status,progress,updated_at) VALUES(1,'REPEATING',1,30);
+        INSERT INTO watch_state(anilist_id,ep_key,watched_at) VALUES(1,'1',2),(1,'2',3);").unwrap();
+    let st = std::sync::Arc::new(AppState::new(db, dir.path().into(), crate::watcher::WatcherHandle::new().0));
+    for (count, status) in [(1, Some("REPEATING")), (2, None)] {
+        let cards = library_cards(st.clone(), None).await.unwrap();
+        let card = cards.iter().find(|c| c.anilist_id == 1).unwrap();
+        assert_eq!(card.watched_count, count);
+        assert_eq!(card.anilist_status.as_deref(), status);
+        let detail = load_detail(st.clone(), 1).await.unwrap();
+        assert_eq!(detail.anilist_status.as_deref(), status);
+        assert_eq!(detail.franchise.iter().find(|s| s.anilist_id == 1).unwrap().watched_count, count);
+        crate::anilist_sync::disconnect(&st.db()).unwrap();
+    }
 }
 
 #[test]
