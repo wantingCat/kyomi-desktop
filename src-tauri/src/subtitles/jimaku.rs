@@ -1,6 +1,7 @@
 use super::*;
 
 struct PendingUpsert {
+    originals: Option<tempfile::TempDir>,
     staged: Option<tempfile::TempPath>,
     video: Option<PathBuf>,
     ep_key: String,
@@ -14,6 +15,40 @@ struct PendingUpsert {
 fn stage_for(dest: &Path) -> Result<tempfile::TempPath> {
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     Ok(tempfile::NamedTempFile::new_in(dir)?.into_temp_path())
+}
+
+// Back up even empty files. The normal subtitle writer rightly rejects
+// empty downloads, but rollback must restore the exact previous contents.
+#[derive(Default)]
+struct InstalledFiles(Vec<(PathBuf, Option<tempfile::TempPath>)>);
+
+impl InstalledFiles {
+    fn install(&mut self, staged: tempfile::TempPath, dest: &Path) -> Result<()> {
+        let previous = if dest.try_exists()? {
+            let backup = stage_for(dest)?;
+            std::fs::copy(dest, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        staged.persist(dest).context("Installing downloaded subtitle")?;
+        self.0.push((dest.to_owned(), previous));
+        Ok(())
+    }
+
+    fn restore(self, original_error: anyhow::Error) -> anyhow::Error {
+        let mut errors = vec![original_error.to_string()];
+        for (dest, previous) in self.0.into_iter().rev() {
+            let result = match previous {
+                Some(backup) => backup.persist(&dest).map_err(|e| e.error),
+                None => std::fs::remove_file(&dest),
+            };
+            if let Err(error) = result {
+                errors.push(format!("Could not restore {}: {error}", dest.display()));
+            }
+        }
+        anyhow::anyhow!("{}", errors.join("; "))
+    }
 }
 
 // Keep each episode independent. A failed replacement must leave the old link intact.
@@ -32,25 +67,30 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
                 params![id, u.ep_key, u.path],
             )?;
             upsert_linked_subtitle(&tx, id, &u.ep_key, &u.path, &u.lang, u.cc, "jimaku", u.was_retimed, u.offset_ms)?;
-            if let Some(staged) = u.staged {
-                // Publish only after all SQL writes have succeeded. Keep the
-                // previous bytes until SQLite has made the new link durable.
-                let dest = Path::new(&u.path);
-                let previous = if dest.try_exists()? { Some(std::fs::read(dest)?) } else { None };
-                staged.persist(dest).context("Installing downloaded subtitle")?;
-                if let Err(error) = tx.commit() {
-                    if let Some(bytes) = previous {
-                        write_subtitle(dest, &bytes)?;
-                    } else {
-                        std::fs::remove_file(dest)?;
+            let dest = Path::new(&u.path);
+            let mut installed = InstalledFiles::default();
+            let publish = (|| -> Result<()> {
+                if let Some(dir) = u.originals {
+                    let parent = dir.path().parent().context("Missing originals directory")?;
+                    for file in std::fs::read_dir(dir.path())? {
+                        let file = file?;
+                        let target = parent.join(file.file_name());
+                        let staged = stage_for(&target)?;
+                        std::fs::rename(file.path(), &staged)?;
+                        installed.install(staged, &target)?;
                     }
-                    return Err(error.into());
                 }
-                if let Some(video) = &u.video {
-                    remove_stale_ja_sidecars_on_disk(video, dest);
+                if let Some(staged) = u.staged {
+                    installed.install(staged, dest)?;
                 }
-            } else {
                 tx.commit()?;
+                Ok(())
+            })();
+            if let Err(error) = publish {
+                return Err(installed.restore(error));
+            }
+            if let Some(video) = &u.video {
+                remove_stale_ja_sidecars_on_disk(video, dest);
             }
             Ok(())
         })();
@@ -124,6 +164,7 @@ fn pack_links_are_independent_and_never_substitute_another_episode() {
     let db = Connection::open_in_memory().unwrap();
     crate::db::migrate_for_tests(&db).unwrap();
     let item = |key: &str, path: &str| PendingUpsert {
+        originals: None,
         staged: None, video: None,
         ep_key: key.into(), path: path.into(), lang: "ja".into(), cc: false,
         was_retimed: false, offset_ms: None,
@@ -154,6 +195,7 @@ fn failed_pack_link_preserves_existing_files() {
     let staged = stage_for(&path).unwrap();
     write_subtitle(&staged, b"new").unwrap();
     let item = PendingUpsert {
+        originals: None,
         staged: Some(staged), video: Some(video), ep_key: "1".into(),
         path: path.to_string_lossy().into_owned(), lang: "ja".into(),
         cc: false, was_retimed: false, offset_ms: None,
@@ -169,16 +211,23 @@ fn failed_pack_link_preserves_existing_files() {
         CREATE TABLE children(parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER fail_commit AFTER INSERT ON linked_subtitles
         BEGIN INSERT INTO children VALUES (1); END;").unwrap();
+    std::fs::write(&path, []).unwrap();
+    let backup = dir.path().join("ep1.orig.srt");
+    std::fs::write(&backup, b"prior original").unwrap();
+    let originals = tempfile::tempdir_in(dir.path()).unwrap();
+    std::fs::write(originals.path().join("ep1.orig.srt"), b"replacement").unwrap();
     let staged = stage_for(&path).unwrap();
     write_subtitle(&staged, b"replacement").unwrap();
     let item = PendingUpsert {
+        originals: Some(originals),
         staged: Some(staged), video: Some(dir.path().join("show.mkv")), ep_key: "1".into(),
         path: path.to_string_lossy().into_owned(), lang: "ja".into(),
         cc: false, was_retimed: false, offset_ms: None,
     };
     let error = link_downloads(&db, 1, "1", vec![item], vec![]).unwrap_err();
     assert!(error.to_string().contains("FOREIGN KEY"));
-    assert_eq!(std::fs::read(path).unwrap(), b"old");
+    assert!(std::fs::read(path).unwrap().is_empty());
+    assert_eq!(std::fs::read(backup).unwrap(), b"prior original");
     assert_eq!(std::fs::read(other).unwrap(), b"other");
 }
 
@@ -530,7 +579,8 @@ pub async fn jimaku_download_and_process_opts(
                     .collect();
 
                 // Always keep an untouched lossless original in `<AppData>/sub_originals/<anilist_id>/`
-                let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                let originals = tempfile::tempdir_in(&orig_dir)?;
+                let orig_backup = originals.path().join(format!("ep{safe_ep}.orig.{ext}"));
                 write_subtitle(&orig_backup, &bytes)?;
 
                 // Optionally strip Chinese lines from bilingual `ZH+JA` subs into a clean working file
@@ -539,7 +589,7 @@ pub async fn jimaku_download_and_process_opts(
                         let (cleaned, n_strip) = strip_bilingual_chinese_lines(raw_txt, &ext);
                         if n_strip > 0 {
                             stripped_total += n_strip;
-                            let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                            let clean_path = originals.path().join(format!("ep{safe_ep}.ja_clean.{ext}"));
                             write_subtitle(&clean_path, cleaned.as_bytes())?;
                             clean_path
                         } else {
@@ -569,6 +619,7 @@ pub async fn jimaku_download_and_process_opts(
                 if auto_retime {
                     if let Some(ref vpath) = local_video_path {
                         if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &staged) {
+                            rt.subtitle_path = orig_dir.join(working_src.file_name().unwrap()).to_string_lossy().into_owned();
                             rt.output_path = dest_path.to_string_lossy().into_owned();
                             was_retimed = true;
                             offset_ms = Some(rt.offset_ms);
@@ -582,6 +633,7 @@ pub async fn jimaku_download_and_process_opts(
 
                 let p_str = dest_path.to_string_lossy().to_string();
                 upserts.push(PendingUpsert {
+                    originals: Some(originals),
                     staged: Some(staged),
                     video: local_video_path,
                     ep_key: ep_key_owned,
@@ -678,7 +730,8 @@ pub async fn jimaku_download_and_process_opts(
                                 .chars()
                                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                                 .collect();
-                            let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                            let originals = tempfile::tempdir_in(&orig_dir)?;
+                            let orig_backup = originals.path().join(format!("ep{safe_ep}.orig.{ext}"));
                             write_subtitle(&orig_backup, &std::fs::read(&src_pb)?)?;
 
                             let working_src = if strip_bilingual {
@@ -686,7 +739,7 @@ pub async fn jimaku_download_and_process_opts(
                                     let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
                                     if n_strip > 0 {
                                         st_cnt += n_strip;
-                                        let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                                        let clean_path = originals.path().join(format!("ep{safe_ep}.ja_clean.{ext}"));
                                         write_subtitle(&clean_path, cleaned.as_bytes())?;
                                         clean_path
                                     } else {
@@ -712,6 +765,7 @@ pub async fn jimaku_download_and_process_opts(
 
                             if auto_retime && vpath.is_file() {
                                 if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &staged) {
+                                    rt.subtitle_path = orig_dir.join(working_src.file_name().unwrap()).to_string_lossy().into_owned();
                                     rt.output_path = sidecar_dest.to_string_lossy().into_owned();
                                     was_retimed = true;
                                     offset_ms = Some(rt.offset_ms);
@@ -725,6 +779,7 @@ pub async fn jimaku_download_and_process_opts(
                             }
                             let p_str = sidecar_dest.to_string_lossy().to_string();
                             ups.push(PendingUpsert {
+                                originals: Some(originals),
                                 staged: Some(staged),
                                 video: vpath.is_file().then(|| vpath.to_path_buf()),
                                 ep_key: m.ep_key,
@@ -758,7 +813,8 @@ pub async fn jimaku_download_and_process_opts(
                         .chars()
                         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                         .collect();
-                    let orig_backup = orig_dir.join(format!("ep{safe_ep}.orig.{ext}"));
+                    let originals = tempfile::tempdir_in(&orig_dir)?;
+                    let orig_backup = originals.path().join(format!("ep{safe_ep}.orig.{ext}"));
                     write_subtitle(&orig_backup, &std::fs::read(first)?)?;
 
                     let working_src = if strip_bilingual {
@@ -766,7 +822,7 @@ pub async fn jimaku_download_and_process_opts(
                             let (cleaned, n_strip) = strip_bilingual_chinese_lines(&raw_txt, &ext);
                             if n_strip > 0 {
                                 st_cnt += n_strip;
-                                let clean_path = orig_dir.join(format!("ep{safe_ep}.ja_clean.{ext}"));
+                                let clean_path = originals.path().join(format!("ep{safe_ep}.ja_clean.{ext}"));
                                 write_subtitle(&clean_path, cleaned.as_bytes())?;
                                 clean_path
                             } else {
@@ -789,6 +845,7 @@ pub async fn jimaku_download_and_process_opts(
                         let temp = stage_for(&sidecar_dest)?;
                         if auto_retime {
                             if let Ok(mut rt) = retime_subtitle_file(&working_src, vpath, &temp) {
+                                rt.subtitle_path = orig_dir.join(working_src.file_name().unwrap()).to_string_lossy().into_owned();
                                 rt.output_path = sidecar_dest.to_string_lossy().into_owned();
                                 was_retimed = true;
                                 offset_ms = Some(rt.offset_ms);
@@ -807,6 +864,7 @@ pub async fn jimaku_download_and_process_opts(
 
                     let p_str = final_path.to_string_lossy().to_string();
                     ups.push(PendingUpsert {
+                        originals: Some(originals),
                         staged: Some(staged),
                         video: video_path,
                         ep_key: ep_key_owned,

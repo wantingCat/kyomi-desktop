@@ -178,10 +178,10 @@ pub async fn jimaku_download(
         auto_retime,
         strip_bilingual.unwrap_or(true),
     )
-    .await
-    .map_err(err)?;
+    .await;
+    // Pack entries commit independently, even if a later entry fails.
     let _ = app.emit("library-changed", ());
-    Ok(res)
+    res.map_err(err)
 }
 
 #[tauri::command]
