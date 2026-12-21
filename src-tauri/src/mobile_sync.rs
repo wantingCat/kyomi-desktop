@@ -628,6 +628,30 @@ fn build_series_metadata_payload(conn: &Connection, anilist_id: i64, clean_serie
     })
 }
 
+// Keep the transfer protocol independent of the desktop window lifecycle.
+pub trait TransferEvents: Clone + Send + Sync + 'static {
+    fn progress(&self, event: MobileTransferProgress);
+    fn library_changed(&self);
+    fn watched(&self, state: &Arc<AppState>, id: i64, episode: i64);
+}
+
+impl TransferEvents for AppHandle {
+    fn progress(&self, event: MobileTransferProgress) {
+        let _ = self.emit("mobile-transfer-progress", event);
+    }
+
+    fn library_changed(&self) {
+        let _ = self.emit("library-changed", ());
+    }
+
+    fn watched(&self, state: &Arc<AppState>, id: i64, episode: i64) {
+        crate::anilist_sync::on_episode_watched(self, state, id, Some(episode));
+    }
+}
+
+#[cfg(test)]
+mod integration;
+
 struct UploadReceipt {
     bytes: u64,
     unchanged: bool,
@@ -652,7 +676,7 @@ fn only_a_confirmed_identical_upload_is_counted_as_skipped() {
 }
 
 async fn stream_file_to_endpoint(
-    app: &AppHandle,
+    app: &impl TransferEvents,
     endpoint_url: &str,
     file_path: &Path,
     display_file_name: &str,
@@ -681,28 +705,25 @@ async fn stream_file_to_endpoint(
             batch.batch_total_bytes,
             batch.batch_started.elapsed().as_secs_f64(),
         );
-        let _ = app.emit(
-            "mobile-transfer-progress",
-            MobileTransferProgress {
-                file_name: display_file_name.to_string(),
-                series_name: series_name.to_string(),
-                file_index,
-                total_files,
-                bytes_sent: 0,
-                total_bytes,
-                pct: 0.0,
-                batch_bytes_sent: batch.batch_bytes_before,
-                batch_total_bytes: batch.batch_total_bytes,
-                batch_pct: batch_pct.min(99.9),
-                mbps,
-                eta_secs,
-                ep_key: batch.ep_key.clone(),
-                device_name: batch.device_name.clone(),
-                kind: batch.kind.clone(),
-                stage: "uploading".into(),
-                message: None,
-            },
-        );
+        app.progress(MobileTransferProgress {
+            file_name: display_file_name.to_string(),
+            series_name: series_name.to_string(),
+            file_index,
+            total_files,
+            bytes_sent: 0,
+            total_bytes,
+            pct: 0.0,
+            batch_bytes_sent: batch.batch_bytes_before,
+            batch_total_bytes: batch.batch_total_bytes,
+            batch_pct: batch_pct.min(99.9),
+            mbps,
+            eta_secs,
+            ep_key: batch.ep_key.clone(),
+            device_name: batch.device_name.clone(),
+            kind: batch.kind.clone(),
+            stage: "uploading".into(),
+            message: None,
+        });
     }
 
     let started = Instant::now();
@@ -739,28 +760,25 @@ async fn stream_file_to_endpoint(
                 } else {
                     100.0
                 };
-                let _ = app_prog.emit(
-                    "mobile-transfer-progress",
-                    MobileTransferProgress {
-                        file_name: fname_prog.clone(),
-                        series_name: sname_prog.clone(),
-                        file_index,
-                        total_files,
-                        bytes_sent: sent,
-                        total_bytes,
-                        pct,
-                        batch_bytes_sent: batch_sent,
-                        batch_total_bytes: batch_prog.batch_total_bytes,
-                        batch_pct: batch_pct.min(99.9),
-                        mbps,
-                        eta_secs,
-                        ep_key: batch_prog.ep_key.clone(),
-                        device_name: batch_prog.device_name.clone(),
-                        kind: batch_prog.kind.clone(),
-                        stage: "uploading".into(),
-                        message: None,
-                    },
-                );
+                app_prog.progress(MobileTransferProgress {
+                    file_name: fname_prog.clone(),
+                    series_name: sname_prog.clone(),
+                    file_index,
+                    total_files,
+                    bytes_sent: sent,
+                    total_bytes,
+                    pct,
+                    batch_bytes_sent: batch_sent,
+                    batch_total_bytes: batch_prog.batch_total_bytes,
+                    batch_pct: batch_pct.min(99.9),
+                    mbps,
+                    eta_secs,
+                    ep_key: batch_prog.ep_key.clone(),
+                    device_name: batch_prog.device_name.clone(),
+                    kind: batch_prog.kind.clone(),
+                    stage: "uploading".into(),
+                    message: None,
+                });
             }
         }
         chunk_res
@@ -799,28 +817,25 @@ async fn stream_file_to_endpoint(
         batch.batch_total_bytes,
         batch.batch_started.elapsed().as_secs_f64(),
     );
-    let _ = app.emit(
-        "mobile-transfer-progress",
-        MobileTransferProgress {
-            file_name: display_file_name.to_string(),
-            series_name: series_name.to_string(),
-            file_index,
-            total_files,
-            bytes_sent: total_bytes,
-            total_bytes,
-            pct: 100.0,
-            batch_bytes_sent: batch_sent_after,
-            batch_total_bytes: batch.batch_total_bytes,
-            batch_pct,
-            mbps,
-            eta_secs,
-            ep_key: batch.ep_key.clone(),
-            device_name: batch.device_name.clone(),
-            kind: batch.kind.clone(),
-            stage: if receipt.unchanged { "skipped" } else { "completed" }.into(),
-            message: Some(if receipt.unchanged { "Already on device" } else { "Transferred" }.into()),
-        },
-    );
+    app.progress(MobileTransferProgress {
+        file_name: display_file_name.to_string(),
+        series_name: series_name.to_string(),
+        file_index,
+        total_files,
+        bytes_sent: total_bytes,
+        total_bytes,
+        pct: 100.0,
+        batch_bytes_sent: batch_sent_after,
+        batch_total_bytes: batch.batch_total_bytes,
+        batch_pct,
+        mbps,
+        eta_secs,
+        ep_key: batch.ep_key.clone(),
+        device_name: batch.device_name.clone(),
+        kind: batch.kind.clone(),
+        stage: if receipt.unchanged { "skipped" } else { "completed" }.into(),
+        message: Some(if receipt.unchanged { "Already on device" } else { "Transferred" }.into()),
+    });
 
     Ok(receipt)
 }
@@ -828,7 +843,7 @@ async fn stream_file_to_endpoint(
 /// Stream selected episodes + paired `.ja.srt`/`.ja.ass` sidecar subtitles directly to Kyomi Mobile (iOS & Android)!
 /// Automatically skips identical multi-hundred-MB video files already present on Protocol v2 devices while pushing updated `.ja` subtitles.
 pub async fn transfer_episodes(
-    app: &AppHandle,
+    app: &impl TransferEvents,
     st: &Arc<AppState>,
     base_url: &str,
     anilist_id: Option<i64>,
@@ -844,28 +859,25 @@ pub async fn transfer_episodes(
     let aid = anilist_id.unwrap_or(0);
 
     // Emit immediate "preparing" event so the UI renders a progress bar on click with 0ms delay.
-    let _ = app.emit(
-        "mobile-transfer-progress",
-        MobileTransferProgress {
-            file_name: "Connecting to device…".into(),
-            series_name: clean_series.clone(),
-            file_index: 0,
-            total_files: items.len(),
-            bytes_sent: 0,
-            total_bytes: 0,
-            pct: 0.0,
-            batch_bytes_sent: 0,
-            batch_total_bytes: 0,
-            batch_pct: 0.0,
-            mbps: 0.0,
-            eta_secs: None,
-            ep_key: None,
-            device_name: None,
-            kind: "episodes".into(),
-            stage: "preparing".into(),
-            message: Some("Checking device & preparing episodes…".into()),
-        },
-    );
+    app.progress(MobileTransferProgress {
+        file_name: "Connecting to device…".into(),
+        series_name: clean_series.clone(),
+        file_index: 0,
+        total_files: items.len(),
+        bytes_sent: 0,
+        total_bytes: 0,
+        pct: 0.0,
+        batch_bytes_sent: 0,
+        batch_total_bytes: 0,
+        batch_pct: 0.0,
+        mbps: 0.0,
+        eta_secs: None,
+        ep_key: None,
+        device_name: None,
+        kind: "episodes".into(),
+        stage: "preparing".into(),
+        message: Some("Checking device & preparing episodes…".into()),
+    });
 
     let pre_status = probe_kyomi_mobile(&norm_base).await;
     let device_name = pre_status
@@ -894,7 +906,6 @@ pub async fn transfer_episodes(
 
     // Map remote files already present in `clean_series` on Mobile for smart byte-size deduplication
     let mut remote_videos: HashMap<String, Option<u64>> = HashMap::new();
-    let mut remote_subs = HashSet::new();
     if let Some(ref mst) = pre_status {
         if let Some(rem_series) = mst
             .series
@@ -903,9 +914,6 @@ pub async fn transfer_episodes(
         {
             for rep in &rem_series.episodes {
                 remote_videos.insert(rep.video_name.to_ascii_lowercase(), rep.video_size_bytes);
-                if let Some(ref sname) = rep.subtitle_name {
-                    remote_subs.insert(sname.to_ascii_lowercase());
-                }
             }
         }
     }
@@ -935,28 +943,25 @@ pub async fn transfer_episodes(
 
         if skip_vid {
             skipped_files += 1;
-            let _ = app.emit(
-                "mobile-transfer-progress",
-                MobileTransferProgress {
-                    file_name: vname,
-                    series_name: clean_series.clone(),
-                    file_index: 0,
-                    total_files: items.len(),
-                    bytes_sent: 0,
-                    total_bytes: local_vsize.unwrap_or(0),
-                    pct: 100.0,
-                    batch_bytes_sent: 0,
-                    batch_total_bytes: 0,
-                    batch_pct: 0.0,
-                    mbps: 0.0,
-                    eta_secs: None,
-                    ep_key: Some(ep.ep_key.clone()),
-                    device_name: device_name.clone(),
-                    kind: "episodes".into(),
-                    stage: "skipped".into(),
-                    message: Some("Already on device ✓".into()),
-                },
-            );
+            app.progress(MobileTransferProgress {
+                file_name: vname,
+                series_name: clean_series.clone(),
+                file_index: 0,
+                total_files: items.len(),
+                bytes_sent: 0,
+                total_bytes: local_vsize.unwrap_or(0),
+                pct: 100.0,
+                batch_bytes_sent: 0,
+                batch_total_bytes: 0,
+                batch_pct: 0.0,
+                mbps: 0.0,
+                eta_secs: None,
+                ep_key: Some(ep.ep_key.clone()),
+                device_name: device_name.clone(),
+                kind: "episodes".into(),
+                stage: "skipped".into(),
+                message: Some("Already on device ✓".into()),
+            });
         } else {
             upload_queue.push((vpath.clone(), vname, ep.ep_key.clone(), local_vsize.unwrap_or(0)));
         }
@@ -1001,7 +1006,9 @@ pub async fn transfer_episodes(
         let enc_name =
             percent_encoding::utf8_percent_encode(&target_name, percent_encoding::NON_ALPHANUMERIC);
         let mut endpoint = format!("{norm_base}/api/upload?series={enc_series}&filename={enc_name}");
-        if skip_existing && remote_subs.contains(&target_name.to_ascii_lowercase()) {
+        // Status only lists the active subtitle, which can be a retime.
+        // Let the receiver compare the original, even if it is not active.
+        if skip_existing && crate::subtitles::is_subtitle_file(Path::new(&target_name)) {
             endpoint.push_str("&skipIdentical=true");
         }
         let batch_ctx = BatchTransferCtx {
@@ -1035,32 +1042,29 @@ pub async fn transfer_episodes(
             }
             Err(e) => {
                 let is_cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
-                let _ = app.emit(
-                    "mobile-transfer-progress",
-                    MobileTransferProgress {
-                        file_name: target_name,
-                        series_name: clean_series.clone(),
-                        file_index: idx + 1,
-                        total_files,
-                        bytes_sent: 0,
-                        total_bytes: 0,
-                        pct: 0.0,
-                        batch_bytes_sent: batch_bytes_done,
-                        batch_total_bytes,
-                        batch_pct: if batch_total_bytes > 0 {
-                            (batch_bytes_done as f64 / batch_total_bytes as f64) * 100.0
-                        } else {
-                            0.0
-                        },
-                        mbps: 0.0,
-                        eta_secs: None,
-                        ep_key: Some(ep_key),
-                        device_name: device_name.clone(),
-                        kind: "episodes".into(),
-                        stage: if is_cancelled { "cancelled" } else { "error" }.into(),
-                        message: Some(e.to_string()),
+                app.progress(MobileTransferProgress {
+                    file_name: target_name,
+                    series_name: clean_series.clone(),
+                    file_index: idx + 1,
+                    total_files,
+                    bytes_sent: 0,
+                    total_bytes: 0,
+                    pct: 0.0,
+                    batch_bytes_sent: batch_bytes_done,
+                    batch_total_bytes,
+                    batch_pct: if batch_total_bytes > 0 {
+                        (batch_bytes_done as f64 / batch_total_bytes as f64) * 100.0
+                    } else {
+                        0.0
                     },
-                );
+                    mbps: 0.0,
+                    eta_secs: None,
+                    ep_key: Some(ep_key),
+                    device_name: device_name.clone(),
+                    kind: "episodes".into(),
+                    stage: if is_cancelled { "cancelled" } else { "error" }.into(),
+                    message: Some(e.to_string()),
+                });
                 return Err(e);
             }
         }
@@ -1068,41 +1072,9 @@ pub async fn transfer_episodes(
 
     // Best-effort Protocol v2 watch-progress & saved-words sync right after transfer
     let (sync_report, sync_error) = if pre_status.as_ref().map_or(true, |s| s.protocol_version >= 2) {
-        let _ = app.emit(
-            "mobile-transfer-progress",
-            MobileTransferProgress {
-                file_name: "Syncing watch progress & vocabulary…".into(),
-                series_name: clean_series.clone(),
-                file_index: total_files,
-                total_files,
-                bytes_sent: batch_bytes_done,
-                total_bytes: batch_total_bytes,
-                pct: 100.0,
-                batch_bytes_sent: batch_bytes_done,
-                batch_total_bytes,
-                batch_pct: 100.0,
-                mbps: 0.0,
-                eta_secs: Some(0),
-                ep_key: None,
-                device_name: device_name.clone(),
-                kind: "episodes".into(),
-                stage: "syncing".into(),
-                message: Some("Syncing watch progress & saved words…".into()),
-            },
-        );
-        match sync_mobile_state(app, st, &norm_base).await {
-            Ok(report) => (Some(report), None),
-            Err(error) => (None, Some(error.to_string())),
-        }
-    } else {
-        (None, None)
-    };
-
-    let _ = app.emit(
-        "mobile-transfer-progress",
-        MobileTransferProgress {
-            file_name: String::new(),
-            series_name: clean_series,
+        app.progress(MobileTransferProgress {
+            file_name: "Syncing watch progress & vocabulary…".into(),
+            series_name: clean_series.clone(),
             file_index: total_files,
             total_files,
             bytes_sent: batch_bytes_done,
@@ -1114,12 +1086,38 @@ pub async fn transfer_episodes(
             mbps: 0.0,
             eta_secs: Some(0),
             ep_key: None,
-            device_name,
+            device_name: device_name.clone(),
             kind: "episodes".into(),
-            stage: "done".into(),
-            message: Some(format!("Transferred {uploaded_files} file(s)")),
-        },
-    );
+            stage: "syncing".into(),
+            message: Some("Syncing watch progress & saved words…".into()),
+        });
+        match sync_mobile_state(app, st, &norm_base).await {
+            Ok(report) => (Some(report), None),
+            Err(error) => (None, Some(error.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    app.progress(MobileTransferProgress {
+        file_name: String::new(),
+        series_name: clean_series,
+        file_index: total_files,
+        total_files,
+        bytes_sent: batch_bytes_done,
+        total_bytes: batch_total_bytes,
+        pct: 100.0,
+        batch_bytes_sent: batch_bytes_done,
+        batch_total_bytes,
+        batch_pct: 100.0,
+        mbps: 0.0,
+        eta_secs: Some(0),
+        ep_key: None,
+        device_name,
+        kind: "episodes".into(),
+        stage: "done".into(),
+        message: Some(format!("Transferred {uploaded_files} file(s)")),
+    });
 
     Ok(MobileTransferReport {
         uploaded_files,
@@ -1171,7 +1169,7 @@ fn a_rejected_dictionary_does_not_block_the_next_archive() {
 
 /// 1-click "Send Yomitan Dictionaries to Mobile" (`POST /api/upload-dictionary?filename=<dict.zip>`).
 pub async fn transfer_dictionaries(
-    app: &AppHandle,
+    app: &impl TransferEvents,
     st: &AppState,
     base_url: &str,
 ) -> Result<usize> {
@@ -1194,28 +1192,25 @@ pub async fn transfer_dictionaries(
         .as_ref()
         .and_then(|s| s.device_name.clone().or_else(|| s.platform.clone()));
 
-    let _ = app.emit(
-        "mobile-transfer-progress",
-        MobileTransferProgress {
-            file_name: "Preparing dictionaries…".into(),
-            series_name: "Yomitan Dictionaries".into(),
-            file_index: 0,
-            total_files: total,
-            bytes_sent: 0,
-            total_bytes: 0,
-            pct: 0.0,
-            batch_bytes_sent: 0,
-            batch_total_bytes,
-            batch_pct: 0.0,
-            mbps: 0.0,
-            eta_secs: None,
-            ep_key: None,
-            device_name: device_name.clone(),
-            kind: "dictionaries".into(),
-            stage: "preparing".into(),
-            message: Some("Preparing Yomitan dictionaries…".into()),
-        },
-    );
+    app.progress(MobileTransferProgress {
+        file_name: "Preparing dictionaries…".into(),
+        series_name: "Yomitan Dictionaries".into(),
+        file_index: 0,
+        total_files: total,
+        bytes_sent: 0,
+        total_bytes: 0,
+        pct: 0.0,
+        batch_bytes_sent: 0,
+        batch_total_bytes,
+        batch_pct: 0.0,
+        mbps: 0.0,
+        eta_secs: None,
+        ep_key: None,
+        device_name: device_name.clone(),
+        kind: "dictionaries".into(),
+        stage: "preparing".into(),
+        message: Some("Preparing Yomitan dictionaries…".into()),
+    });
 
     let batch_started = Instant::now();
     let mut batch_bytes_done: u64 = 0;
@@ -1254,31 +1249,28 @@ pub async fn transfer_dictionaries(
 
     let outcome = batch.finish();
     remember_mobile_device(&st.db(), &norm_base);
-    let _ = app.emit(
-        "mobile-transfer-progress",
-        MobileTransferProgress {
-            file_name: String::new(),
-            series_name: "Yomitan Dictionaries".into(),
-            file_index: total,
-            total_files: total,
-            bytes_sent: batch_bytes_done,
-            total_bytes: batch_total_bytes,
-            pct: 100.0,
-            batch_bytes_sent: batch_bytes_done,
-            batch_total_bytes,
-            batch_pct: 100.0,
-            mbps: 0.0,
-            eta_secs: Some(0),
-            ep_key: None,
-            device_name,
-            kind: "dictionaries".into(),
-            stage: if outcome.is_ok() { "done" } else { "error" }.into(),
-            message: Some(match &outcome {
-                Ok(sent) => format!("Synced {sent} dictionary archive(s)"),
-                Err(error) => error.to_string(),
-            }),
-        },
-    );
+    app.progress(MobileTransferProgress {
+        file_name: String::new(),
+        series_name: "Yomitan Dictionaries".into(),
+        file_index: total,
+        total_files: total,
+        bytes_sent: batch_bytes_done,
+        total_bytes: batch_total_bytes,
+        pct: 100.0,
+        batch_bytes_sent: batch_bytes_done,
+        batch_total_bytes,
+        batch_pct: 100.0,
+        mbps: 0.0,
+        eta_secs: Some(0),
+        ep_key: None,
+        device_name,
+        kind: "dictionaries".into(),
+        stage: if outcome.is_ok() { "done" } else { "error" }.into(),
+        message: Some(match &outcome {
+            Ok(sent) => format!("Synced {sent} dictionary archive(s)"),
+            Err(error) => error.to_string(),
+        }),
+    });
     outcome
 }
 
@@ -1486,7 +1478,7 @@ fn sync_count(body: &Value, key: &str) -> Result<usize> {
 /// 3. Syncs bookmarked immersion vocabulary both ways (`/api/sync/words`)
 /// 4. Optionally hands over Desktop's AniList session token if Mobile isn't connected yet (`/api/sync/anilist-auth`)
 pub async fn sync_mobile_state(
-    app: &AppHandle,
+    app: &impl TransferEvents,
     st: &Arc<AppState>,
     base_url: &str,
 ) -> Result<MobileSyncStateReport> {
@@ -1532,9 +1524,9 @@ pub async fn sync_mobile_state(
                 report.pulled_progress = changes;
                 if changes > 0 {
                     crate::backup::mark_dirty();
-                    let _ = app.emit("library-changed", ());
+                    app.library_changed();
                     for (aid, max_ep) in newly_completed {
-                        crate::anilist_sync::on_episode_watched(app, st, aid, Some(max_ep));
+                        app.watched(st, aid, max_ep);
                     }
                 }
             }
