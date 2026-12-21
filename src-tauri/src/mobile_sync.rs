@@ -1,5 +1,5 @@
 //! 1-Click "Send to Kyomi Mobile" (`mobile_sync.rs` — iOS & Android):
-//! - Discovers Kyomi Mobile (`wifi_transfer_server.dart`) in <50ms via UDP broadcast (`:48888`),
+//! - Discovers Kyomi Mobile (`wifi_transfer_server.dart`) via Bonjour, UDP broadcast (`:48888`),
 //!   cached recent device URLs (`pref.mobile_last_url` / `pref.mobile_recent_devices`), and `/24` LAN fallback (`:8080`).
 //! - Streams `.mkv`/`.mp4` episodes in `O(1)` RAM (`reqwest::Body::wrap_stream` + `Content-Length`)
 //!   to `POST /api/upload?series=<Title>&filename=<VideoFile>`, reporting live MB/s & `%`.
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Semaphore;
+mod discovery;
 use tokio_util::io::ReaderStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,13 +457,14 @@ pub async fn discover_mobile_devices(
     }
 
     let my_ip = local_lan_ipv4();
+    let bonjour = tokio::task::spawn_blocking(discovery::bonjour_urls);
     let udp_urls = tokio::task::spawn_blocking(move || udp_discover_urls(my_ip))
         .await
         .unwrap_or_default();
     let recent_urls = read_recent_device_urls(&st.db_read());
 
     let mut priority_candidates = Vec::new();
-    for u in udp_urls.into_iter().chain(recent_urls.into_iter()) {
+    for u in udp_urls.into_iter().chain(recent_urls).chain(bonjour.await.unwrap_or_default()) {
         if let Some(norm) = normalize_mobile_url(&u) {
             if tried.insert(norm.clone()) {
                 priority_candidates.push(norm);
@@ -471,13 +472,9 @@ pub async fn discover_mobile_devices(
         }
     }
 
-    for cand in priority_candidates {
-        if let Some(found) = probe_kyomi_mobile(&cand).await {
-            if !found_devices.iter().any(|d| d.base_url == found.base_url) {
-                remember_mobile_device(&st.db(), &found.base_url);
-                found_devices.push(found);
-            }
-        }
+    for found in discovery::verified_devices(priority_candidates).await {
+        remember_mobile_device(&st.db(), &found.base_url);
+        found_devices.push(found);
     }
 
     if !found_devices.is_empty() {
@@ -488,33 +485,16 @@ pub async fn discover_mobile_devices(
     let Some(ip) = my_ip else {
         return Ok(found_devices);
     };
-    let octets = ip.octets();
-    let sem = Arc::new(Semaphore::new(48));
-    let mut handles = Vec::with_capacity(254 * MOBILE_HTTP_PORTS.len());
-
-    for host in 1u8..=254u8 {
-        if host == octets[3] {
-            continue;
-        }
-        for port in MOBILE_HTTP_PORTS {
-            let candidate_url = format!("http://{}.{}.{}.{}:{port}", octets[0], octets[1], octets[2], host);
-            if !tried.insert(candidate_url.clone()) {
-                continue;
+    // Try the default HTTP port first. Avoid scheduling two more full passes
+    // when a device has already answered on the common port.
+    for port in MOBILE_HTTP_PORTS {
+        let urls = discovery::fallback_urls(ip, port, &mut tried);
+        found_devices = discovery::verified_devices(urls).await;
+        if !found_devices.is_empty() {
+            for device in &found_devices {
+                remember_mobile_device(&st.db(), &device.base_url);
             }
-            let sem_clone = sem.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = sem_clone.acquire_owned().await.ok()?;
-                probe_kyomi_mobile(&candidate_url).await
-            }));
-        }
-    }
-
-    for h in handles {
-        if let Ok(Some(st_ok)) = h.await {
-            if !found_devices.iter().any(|d| d.base_url == st_ok.base_url) {
-                remember_mobile_device(&st.db(), &st_ok.base_url);
-                found_devices.push(st_ok);
-            }
+            break;
         }
     }
 
