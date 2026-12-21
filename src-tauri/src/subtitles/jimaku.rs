@@ -228,6 +228,7 @@ async fn single_zip_uses_the_selected_episode_through_extraction_preview_and_pub
         let mut local = vec![0u8; 30];
         local[..4].copy_from_slice(b"PK\x03\x04");
         local[4] = 20;
+        local[14..18].copy_from_slice(&0x6be34445u32.to_le_bytes()); // CRC32 of "new"
         local[18] = 3;
         local[22] = 3;
         local[26] = name.len() as u8;
