@@ -163,6 +163,13 @@
     }
   }
 
+  async function refreshDevice(baseUrl: string) {
+    const status = await api.mobileStatus(baseUrl).catch(() => null);
+    if (!status) return;
+    devices = devices.map(dev => dev.baseUrl === baseUrl ? status : dev);
+    if (mobile?.baseUrl === baseUrl) mobile = status;
+  }
+
   async function sendEpisodes() {
     if (!mobile?.baseUrl || selectedKeys.size === 0 || transferActive) return;
     localError = null;
@@ -183,9 +190,7 @@
       items,
       skipExisting,
     });
-    if (rep) {
-      mobile = (await api.mobileStatus(baseUrl).catch(() => null)) ?? mobile;
-    }
+    if (rep) await refreshDevice(baseUrl);
   }
 
   async function sendDictionaries() {
@@ -194,11 +199,7 @@
     localNote = null;
     const baseUrl = mobile.baseUrl;
     await app.startMobileDictTransfer(baseUrl, formatDeviceLabel(mobile));
-    const status = await api.mobileStatus(baseUrl).catch(() => null);
-    if (status) {
-      devices = devices.map(dev => dev.baseUrl === baseUrl ? status : dev);
-      if (mobile?.baseUrl === baseUrl) mobile = status;
-    }
+    await refreshDevice(baseUrl);
   }
 
   async function syncProgressAndWords() {
@@ -211,8 +212,7 @@
       const feedback = syncFeedback(await api.mobileSyncState(base));
       localNote = feedback.message;
       app.toast(feedback.message, feedback.level, feedback.duration);
-      const status = await api.mobileStatus(base).catch(() => null);
-      if (status && mobile?.baseUrl === base) mobile = status;
+      await refreshDevice(base);
     } catch (e) {
       localError = String(e);
     } finally {

@@ -99,3 +99,40 @@ it("offers verified phones before discovery ends and preserves the choice", asyn
     await unmount(view);
   }
 });
+
+it("a late status after an episode transfer cannot switch the selected device", async () => {
+  const tablet = { ...phone, baseUrl: "http://127.0.0.1:8088", deviceName: "Tablet" };
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const status = vi.fn(async () => { await pending; return phone; });
+  mockIPC(async cmd => {
+    switch (cmd) {
+      case "mobile_discover_all": return [phone, tablet];
+      case "mobile_transfer_episodes": return { uploadedFiles: 1, skippedFiles: 0 };
+      case "mobile_status": return status();
+      default: return {};
+    }
+  }, { shouldMockEvents: true });
+  vi.spyOn(app, "toast").mockImplementation(() => {});
+  const target = document.body.appendChild(document.createElement("div"));
+  const view = mount(Picker, {
+    target, props: {
+      detail: { anilistId: 10, episodeList: [{
+        epKey: "1", number: 1, files: [{ fileName: "show.mkv", size: 10, path: "show.mkv" }], subtitles: [],
+      }] } as unknown as MediaDetail,
+      title: "Show", onclose: () => {},
+    },
+  });
+  try {
+    await vi.waitFor(() => expect(button("Tablet")).toBeDefined());
+    button("Send 1 Episode")!.click();
+    await vi.waitFor(() => expect(status).toHaveBeenCalled());
+    button("Tablet")!.click();
+    finish();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(target.querySelector(".dev-pill.active")?.textContent).toContain("Tablet");
+  } finally {
+    finish();
+    await unmount(view);
+  }
+});
