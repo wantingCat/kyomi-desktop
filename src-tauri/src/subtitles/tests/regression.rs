@@ -246,3 +246,13 @@ fn dotted_release_tags_are_not_recaps() {
         assert_eq!(extract_sub_episode(stem).1, None);
     }
 }
+
+#[test]
+fn dotted_years_and_codecs_are_distinct_from_recap_fractions() {
+    for tag in ["2024.1080p", "1080", "264", "10bit"] {
+        assert_eq!(extract_sub_episode(&format!("Show.S01E01.{tag}.ja")), (Some(1), Some(1)));
+    }
+    for tag in ["5(1080p)", "25.ja", "5v2[BD]"] {
+        assert_eq!(extract_sub_episode(&format!("Show.S01E12.{tag}")), (None, None));
+    }
+}

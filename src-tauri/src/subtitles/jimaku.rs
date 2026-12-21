@@ -70,20 +70,53 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
     Ok(selected)
 }
 
-// Only a genuinely unnumbered single subtitle may be assigned by selection.
-// Episode parsing also returns None for specials and fractional episodes.
-fn unnumbered_single(paths: &[PathBuf]) -> bool {
-    matches!(paths, [path] if path.file_stem().and_then(|s| s.to_str())
-        .is_some_and(|stem| !stem.chars().any(|c| c.is_ascii_digit())))
+// A single archive may be selected for an episode with no local video.
+// Remove a known series title before looking for conflicting episode markers.
+fn single_matches(stem: &str, key: &str, season: Option<i64>, titles: &[String]) -> bool {
+    let lower = stem.to_lowercase();
+    let stem = titles.iter().filter_map(|title| {
+        let stripped = lower.strip_prefix(&title.to_lowercase())?;
+        (!stripped.starts_with(char::is_alphanumeric)).then_some(stripped)
+    }).min_by_key(|s| s.len()).unwrap_or(&lower);
+    static SPECIAL: OnceLock<Regex> = OnceLock::new();
+    let special = SPECIAL.get_or_init(|| Regex::new(
+        r"(?i)(?:^|[\s._\-\[(])(?:ova|oad|sp|special|s)[\s._-]*0*(\d{1,3})(?:v\d+)?(?:$|[\s._\-\[\]()])"
+    ).unwrap());
+    static RECAP: OnceLock<Regex> = OnceLock::new();
+    let recap = RECAP.get_or_init(|| Regex::new(
+        r"(?i)(?:^|[\s._\-\[(]|e)0*(\d{1,3}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])"
+    ).unwrap());
+    if let Some(c) = recap.captures(stem) {
+        return key == &c[1];
+    }
+    let (parsed_season, episode) = extract_sub_episode(stem);
+    if parsed_season == Some(0) {
+        return episode.is_some_and(|n| key == format!("S{n}"));
+    }
+    if parsed_season.is_none() {
+        if let Some(c) = special.captures(stem) {
+            return key == format!("S{}", &c[1]);
+        }
+    }
+    if let Some(ep) = episode {
+        return key.parse::<i64>() == Ok(ep)
+            && !matches!((season, parsed_season), (Some(a), Some(b)) if a != b);
+    }
+    true
 }
 
 #[test]
-fn unmatched_numbered_archive_cannot_replace_the_selected_episode() {
-    for name in ["Show S01E05.srt", "Show OVA 01.ass", "Show 3.5.srt"] {
-        assert!(!unnumbered_single(&[PathBuf::from(name)]));
+fn single_archive_respects_episode_identity_and_title_numbers() {
+    for stem in ["Show S01E05", "Show OVA 01", "Show 3.5", "Show - 05", "Show S02E01"] {
+        assert!(!single_matches(stem, "1", Some(1), &[]), "{stem}");
     }
-    assert!(unnumbered_single(&[PathBuf::from("Japanese.srt")]));
-    assert!(!unnumbered_single(&["a.srt".into(), "b.srt".into()]));
+    for stem in ["Look Back (2024) [1080p].ja", "Kimi no Na wa [2016]",
+        "Mob Psycho 100", "Steins;Gate 0", "Japanese [6FA123AB]", "Show - 01"] {
+        assert!(single_matches(stem, "1", None, &[]), "{stem}");
+    }
+    assert!(single_matches("86.ja", "1", None, &["86".into()]));
+    assert!(single_matches("Show S1", "S1", None, &[]));
+    assert!(single_matches("Show 12.5", "12.5", None, &[]));
 }
 
 #[test]
@@ -586,6 +619,27 @@ pub async fn jimaku_download_and_process_opts(
         let mut preview = preview_subtitle_matches(&st.db_read(), anilist_id, Some(&pack_dir), "ja")?;
         // The general preview also searches sidecars in the library.
         preview.matches.retain(|item| extracted.iter().any(|p| p == Path::new(&item.source_path)));
+        let single_selected = if let [file] = extracted.as_slice() {
+            let conn = st.db_read();
+            let titles = conn.query_row(
+                "SELECT title_romaji, title_english, title_native FROM media WHERE anilist_id = ?1",
+                [anilist_id], |r| Ok([r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?])
+            ).optional()?.into_iter().flatten().flatten().collect::<Vec<_>>();
+            let season = conn.query_row(
+                "SELECT tvdb_season FROM episodes WHERE anilist_id = ?1 AND ep_key = ?2",
+                params![anilist_id, ep_key], |r| r.get::<_, Option<i64>>(0)
+            ).optional()?.flatten();
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let selected = single_matches(stem, ep_key, season, &titles);
+            // A numeric title (e.g. "86") can itself be parsed as an episode.
+            if selected && titles.iter().any(|t| stem.eq_ignore_ascii_case(t)
+                || stem.to_lowercase().starts_with(&format!("{}.", t.to_lowercase()))) {
+                preview.matches.retain(|m| m.ep_key == ep_key);
+            }
+            selected
+        } else {
+            false
+        };
         let orig_dir = sub_originals_dir(&st.data_dir, anilist_id);
         let ep_key_owned = ep_key.to_string();
         let video_path: Option<PathBuf> = {
@@ -688,7 +742,7 @@ pub async fn jimaku_download_and_process_opts(
                             errors.push(format!("Episode {key}: {e}"));
                         }
                     }
-                } else if unnumbered_single(&extracted) {
+                } else if single_selected {
                     let first = &extracted[0];
                     let ext = first
                         .extension()

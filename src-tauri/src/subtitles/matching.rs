@@ -96,10 +96,10 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     }
 
     let is_fractional_tail = |after: &str| -> bool {
-        // Only a complete decimal token denotes a recap. Dot-separated
+        // Short decimal fractions denote recaps. Dot-separated
         // resolution and bit-depth tags are part of the release name.
         static FRACTION: OnceLock<Regex> = OnceLock::new();
-        FRACTION.get_or_init(|| Regex::new(r"(?i)^\.\d+(?:v\d+)?(?:$|[\s._\-\[\])])").unwrap())
+        FRACTION.get_or_init(|| Regex::new(r"(?i)^\.\d{1,2}(?:v\d+)?(?:$|[\s._\-\[\]()])").unwrap())
             .is_match(after)
     };
 
