@@ -435,84 +435,39 @@ pub async fn check_mobile_status(st: &AppState, override_url: Option<String>) ->
     Some(status)
 }
 
-/// Discover all reachable Kyomi Mobile devices (iOS & Android) on LAN:
-/// 1. Explicit `manual_hint`
-/// 2. UDP broadcast (`:48888`) + cached recent device URLs
-/// 3. Bounded `/24` HTTP fallback scan on the fixed mobile ports
+async fn discover_devices(st: &AppState, manual_hint: Option<String>, all: bool) -> Vec<MobileStatus> {
+    let ip = local_lan_ipv4();
+    let bonjour = tokio::task::spawn_blocking(discovery::bonjour_urls);
+    let udp = tokio::task::spawn_blocking(move || udp_discover_urls(ip));
+    let recent = read_recent_device_urls(&st.db_read());
+    let found = discovery::resolve(
+        manual_hint.into_iter().chain(recent).collect(),
+        async { udp.await.unwrap_or_default() },
+        async { bonjour.await.unwrap_or_default() },
+        all,
+        &MOBILE_HTTP_PORTS,
+        |port, tried| ip.map(|ip| discovery::fallback_urls(ip, port, tried)).unwrap_or_default(),
+    ).await;
+    if !found.is_empty() {
+        let db = st.db();
+        // Each insert moves its URL to the front of the recent list.
+        for device in found.iter().rev() {
+            remember_mobile_device(&db, &device.base_url);
+        }
+        crate::backup::mark_dirty();
+    }
+    found
+}
+
 pub async fn discover_mobile_devices(
     st: &AppState,
     manual_hint: Option<String>,
 ) -> Result<Vec<MobileStatus>> {
-    let mut found_devices: Vec<MobileStatus> = Vec::new();
-    let mut tried: HashSet<String> = HashSet::new();
-
-    if let Some(ref hint) = manual_hint.filter(|s| !s.trim().is_empty()) {
-        if let Some(norm) = normalize_mobile_url(hint) {
-            tried.insert(norm.clone());
-            if let Some(found) = probe_kyomi_mobile(&norm).await {
-                remember_mobile_device(&st.db(), &found.base_url);
-                crate::backup::mark_dirty();
-                found_devices.push(found);
-            }
-        }
-    }
-
-    let my_ip = local_lan_ipv4();
-    let bonjour = tokio::task::spawn_blocking(discovery::bonjour_urls);
-    let udp_urls = tokio::task::spawn_blocking(move || udp_discover_urls(my_ip))
-        .await
-        .unwrap_or_default();
-    let recent_urls = read_recent_device_urls(&st.db_read());
-
-    let mut priority_candidates = Vec::new();
-    for u in udp_urls.into_iter().chain(recent_urls).chain(bonjour.await.unwrap_or_default()) {
-        if let Some(norm) = normalize_mobile_url(&u) {
-            if tried.insert(norm.clone()) {
-                priority_candidates.push(norm);
-            }
-        }
-    }
-
-    for found in discovery::verified_devices(priority_candidates).await {
-        remember_mobile_device(&st.db(), &found.base_url);
-        found_devices.push(found);
-    }
-
-    if !found_devices.is_empty() {
-        crate::backup::mark_dirty();
-        return Ok(found_devices);
-    }
-
-    let Some(ip) = my_ip else {
-        return Ok(found_devices);
-    };
-    // Try the default HTTP port first. Avoid scheduling two more full passes
-    // when a device has already answered on the common port.
-    for port in MOBILE_HTTP_PORTS {
-        let urls = discovery::fallback_urls(ip, port, &mut tried);
-        found_devices = discovery::verified_devices(urls).await;
-        if !found_devices.is_empty() {
-            for device in &found_devices {
-                remember_mobile_device(&st.db(), &device.base_url);
-            }
-            break;
-        }
-    }
-
-    if !found_devices.is_empty() {
-        crate::backup::mark_dirty();
-    }
-
-    Ok(found_devices)
+    Ok(discover_devices(st, manual_hint, true).await)
 }
 
 pub async fn discover_mobile(st: &AppState, manual_hint: Option<String>) -> Result<Option<MobileStatus>> {
-    let mut list = discover_mobile_devices(st, manual_hint).await?;
-    Ok(if list.is_empty() {
-        None
-    } else {
-        Some(list.swap_remove(0))
-    })
+    Ok(discover_devices(st, manual_hint, false).await.into_iter().next())
 }
 
 fn build_series_metadata_payload(conn: &Connection, anilist_id: i64, clean_series: &str) -> Value {

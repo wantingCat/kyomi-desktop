@@ -62,3 +62,112 @@ async fn resend_with_active_retime() {
     assert!(log.iter().any(|p| p.file_name.ends_with(".ja.srt")
         && p.stage == if edited { "completed" } else { "skipped" }));
 }
+
+// Each reply consumes the complete request, including a streaming upload.
+async fn phone(replies: Vec<(u64, u16)>, cancel: Option<Arc<AtomicBool>>) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for (index, (delay, status)) in replies.into_iter().enumerate() {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut length = 0;
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(if index == 0 {
+                "GET /api/status "
+            } else {
+                "POST /api/upload-dictionary?"
+            }));
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            if index > 0 {
+                assert!(length > 0);
+                if let Some(flag) = &cancel {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let body = r#"{"app":"Kyomi","protocolVersion":2}"#;
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn cached_and_udp_lookups_do_not_wait_for_bonjour() {
+    use std::future::{pending, ready};
+    for cached in [true, false] {
+        let url = phone(vec![(0, 200)], None).await;
+        let known = if cached { vec![url.clone()] } else { vec![] };
+        let found = tokio::time::timeout(
+            Duration::from_secs(2),
+            discovery::resolve(
+                known,
+                ready(vec![url.clone()]),
+                pending(),
+                false,
+                &MOBILE_HTTP_PORTS,
+                |_, _| panic!("unexpected scan"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found[0].base_url, url);
+    }
+}
+
+#[tokio::test]
+async fn picker_preserves_priority_and_includes_later_ports() {
+    use std::future::ready;
+    let first = phone(vec![(70, 200)], None).await;
+    let second = phone(vec![(0, 200)], None).await;
+    let third = phone(vec![(0, 200)], None).await;
+    let found = discovery::resolve(
+        vec![first.clone(), second.clone()],
+        ready(vec![first.clone()]),
+        ready(vec![third.clone()]),
+        true,
+        &MOBILE_HTTP_PORTS,
+        |_, _| panic!("unexpected scan"),
+    )
+    .await;
+    assert_eq!(
+        found.into_iter().map(|d| d.base_url).collect::<Vec<_>>(),
+        [first, second, third]
+    );
+
+    let a = phone(vec![(0, 200)], None).await;
+    let b = phone(vec![(0, 200)], None).await;
+    let found = discovery::resolve(
+        vec![],
+        ready(vec![]),
+        ready(vec![]),
+        true,
+        &MOBILE_HTTP_PORTS,
+        |port, _| match port {
+            8080 => vec![a.clone()],
+            8765 => vec![b.clone()],
+            _ => vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        found.into_iter().map(|d| d.base_url).collect::<Vec<_>>(),
+        [a, b]
+    );
+}

@@ -49,13 +49,57 @@ pub(super) fn fallback_urls(ip: Ipv4Addr, port: u16, tried: &mut HashSet<String>
         .collect()
 }
 
-pub(super) async fn verified_devices(urls: Vec<String>) -> Vec<MobileStatus> {
-    stream::iter(urls)
-        .map(|url| async move { probe_kyomi_mobile(&url).await })
+// Network completion order must not decide which phone receives a transfer.
+async fn verified_devices(urls: Vec<String>) -> Vec<MobileStatus> {
+    let mut verified: Vec<_> = stream::iter(urls.into_iter().enumerate())
+        .map(|(rank, url)| async move { probe_kyomi_mobile(&url).await.map(|d| (rank, d)) })
         .buffer_unordered(48)
         .filter_map(|device| async move { device })
         .collect()
-        .await
+        .await;
+    verified.sort_by_key(|(rank, _)| *rank);
+    verified.into_iter().map(|(_, device)| device).collect()
+}
+
+pub(super) async fn resolve(
+    known: Vec<String>,
+    udp: impl std::future::Future<Output = Vec<String>>,
+    bonjour: impl std::future::Future<Output = Vec<String>>,
+    all: bool,
+    ports: &[u16],
+    mut fallback: impl FnMut(u16, &mut HashSet<String>) -> Vec<String>,
+) -> Vec<MobileStatus> {
+    let mut tried = HashSet::new();
+    let mut candidates = |urls: Vec<String>| {
+        urls.into_iter()
+            .filter_map(|url| super::normalize_mobile_url(&url))
+            .filter(|url| tried.insert(url.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    // Both discovery workers are already listening while known hosts are probed.
+    let mut found = verified_devices(candidates(known)).await;
+    if !all && !found.is_empty() {
+        return found;
+    }
+    let mut broadcast = candidates(udp.await);
+    broadcast.sort();
+    found.extend(verified_devices(broadcast).await);
+    if !all && !found.is_empty() {
+        return found;
+    }
+    let mut advertised = candidates(bonjour.await);
+    advertised.sort();
+    found.extend(verified_devices(advertised).await);
+    if found.is_empty() {
+        for &port in ports {
+            found.extend(verified_devices(fallback(port, &mut tried)).await);
+            if !all && !found.is_empty() {
+                break;
+            }
+        }
+    }
+    found
 }
 
 #[test]
