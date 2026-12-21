@@ -1291,15 +1291,15 @@ fn merge_mobile_progress(
 ) -> Result<(usize, HashMap<i64, i64>)> {
     // Legacy phones may report a regular number for an OVA in a TV folder.
     static SPECIAL: OnceLock<regex::Regex> = OnceLock::new();
-    let special = SPECIAL.get_or_init(|| regex::Regex::new(
-        r"(?i)(?:^|[\s._\-\[(])(?:(?:ova|oad|sp|special)[\s._-]*\d{1,3}\b|(?:ova|oad|sp|special)[\])]|\bs00?e\d)"
-    ).unwrap());
+    let special = SPECIAL.get_or_init(|| regex::Regex::new(concat!(
+        r"(?i)(?:^|[\s._\-\[(])(?:(?:ova|oad|sp|special)[\s._-]*\d{1,3}(?:v\d+)?(?:$|[\s._\-\[\]()])|s00?e\d)",
+        r"|\[(?:ova|oad|special)\]|\((?:ova|oad|special|sp)\)|.+\[sp\]"
+    )).unwrap());
     let mut newly_completed: HashMap<i64, i64> = HashMap::new();
     let mut changes = 0;
     let conn = db.transaction()?;
     for it in items {
         if it.get("isSpecial").and_then(Value::as_bool) == Some(true)
-            || it.get("videoName").and_then(Value::as_str).is_some_and(|name| special.is_match(name))
         {
             continue;
         }
@@ -1310,6 +1310,15 @@ fn merge_mobile_progress(
         else {
             continue;
         };
+        if it.get("videoName").and_then(Value::as_str).is_some_and(|name| special.is_match(name)) {
+            let standalone: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE anilist_id = ?1 AND format IN ('OVA','SPECIAL'))",
+                [aid], |r| r.get(0),
+            )?;
+            if !standalone {
+                continue;
+            }
+        }
         let Some(ep_num) = it
             .get("episodeNumber")
             .and_then(|v| v.as_f64())
@@ -1755,12 +1764,30 @@ mod tests {
     fn legacy_special_progress_never_completes_the_regular_episode() {
         let mut db = Connection::open_in_memory().unwrap();
         crate::db::migrate_for_tests(&db).unwrap();
-        for name in ["Show OVA 01.mkv", "Show SP01.mkv", "Show [OVA] - 01.mkv", "Show S00E01.mkv"] {
+        for name in ["Show OVA 01.mkv", "Show SP01.mkv", "Show [OVA] - 01.mkv", "Show S00E01.mkv",
+            "Show_S00E01.mkv", "Show_OVA_01_1080p.mkv", "Show [SP] - 01.mkv"] {
             let row = json!({"anilistId":7,"episodeNumber":1,"completed":true,"updatedAt":100,"videoName":name});
             assert_eq!(merge_mobile_progress(&mut db, &[row], 0.85).unwrap().0, 0);
         }
         let row = json!({"anilistId":7,"episodeNumber":1,"completed":true,"updatedAt":100,"videoName":"Special A - 01.mkv"});
         assert_eq!(merge_mobile_progress(&mut db, &[row], 0.85).unwrap().1.get(&7), Some(&1));
+    }
+
+    #[test]
+    fn standalone_ova_and_regular_titles_with_special_words_are_syncable() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::db::migrate_for_tests(&db).unwrap();
+        for (id, format, name) in [
+            (1, "OVA", "Show OVA 01.mkv"),
+            (2, "SPECIAL", "Show_SP_01.mkv"),
+            (3, "TV", "Show - 01 (1 Hour Special).mkv"),
+            (4, "TV", "Show - 01 [1080p SP].mkv"),
+            (5, "TV", "[SP] Show - 01.mkv"),
+        ] {
+            db.execute("INSERT INTO media(anilist_id,format,fetched_at) VALUES(?,?,0)", params![id,format]).unwrap();
+            let row = json!({"anilistId":id,"episodeNumber":1,"completed":true,"updatedAt":100,"videoName":name});
+            assert_eq!(merge_mobile_progress(&mut db, &[row], 0.85).unwrap().0, 1, "{name}");
+        }
     }
 
     #[test]
