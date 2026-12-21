@@ -119,53 +119,12 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
     Ok(selected)
 }
 
-// A single archive may be selected for an episode with no local video.
-// Remove a known series title before looking for conflicting episode markers.
+mod identity;
+use identity::SeriesIdentity;
+
+#[cfg(test)]
 fn single_matches(stem: &str, key: &str, season: Option<i64>, titles: &[String]) -> bool {
-    let lower = stem.to_lowercase();
-    let stem = titles.iter().filter_map(|title| {
-        let stripped = lower.strip_prefix(&title.to_lowercase())?;
-        (!stripped.starts_with(char::is_alphanumeric)).then_some(stripped)
-    }).min_by_key(|s| s.len()).unwrap_or(&lower);
-    static SPECIAL: OnceLock<Regex> = OnceLock::new();
-    let special = SPECIAL.get_or_init(|| Regex::new(
-        r"(?i)(?:^|[\s._\-\[(])(?:ova|oad|sp|special|s)[\s._-]*0*(\d{1,3})(?:v\d+)?(?:$|[\s._\-\[\]()])"
-    ).unwrap());
-    static RECAP: OnceLock<Regex> = OnceLock::new();
-    let recap = RECAP.get_or_init(|| Regex::new(
-        r"(?i)(?:^|[\s._\-\[(]|e)0*(\d{1,3}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])"
-    ).unwrap());
-    if let Some(c) = recap.captures(stem) {
-        return key == &c[1];
-    }
-    let (parsed_season, episode) = extract_sub_episode(stem);
-    if parsed_season == Some(0) {
-        return episode.is_some_and(|n| key == format!("S{n}"));
-    }
-    if parsed_season.is_none() {
-        if let Some(c) = special.captures(stem) {
-            return key == format!("S{}", &c[1]);
-        }
-    }
-    if let Some(ep) = episode {
-        return key.parse::<i64>() == Ok(ep)
-            && !matches!((season, parsed_season), (Some(a), Some(b)) if a != b);
-    }
-    // A bare dotted release number may escape the general parser. Don't
-    // treat an explicit conflicting number as an unnumbered selection.
-    static DOTTED: OnceLock<Regex> = OnceLock::new();
-    let dotted = DOTTED.get_or_init(|| Regex::new(
-        r"(?i)^[._](\d{1,4})(?:v\d+)?(?:[._\s\[(]|$)"
-    ).unwrap());
-    for start in stem.match_indices(['.', '_']).map(|(i, _)| i) {
-        if let Some(c) = dotted.captures(&stem[start..]) {
-            let n = c[1].parse::<i64>().unwrap_or_default();
-            if !matches!(n, 264 | 265 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 1970..=2099) {
-                return key.parse::<i64>() == Ok(n);
-            }
-        }
-    }
-    true
+    SeriesIdentity::for_test(titles, season, false).accepts(stem, key)
 }
 
 #[test]
@@ -262,6 +221,10 @@ async fn single_zip_uses_the_selected_episode_through_extraction_preview_and_pub
         let result = process_download(&state, 1, "1", "test.zip", None, archive(name), false, false).await;
         assert!(result.is_err(), "{name}");
         assert!(list_linked_subtitles(&state.db(), 1).unwrap().is_empty());
+    }
+    for name in ["Show OVA \u{2013} 02.srt", "Show [OVA] - 01.srt"] {
+        let result = process_download(&state, 1, "1", "test.zip", None, archive(name), false, false).await;
+        assert!(result.is_err(), "{name}");
     }
     process_download(&state, 1, "S1", "test.zip", None, archive("Show S00E01.srt"), false, false).await.unwrap();
     assert_eq!(std::fs::read(dir.path().join("S1.ja.srt")).unwrap(), b"new");
@@ -471,7 +434,7 @@ pub async fn jimaku_search_files_opts(
         }
     };
 
-    let (_, prequel_offset, _) = load_series_targets(&st.db(), anilist_id).unwrap_or_default();
+    let identity = SeriesIdentity::load(&st.db_read(), anilist_id)?;
 
     let mut items: Vec<JimakuFileItem> = Vec::new();
     for f in raw_files {
@@ -503,18 +466,11 @@ pub async fn jimaku_search_files_opts(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&name);
-        let (_, raw_ep) = extract_sub_episode(stem);
-        let detected_episode = raw_ep.map(|e| {
-            if prequel_offset > 0 && e > prequel_offset {
-                e - prequel_offset
-            } else {
-                e
-            }
-        });
+        let detected_episode = identity.key(stem).and_then(|k| k.parse::<i64>().ok());
 
         let mut match_score: i64 = 0;
         if let Some(target_ep) = episode {
-            if detected_episode == Some(target_ep) || raw_ep == Some(target_ep) {
+            if detected_episode == Some(target_ep) {
                 match_score += 100;
             } else if is_zip && detected_episode.is_none() {
                 // Season pack archive
@@ -630,6 +586,12 @@ async fn process_download(
     st: &AppState, anilist_id: i64, ep_key: &str, file_name: &str,
     single_ext: Option<String>, bytes: Vec<u8>, auto_retime: bool, strip_bilingual: bool,
 ) -> Result<JimakuDownloadResult> {
+    if single_ext.is_some() {
+        let stem = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if !SeriesIdentity::load(&st.db_read(), anilist_id)?.accepts(stem, ep_key) {
+            bail!("This subtitle belongs to a different episode. No files were changed.");
+        }
+    }
     let local_video_path: Option<PathBuf> = {
         let conn = st.db_read();
         conn.query_row(
@@ -772,23 +734,12 @@ async fn process_download(
         preview.matches.retain(|item| extracted.iter().any(|p| p == Path::new(&item.source_path)));
         let single_selected = if let [file] = extracted.as_slice() {
             let conn = st.db_read();
-            let titles = conn.query_row(
-                "SELECT title_romaji, title_english, title_native FROM media WHERE anilist_id = ?1",
-                [anilist_id], |r| Ok([r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?])
-            ).optional()?.into_iter().flatten().flatten().collect::<Vec<_>>();
-            let season = conn.query_row(
-                "SELECT tvdb_season FROM episodes WHERE anilist_id = ?1 AND ep_key = ?2",
-                params![anilist_id, ep_key], |r| r.get::<_, Option<i64>>(0)
-            ).optional()?.flatten();
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            let selected = single_matches(stem, ep_key, season, &titles);
-            // A single download belongs only to the selected episode.
-            // A preview may misinterpret the title or an S00 special as a regular episode.
-            preview.matches.retain(|m| m.ep_key == ep_key);
-            if ep_key.starts_with('S') || ep_key.contains('.') {
-                preview.matches.clear();
+            if !SeriesIdentity::load(&conn, anilist_id)?.accepts(stem, ep_key) {
+                bail!("This archive belongs to a different episode. No files were changed.");
             }
-            selected
+            preview.matches.retain(|m| m.ep_key == ep_key);
+            true
         } else {
             false
         };
@@ -1071,4 +1022,29 @@ pub async fn check_and_prefetch_jimaku_episode(
         .await
         .map(|r| r.linked_count > 0 || !r.saved_paths.is_empty())
         .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn direct_download_never_installs_an_unrelated_special() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("test.db")).unwrap();
+    conn.execute_batch("INSERT INTO media(anilist_id,title_romaji,format,fetched_at) VALUES(1,'Show','TV',0)").unwrap();
+    let state = AppState::new(conn, dir.path().into(), crate::watcher::WatcherHandle::new().0);
+    for name in ["Show S00E01.srt", "Show OVA 01.srt", "Show - 02.srt"] {
+        let result = process_download(&state, 1, "1", name, Some("srt".into()), b"test".to_vec(), false, false).await;
+        assert!(result.is_err(), "{name}");
+        assert!(list_linked_subtitles(&state.db(), 1).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn season_zero_requires_an_exact_unambiguous_mapping() {
+    let ep = KnownEpisodeTarget {
+        ep_key: "1".into(), number: 1, tvdb_season: Some(0), tvdb_episode: Some(7),
+        absolute_number: None, video_path: "episode.mkv".into(),
+    };
+    let targets = [ep.clone()];
+    assert_eq!(resolve_episode_target(Some(0),7,&targets,0).unwrap().0.number, 1);
+    assert!(resolve_episode_target(Some(0),1,&targets,0).is_err());
+    assert!(resolve_episode_target(Some(0),7,&[ep.clone(),ep],0).is_err());
 }

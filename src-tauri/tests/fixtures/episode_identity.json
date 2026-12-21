@@ -1,0 +1,16 @@
+[
+  ["Show S01E01.24fps", "TV", 1],
+  ["Show S01E01.2024.1080p", "TV", 1],
+  ["Show S01E12.25", "TV", 12.25],
+  ["Show S00E01", "TV", null],
+  ["Show OVA 01", "TV", null],
+  ["Show OVA – 02", "TV", null],
+  ["Show [OVA] - 01", "TV", null],
+  ["Show OVA 12.5", "OVA", 12.5],
+  ["Show OVA 01.5", "SPECIAL", 1.5],
+  ["Show.OVA.2024.1080p", "OVA", null],
+  ["Show [OVA 02]", "OVA", 2],
+  ["Show SP01v2", "SPECIAL", 1],
+  ["Show SP01v2", "TV", null],
+  ["[SP] Show - 01", "TV", 1]
+]

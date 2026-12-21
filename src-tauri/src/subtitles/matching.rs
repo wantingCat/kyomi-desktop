@@ -74,6 +74,21 @@ pub fn detect_sub_language(stem: &str) -> Option<String> {
     None
 }
 
+// Share explicit bonus detection between the library preview and Jimaku.
+// A leading [SP] is a release group. A later [SP] is an episode marker.
+pub(super) fn bonus_marker(stem: &str) -> Option<&str> {
+    static BONUS: OnceLock<Regex> = OnceLock::new();
+    let re = BONUS.get_or_init(|| Regex::new(
+        r"(?i)(?:^|[\s._\-\[(])(?:ova|oad|sp|special)[\s._\-\x{2013}\x{2014}]*(\d{1,3}(?:\.\d{1,2})?)(?:v\d+)?(?:$|[\s._\-\[\]()])|[\[(](?:ova|oad|special|sp)[\])]"
+    ).unwrap());
+    let trimmed = stem.trim_start();
+    let stem = if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("[sp]")) {
+        &trimmed[4..]
+    } else { trimmed };
+    let captures = re.captures(stem)?;
+    Some(captures.get(1).map_or("", |m| m.as_str()))
+}
+
 /// Extract `(season, episode)` from any anime subtitle filename:
 /// - `S01E01`, `S02E25` (including absolute `S02E25` which resolves via Kura's episode map)
 /// - `1x08`
@@ -84,14 +99,7 @@ pub fn detect_sub_language(stem: &str) -> Option<String> {
 /// - `[08]`
 /// - bare `25.srt` / `25.ja.srt` / `01.ja[cc].ass`
 pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
-    // Reject explicit numbered OVA/OAD/SP/Special markers (e.g. "Show OVA 01", "Show - Special 2",
-    // "Show SP01") without falsely rejecting titles/tags like "Special A - 01", "Special Grade",
-    // "[Special Edition]", or "[SP] Show - 01".
-    static SPECIAL_EP_MARKER: OnceLock<Regex> = OnceLock::new();
-    let special_ep_marker = SPECIAL_EP_MARKER.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[(])(?:ova|oad|sp|special)(?:[\s._\-–—]*0*\d{1,3}(?:v\d)?(?:$|[\s._\-\[\])]))").unwrap()
-    });
-    if special_ep_marker.is_match(stem) {
+    if bonus_marker(stem).is_some() {
         return (None, None);
     }
 
@@ -267,10 +275,6 @@ pub fn resolve_episode_target<'a>(
     targets: &'a [KnownEpisodeTarget],
     prequel_offset: i64,
 ) -> Result<(&'a KnownEpisodeTarget, Option<String>), String> {
-    // These targets are regular episodes only, even if TVDB metadata is absent.
-    if parsed_season == Some(0) {
-        return Err("Season zero requires an explicit special selection".into());
-    }
     // Explicit season metadata takes priority over local numbering.
     if let Some(s) = parsed_season {
         let by_tvdb: Vec<&KnownEpisodeTarget> = targets
@@ -285,6 +289,12 @@ pub fn resolve_episode_target<'a>(
             let note = Some(format!("S{s:02}E{parsed_ep:02} → Ep {}", t.number));
             return Ok((t, note));
         }
+    }
+
+    // A standalone special may have an explicit TVDB season-zero mapping.
+    // Never let an unmapped bonus fall through to regular or absolute numbers.
+    if parsed_season == Some(0) {
+        return Err("Season zero requires an exact mapping or special selection".into());
     }
 
     let compatible = targets.iter().filter(|t| {
