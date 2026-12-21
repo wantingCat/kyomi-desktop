@@ -40,7 +40,16 @@ impl InstalledFiles {
         let mut errors = vec![original_error.to_string()];
         for (dest, previous) in self.0.into_iter().rev() {
             let result = match previous {
-                Some(backup) => backup.persist(&dest).map_err(|e| e.error),
+                Some(backup) => {
+                    if let Err(mut failure) = backup.persist(&dest) {
+                        // The error owns the only remaining copy. Do not let TempPath
+                        // unlink it when the error is dropped.
+                        failure.path.disable_cleanup(true);
+                        errors.push(format!("Could not restore {}: {}. Original saved at {}",
+                            dest.display(), failure.error, failure.path.display()));
+                    }
+                    continue;
+                }
                 None => std::fs::remove_file(&dest),
             };
             if let Err(error) = result {
@@ -142,6 +151,20 @@ fn single_matches(stem: &str, key: &str, season: Option<i64>, titles: &[String])
         return key.parse::<i64>() == Ok(ep)
             && !matches!((season, parsed_season), (Some(a), Some(b)) if a != b);
     }
+    // A bare dotted release number may escape the general parser. Don't
+    // treat an explicit conflicting number as an unnumbered selection.
+    static DOTTED: OnceLock<Regex> = OnceLock::new();
+    let dotted = DOTTED.get_or_init(|| Regex::new(
+        r"(?i)^[._](\d{1,4})(?:v\d+)?(?:[._\s\[(]|$)"
+    ).unwrap());
+    for start in stem.match_indices(['.', '_']).map(|(i, _)| i) {
+        if let Some(c) = dotted.captures(&stem[start..]) {
+            let n = c[1].parse::<i64>().unwrap_or_default();
+            if !matches!(n, 264 | 265 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 1970..=2099) {
+                return key.parse::<i64>() == Ok(n);
+            }
+        }
+    }
     true
 }
 
@@ -178,6 +201,74 @@ fn pack_links_are_independent_and_never_substitute_another_episode() {
     assert!(err.contains("2 failed") && err.contains("Episode 1") && err.contains("Episode 3"));
     assert_eq!(db.query_row("SELECT COUNT(*) FROM linked_subtitles WHERE path IN ('old','good')",
         [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn failed_restore_keeps_the_original_at_the_reported_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("episode.ja.srt");
+    std::fs::write(&dest, b"original").unwrap();
+    let staged = stage_for(&dest).unwrap();
+    write_subtitle(&staged, b"replacement").unwrap();
+    let mut files = InstalledFiles::default();
+    files.install(staged, &dest).unwrap();
+    // Make rename-over-destination fail on every platform.
+    std::fs::remove_file(&dest).unwrap();
+    std::fs::create_dir(&dest).unwrap();
+    let error = files.restore(anyhow::anyhow!("commit failed")).to_string();
+    assert!(error.contains("commit failed"));
+    let backup = error.split_once("Original saved at ").unwrap().1;
+    assert_eq!(std::fs::read(backup).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn single_zip_uses_the_selected_episode_through_extraction_preview_and_publish() {
+    // A stored ZIP with a single entry and central directory.
+    fn archive(name: &str) -> Vec<u8> {
+        let mut local = vec![0u8; 30];
+        local[..4].copy_from_slice(b"PK\x03\x04");
+        local[4] = 20;
+        local[18] = 3;
+        local[22] = 3;
+        local[26] = name.len() as u8;
+        let mut central = vec![0u8; 46];
+        central[..4].copy_from_slice(b"PK\x01\x02");
+        central[6..30].copy_from_slice(&local[4..28]);
+        central.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(name.as_bytes());
+        local.extend_from_slice(b"new");
+        let mut end = vec![0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8] = 1;
+        end[10] = 1;
+        end[12] = central.len() as u8;
+        end[16] = local.len() as u8;
+        [local, central, end].concat()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::open(&dir.path().join("kyomi.db")).unwrap();
+    db.execute_batch("INSERT INTO libraries(id,name,created_at) VALUES(1,'test',0);
+        INSERT INTO media(anilist_id,title_romaji,format,fetched_at) VALUES(1,'Show','TV',0);").unwrap();
+    for key in ["1", "5", "S1"] {
+        let video = dir.path().join(format!("{key}.mkv"));
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(video.with_extension("ja.srt"), b"old").unwrap();
+        db.execute("INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+            VALUES(1,?,5,0,'{}',1,?,0)", params![video.to_string_lossy(),key]).unwrap();
+    }
+    let state = AppState::new(db, dir.path().into(), crate::watcher::WatcherHandle::new().0);
+    for name in ["Show.05.ja.srt", "Show - 05.srt", "Show S00E01.srt", "Show 1x1080.srt"] {
+        let result = process_download(&state, 1, "1", "test.zip", None, archive(name), false, false).await;
+        assert!(result.is_err(), "{name}");
+        assert!(list_linked_subtitles(&state.db(), 1).unwrap().is_empty());
+    }
+    process_download(&state, 1, "S1", "test.zip", None, archive("Show S00E01.srt"), false, false).await.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("S1.ja.srt")).unwrap(), b"new");
+    for key in ["1","5"] {
+        assert_eq!(std::fs::read(dir.path().join(format!("{key}.ja.srt"))).unwrap(), b"old");
+    }
+    process_download(&state, 1, "1", "test.zip", None, archive("Show.2024.1080p.ja.srt"), false, false).await.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("1.ja.srt")).unwrap(), b"new");
 }
 
 #[test]
@@ -531,6 +622,13 @@ pub async fn jimaku_download_and_process_opts(
     .await
     .map_err(|e| anyhow!(e))?;
 
+    process_download(st, anilist_id, ep_key, file_name, single_ext, bytes, auto_retime, strip_bilingual).await
+}
+
+async fn process_download(
+    st: &AppState, anilist_id: i64, ep_key: &str, file_name: &str,
+    single_ext: Option<String>, bytes: Vec<u8>, auto_retime: bool, strip_bilingual: bool,
+) -> Result<JimakuDownloadResult> {
     let local_video_path: Option<PathBuf> = {
         let conn = st.db_read();
         conn.query_row(
@@ -683,10 +781,11 @@ pub async fn jimaku_download_and_process_opts(
             ).optional()?.flatten();
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
             let selected = single_matches(stem, ep_key, season, &titles);
-            // A numeric title (e.g. "86") can itself be parsed as an episode.
-            if selected && titles.iter().any(|t| stem.eq_ignore_ascii_case(t)
-                || stem.to_lowercase().starts_with(&format!("{}.", t.to_lowercase()))) {
-                preview.matches.retain(|m| m.ep_key == ep_key);
+            // A single download belongs only to the selected episode.
+            // A preview may misinterpret the title or an S00 special as a regular episode.
+            preview.matches.retain(|m| m.ep_key == ep_key);
+            if ep_key.starts_with('S') || ep_key.contains('.') {
+                preview.matches.clear();
             }
             selected
         } else {

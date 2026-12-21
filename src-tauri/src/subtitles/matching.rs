@@ -129,7 +129,7 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
     }
 
     // 2. 1x08
-    let re_nxn = RE_NXN.get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{1,3})(?:v\d)?\b").unwrap());
+    let re_nxn = RE_NXN.get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})x(\d{1,4})(?:v\d)?\b").unwrap());
     if let Some(c) = re_nxn.captures(stem) {
         if is_fractional_tail(&stem[c.get(2).unwrap().end()..]) {
             return (None, None);
@@ -267,6 +267,10 @@ pub fn resolve_episode_target<'a>(
     targets: &'a [KnownEpisodeTarget],
     prequel_offset: i64,
 ) -> Result<(&'a KnownEpisodeTarget, Option<String>), String> {
+    // These targets are regular episodes only, even if TVDB metadata is absent.
+    if parsed_season == Some(0) {
+        return Err("Season zero requires an explicit special selection".into());
+    }
     // Explicit season metadata takes priority over local numbering.
     if let Some(s) = parsed_season {
         let by_tvdb: Vec<&KnownEpisodeTarget> = targets
