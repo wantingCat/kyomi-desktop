@@ -1140,7 +1140,9 @@ pub async fn get_media_detail(app: AppHandle, st: St<'_>, anilist_id: i64) -> Cm
             .ok()
             .flatten();
 
-        if let Some(rem) = crate::anilist_sync::get_remote_entry(&conn, anilist_id) {
+        if let Some(rem) = crate::anilist_sync::get_remote_entry(&conn, anilist_id)
+            .filter(|entry| entry.status != "REPEATING" || crate::anilist_sync::get_account(&conn).connected)
+        {
             d.anilist_status = Some(rem.status);
             d.anilist_progress = Some(rem.progress);
             d.anilist_score = rem.score;
@@ -1496,7 +1498,8 @@ fn up_next_item(conn: &rusqlite::Connection, ep: &player::Ep, at: i64) -> Option
                 m.cover_color, m.banner_url, m.banner_path,
                 COALESCE(e.title_en, e.title_romaji, e.title_ja), e.thumb_url, e.thumb_path, e.runtime,
                 (SELECT COUNT(DISTINCT f.ep_key) FROM local_files f WHERE f.anilist_id = m.anilist_id AND f.ep_key NOT GLOB '*[^0-9]*' AND f.ep_key != ''),
-                COALESCE((SELECT progress FROM anilist_entries WHERE anilist_id = m.anilist_id AND status = 'REPEATING'),
+                COALESCE((SELECT progress FROM anilist_entries WHERE anilist_id = m.anilist_id AND status = 'REPEATING'
+                    AND EXISTS (SELECT 1 FROM settings WHERE key = 'anilist.token' AND trim(value) != '')),
                     (SELECT COUNT(*) FROM watch_state w WHERE w.anilist_id = m.anilist_id AND w.ep_key NOT GLOB '*[^0-9]*' AND w.ep_key != '')),
                 NULLIF(m.logo_url, ''), m.logo_path
          FROM media m LEFT JOIN episodes e ON e.anilist_id = m.anilist_id AND e.ep_key = ?2
@@ -1597,97 +1600,126 @@ pub async fn get_up_next(st: St<'_>, limit: Option<usize>) -> CmdResult<Vec<UpNe
     let st_arc = st.inner().clone();
     tokio::task::spawn_blocking(move || -> CmdResult<Vec<UpNextItem>> {
         let conn = st_arc.db_read();
-        let mut stmt = conn
-            .prepare(
-                "SELECT anilist_id, MAX(t) AS last FROM (
-                    SELECT anilist_id, watched_at AS t FROM watch_state
-                    UNION ALL SELECT anilist_id, updated_at AS t FROM watch_progress
-                    UNION ALL SELECT anilist_id, updated_at AS t FROM anilist_entries WHERE status = 'REPEATING'
-                 ) GROUP BY anilist_id ORDER BY last DESC LIMIT 60",
-            )
-            .map_err(err)?;
-        let active: Vec<(i64, i64)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(err)?
-            .flatten()
-            .collect();
-        let franchises = franchise::load(&conn).map_err(err)?;
-        let root = |id: i64| franchises.get(&id).map(|p| p.root).unwrap_or(id);
+        collect_up_next(&conn, limit)
+    })
+    .await
+    .map_err(err)?
+}
 
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for (id, at) in active {
-            if out.len() >= limit {
-                break;
-            }
-            if !seen.insert(root(id)) {
-                continue;
-            }
-            // Match computeNextUp even if a later episode has a saved position.
-            if let RewatchNext::Active(next) = rewatch_next(&conn, id).map_err(err)? {
-                if let Some(item) = next.and_then(|e| up_next_item(&conn, &e, at)) {
+fn collect_up_next(conn: &rusqlite::Connection, limit: usize) -> CmdResult<Vec<UpNextItem>> {
+    let connected = crate::anilist_sync::get_account(conn).connected;
+    let mut stmt = conn
+        .prepare(
+            "SELECT anilist_id, MAX(t) AS last FROM (
+                SELECT anilist_id, watched_at AS t FROM watch_state
+                UNION ALL SELECT anilist_id, updated_at AS t FROM watch_progress
+                UNION ALL SELECT anilist_id, updated_at AS t FROM anilist_entries WHERE status = 'REPEATING' AND ?1
+             ) GROUP BY anilist_id ORDER BY last DESC LIMIT 60",
+        )
+        .map_err(err)?;
+    let active: Vec<(i64, i64)> = stmt
+        .query_map([connected], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(err)?
+        .flatten()
+        .collect();
+    let franchises = franchise::load(conn).map_err(err)?;
+    let root = |id: i64| franchises.get(&id).map(|p| p.root).unwrap_or(id);
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (id, at) in active {
+        if out.len() >= limit {
+            break;
+        }
+        if seen.contains(&root(id)) {
+            continue;
+        }
+        // Match computeNextUp even if a later episode has a saved position.
+        if connected {
+            if let RewatchNext::Active(next) = rewatch_next(conn, id).map_err(err)? {
+                if let Some(item) = next.and_then(|e| up_next_item(conn, &e, at)) {
+                    seen.insert(root(id));
                     out.push(item);
                 }
                 continue;
             }
-            let partial: Option<player::Ep> = conn
-                .query_row(
-                    "SELECT p.ep_key, f.path FROM watch_progress p
-                     JOIN local_files f ON f.anilist_id = p.anilist_id AND f.ep_key = p.ep_key
-                     LEFT JOIN watch_state w ON w.anilist_id = p.anilist_id AND w.ep_key = p.ep_key
-                     WHERE p.anilist_id = ?1
-                       AND (w.ep_key IS NULL OR COALESCE(p.updated_at_ms, p.updated_at * 1000) > COALESCE(w.watched_at_ms, w.watched_at * 1000))
-                     ORDER BY COALESCE(p.updated_at_ms, p.updated_at * 1000) DESC, f.path LIMIT 1",
-                    [id],
-                    |r| {
-                        Ok(player::Ep {
-                            anilist_id: id,
-                            ep_key: r.get(0)?,
-                            path: r.get(1)?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(err)?;
-            let ep = match partial {
-                Some(e) => Some(e),
-                None => {
-                    let last: Option<String> = conn
-                        .query_row(
-                            "SELECT ep_key FROM watch_state WHERE anilist_id = ?1 AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
-                             ORDER BY CAST(ep_key AS INTEGER) DESC LIMIT 1",
-                            [id],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(err)?;
-                    let mut cur = player::Ep {
-                        anilist_id: id,
-                        ep_key: last.unwrap_or_else(|| "0".into()),
-                        path: String::new(),
-                    };
-                    let mut found = None;
-                    for _ in 0..500 {
-                        match player::next_episode_with_franchises(&conn, &cur, &franchises) {
-                            Some(n) if is_watched(&conn, &n) => cur = n,
-                            Some(n) => {
-                                found = Some(n);
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                    found
-                }
-            };
-            if let Some(item) = ep.and_then(|e| up_next_item(&conn, &e, at)) {
-                out.push(item);
-            }
         }
-        Ok(out)
-    })
-    .await
-    .map_err(err)?
+        let partial: Option<player::Ep> = conn
+            .query_row(
+                "SELECT p.ep_key, f.path FROM watch_progress p
+                 JOIN local_files f ON f.anilist_id = p.anilist_id AND f.ep_key = p.ep_key
+                 LEFT JOIN watch_state w ON w.anilist_id = p.anilist_id AND w.ep_key = p.ep_key
+                 WHERE p.anilist_id = ?1
+                   AND (w.ep_key IS NULL OR COALESCE(p.updated_at_ms, p.updated_at * 1000) > COALESCE(w.watched_at_ms, w.watched_at * 1000))
+                 ORDER BY COALESCE(p.updated_at_ms, p.updated_at * 1000) DESC, f.path LIMIT 1",
+                [id],
+                |r| {
+                    Ok(player::Ep {
+                        anilist_id: id,
+                        ep_key: r.get(0)?,
+                        path: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        let ep = match partial {
+            Some(e) => Some(e),
+            None => {
+                let last: Option<String> = conn
+                    .query_row(
+                        "SELECT ep_key FROM watch_state WHERE anilist_id = ?1 AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''
+                         ORDER BY CAST(ep_key AS INTEGER) DESC LIMIT 1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(err)?;
+                let mut cur = player::Ep {
+                    anilist_id: id,
+                    ep_key: last.unwrap_or_else(|| "0".into()),
+                    path: String::new(),
+                };
+                let mut found = None;
+                for _ in 0..500 {
+                    match player::next_episode_with_franchises(conn, &cur, &franchises) {
+                        Some(n) if is_watched(conn, &n) => cur = n,
+                        Some(n) => {
+                            found = Some(n);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                found
+            }
+        };
+        if let Some(item) = ep.and_then(|e| up_next_item(conn, &e, at)) {
+            seen.insert(root(id));
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn missing_rewatch_does_not_hide_a_sequel_or_pin_disconnected_progress() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::migrate_for_tests(&db).unwrap();
+    db.execute_batch("INSERT INTO settings VALUES('anilist.token','test'),('anilist.user_id','7');
+        INSERT INTO libraries(id,name,created_at) VALUES(1,'test',0);
+        INSERT INTO media(anilist_id,format,season_year,fetched_at) VALUES(1,'TV',2021,0),(2,'TV',2022,0);
+        INSERT INTO media_relations(anilist_id,related_id,relation_type,format,media_type)
+            VALUES(1,2,'SEQUEL','TV','ANIME');
+        INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+            VALUES(1,'first',1,0,'{}',1,'1',0),(1,'second',1,0,'{}',2,'1',0);
+        INSERT INTO anilist_entries(anilist_id,status,progress,updated_at) VALUES(1,'REPEATING',1,30);
+        INSERT INTO watch_progress(anilist_id,ep_key,position,duration,updated_at)
+            VALUES(1,'1',5,10,20),(2,'1',5,10,10);").unwrap();
+    assert_eq!(franchise::load(&db).unwrap()[&2].root, 1);
+    assert_eq!(collect_up_next(&db, 1).unwrap()[0].anilist_id, 2);
+    crate::anilist_sync::disconnect(&db).unwrap();
+    assert_eq!(collect_up_next(&db, 1).unwrap()[0].anilist_id, 1);
 }
 
 #[tauri::command]
