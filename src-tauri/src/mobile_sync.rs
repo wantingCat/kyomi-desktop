@@ -1095,6 +1095,46 @@ pub async fn transfer_episodes(
     })
 }
 
+#[derive(Default)]
+struct DictionaryBatch {
+    sent: usize,
+    failures: Vec<String>,
+}
+
+impl DictionaryBatch {
+    fn record(&mut self, name: &str, result: Result<u64>, cancelled: bool) -> Result<u64> {
+        match result {
+            Ok(bytes) => {
+                self.sent += 1;
+                Ok(bytes)
+            }
+            Err(err) if cancelled => Err(err),
+            Err(err) => {
+                self.failures.push(format!("{name}: {err}"));
+                Ok(0)
+            }
+        }
+    }
+
+    fn finish(self) -> Result<usize> {
+        if !self.failures.is_empty() {
+            bail!("Synced {} dictionaries. {} failed. {}", self.sent, self.failures.len(),
+                self.failures.join("; "));
+        }
+        Ok(self.sent)
+    }
+}
+
+#[test]
+fn a_rejected_dictionary_does_not_block_the_next_archive() {
+    let mut batch = DictionaryBatch::default();
+    assert_eq!(batch.record("old.zip", Err(anyhow!("HTTP 400")), false).unwrap(), 0);
+    assert_eq!(batch.record("new.zip", Ok(123), false).unwrap(), 123);
+    let summary = batch.finish().unwrap_err().to_string();
+    assert!(summary.contains("Synced 1") && summary.contains("old.zip"));
+    assert!(DictionaryBatch::default().record("cancel.zip", Err(anyhow!("cancelled")), true).is_err());
+}
+
 /// 1-click "Send Yomitan Dictionaries to Mobile" (`POST /api/upload-dictionary?filename=<dict.zip>`).
 pub async fn transfer_dictionaries(
     app: &AppHandle,
@@ -1145,7 +1185,7 @@ pub async fn transfer_dictionaries(
 
     let batch_started = Instant::now();
     let mut batch_bytes_done: u64 = 0;
-    let mut sent = 0usize;
+    let mut batch = DictionaryBatch::default();
     for (idx, zip_path) in zips.into_iter().enumerate() {
         let fname = zip_path
             .file_name()
@@ -1162,7 +1202,7 @@ pub async fn transfer_dictionaries(
             batch_total_bytes,
             batch_started,
         };
-        match stream_file_to_endpoint(
+        let transfer = stream_file_to_endpoint(
             app,
             &endpoint,
             &zip_path,
@@ -1173,45 +1213,12 @@ pub async fn transfer_dictionaries(
             st.mobile_transfer_cancel.clone(),
             &batch_ctx,
         )
-        .await
-        {
-            Ok(sent_sz) => {
-                batch_bytes_done = batch_bytes_done.saturating_add(sent_sz);
-                sent += 1;
-            }
-            Err(e) => {
-                let is_cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
-                let _ = app.emit(
-                    "mobile-transfer-progress",
-                    MobileTransferProgress {
-                        file_name: fname,
-                        series_name: "Yomitan Dictionaries".into(),
-                        file_index: idx + 1,
-                        total_files: total,
-                        bytes_sent: 0,
-                        total_bytes: 0,
-                        pct: 0.0,
-                        batch_bytes_sent: batch_bytes_done,
-                        batch_total_bytes,
-                        batch_pct: if batch_total_bytes > 0 {
-                            (batch_bytes_done as f64 / batch_total_bytes as f64) * 100.0
-                        } else {
-                            0.0
-                        },
-                        mbps: 0.0,
-                        eta_secs: None,
-                        ep_key: None,
-                        device_name: device_name.clone(),
-                        kind: "dictionaries".into(),
-                        stage: if is_cancelled { "cancelled" } else { "error" }.into(),
-                        message: Some(e.to_string()),
-                    },
-                );
-                return Err(e);
-            }
-        }
+        .await;
+        let cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
+        batch_bytes_done = batch_bytes_done.saturating_add(batch.record(&fname, transfer, cancelled)?);
     }
 
+    let outcome = batch.finish();
     remember_mobile_device(&st.db(), &norm_base);
     let _ = app.emit(
         "mobile-transfer-progress",
@@ -1231,11 +1238,14 @@ pub async fn transfer_dictionaries(
             ep_key: None,
             device_name,
             kind: "dictionaries".into(),
-            stage: "done".into(),
-            message: Some(format!("Synced {sent} dictionary archive(s)")),
+            stage: if outcome.is_ok() { "done" } else { "error" }.into(),
+            message: Some(match &outcome {
+                Ok(sent) => format!("Synced {sent} dictionary archive(s)"),
+                Err(error) => error.to_string(),
+            }),
         },
     );
-    Ok(sent)
+    outcome
 }
 
 fn export_words(conn: &Connection) -> Result<Vec<Value>> {
