@@ -147,6 +147,7 @@ pub struct MobileSyncStateReport {
     pub pushed_words: usize,
     pub linked_anilist: bool,
     pub anilist_warning: Option<String>,
+    pub sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1087,7 +1088,10 @@ pub async fn transfer_episodes(
             message: Some("Syncing watch progress & saved words…".into()),
         });
         match sync_mobile_state(app, st, &norm_base).await {
-            Ok(report) => (Some(report), None),
+            Ok(report) => {
+                let error = report.sync_error.clone();
+                (Some(report), error)
+            },
             Err(error) => (None, Some(error.to_string())),
         }
     } else {
@@ -1811,7 +1815,9 @@ pub async fn sync_mobile_state(
     }
 
     if !step_errors.is_empty() {
-        bail!("{}", step_errors.join(" "));
+        // Transport failures before connecting still return Err. Once steps
+        // have run, retain successful counts and any separate link warning.
+        report.sync_error = Some(step_errors.join(" "));
     }
 
     Ok(report)

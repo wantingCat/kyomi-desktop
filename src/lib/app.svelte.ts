@@ -16,7 +16,7 @@ import {
   type UnmatchedGroup,
 } from "./api";
 import { clearCachedMediaDetails, getCachedOrLoadMediaDetail } from "./mediaDetail.svelte";
-import { nextEpisodeStatus } from "./mobileTransfer";
+import { nextEpisodeStatus, syncFeedback } from "./mobileTransfer";
 import { updater } from "./updater.svelte";
 
 interface PlaybackPrefs {
@@ -845,16 +845,19 @@ class AppStore {
         rep.skippedFiles > 0
           ? ` (skipped ${rep.skippedFiles} identical file${rep.skippedFiles === 1 ? "" : "s"} already on device)`
           : "";
+      const partial = rep.syncReport?.syncError ? syncFeedback(rep.syncReport) : null;
       const note = `Transferred ${rep.uploadedFiles} file${rep.uploadedFiles === 1 ? "" : "s"} to ${opts.deviceLabel || "Kyomi Mobile"}${skipPart}!` +
-        (rep.syncReport?.anilistWarning ? " " + rep.syncReport.anilistWarning : "");
+        (!partial && rep.syncReport?.anilistWarning ? " " + rep.syncReport.anilistWarning : "");
       this.mobileTransfer = {
         ...this.mobileTransfer,
         active: false,
         cancelling: false,
         lastNote: note,
-        lastError: rep.syncError,
+        lastError: partial?.message ?? rep.syncError,
       };
-      if (rep.syncError) {
+      if (partial) {
+        this.toast(note + " " + partial.message, partial.level, partial.duration);
+      } else if (rep.syncError) {
         this.toast(note + " Sync incomplete. " + rep.syncError, "error", 10000);
       } else {
         this.toast(note, "info", 6000);

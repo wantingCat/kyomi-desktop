@@ -210,7 +210,8 @@
     try {
       const base = mobile.baseUrl;
       const feedback = syncFeedback(await api.mobileSyncState(base));
-      localNote = feedback.message;
+      if (feedback.level === "error") localError = feedback.message;
+      else localNote = feedback.message;
       app.toast(feedback.message, feedback.level, feedback.duration);
       await refreshDevice(base);
     } catch (e) {

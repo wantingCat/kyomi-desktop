@@ -150,3 +150,62 @@ it("shows how many imports finished before stopping the dictionary queue", async
   expect(app.mobileTransfer.lastError).toBeNull();
   expect(toast).toHaveBeenCalledWith(summary, "info", 6500);
 });
+
+
+it.each(["settings", "picker"])("%s retains counts and both errors on partial sync", async screen => {
+  mockIPC(cmd => {
+    switch (cmd) {
+      case "mobile_discover": return phone;
+      case "mobile_discover_all": return [phone];
+      case "mobile_sync_state": return {
+        protocolVersion: 2, pulledProgress: 2, pushedProgress: 3, pulledWords: 0, pushedWords: 0,
+        linkedAnilist: false, anilistWarning: warning, syncError: "Could not read saved words.",
+      };
+      case "mobile_status": return phone;
+      default: return {};
+    }
+  }, { shouldMockEvents: true });
+  const toast = vi.spyOn(app, "toast").mockImplementation(() => {});
+  const target = document.body.appendChild(document.createElement("div"));
+  const view = screen === "settings" ? mount(Settings, { target }) : mount(Picker, {
+    target, props: {
+      detail: { episodeList: [] } as unknown as MediaDetail, title: "Show", onclose: () => {},
+    },
+  });
+  try {
+    if (screen === "settings") button("Find Device")!.click();
+    await vi.waitFor(() => expect(button("Sync Progress & Words")).toBeDefined());
+    button("Sync Progress & Words")!.click();
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledWith(
+      expect.stringContaining("Could not read saved words."), "error", 10000,
+    ));
+    const message = toast.mock.calls.at(-1)?.[0];
+    expect(message).toContain(warning);
+    expect(message).toContain("progress (\u21932 / \u21913)");
+  } finally {
+    await unmount(view);
+  }
+});
+
+it("retains partial results after automatic episode sync", async () => {
+  const failure = "Could not read saved words.";
+  mockIPC(cmd => {
+    if (cmd !== "mobile_transfer_episodes") return {};
+    return {
+      uploadedFiles: 1, skippedFiles: 0, syncError: failure,
+      syncReport: {
+        protocolVersion: 2, pulledProgress: 1, pushedProgress: 3, pulledWords: 0, pushedWords: 0,
+        linkedAnilist: false, anilistWarning: warning, syncError: failure,
+      },
+    };
+  });
+  const toast = vi.spyOn(app, "toast").mockImplementation(() => {});
+  await app.startMobileEpisodeTransfer({
+    detail: { anilistId: 10 } as MediaDetail, title: "Show", baseUrl: phone.baseUrl,
+    deviceLabel: "Phone", items: [], skipExisting: true,
+  });
+  expect(app.mobileTransfer.lastNote).toContain("Transferred 1 file");
+  expect(app.mobileTransfer.lastError).toContain(warning);
+  expect(app.mobileTransfer.lastError).toContain(failure);
+  expect(toast).toHaveBeenCalledWith(expect.stringContaining("progress (\u21931 / \u21913)"), "error", 10000);
+});

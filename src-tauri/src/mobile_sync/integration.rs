@@ -308,3 +308,54 @@ async fn cancelling_during_import_counts_the_receipt_and_stops_the_queue() {
     assert_eq!(log.last().unwrap().stage, "cancelled");
     assert!(log.iter().all(|event| event.file_index <= 1));
 }
+
+#[tokio::test]
+async fn partial_sync_reports_both_failures_and_progress() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    db::set_setting(&st.db(), "anilist.token", "test").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        for (method, status, body) in [
+            (
+                "GET /api/status",
+                200,
+                r#"{"app":"Kyomi","protocolVersion":2}"#,
+            ),
+            ("GET /api/sync/progress", 200, r#"{"items":[]}"#),
+            ("POST /api/sync/progress", 200, r#"{"updated":3}"#),
+            ("GET /api/sync/words", 500, "{}"),
+            ("POST /api/sync/anilist-auth", 503, "{}"),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(method), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let result = sync_mobile_state(&Recorder::default(), &st, &url).await;
+    peer.await.unwrap();
+    let wire = serde_json::to_value(result.unwrap()).unwrap();
+    assert_eq!(wire["pushedProgress"], 3);
+    assert!(wire["anilistWarning"].as_str().unwrap().contains("AniList"));
+    assert!(wire["syncError"].as_str().unwrap().contains("words"));
+}

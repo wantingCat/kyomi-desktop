@@ -23,13 +23,17 @@ export function nextEpisodeStatus(
 // Keep the completed local sync visible even if linking AniList failed.
 export function syncFeedback(report: MobileSyncStateReport) {
   const legacy = report.protocolVersion < 2;
+  const prefix = report.syncError ? "Sync incomplete. Confirmed" : "Synced";
   const summary = legacy
     ? "Update Kyomi Mobile to enable two-way progress and vocabulary sync."
-    : `Synced progress (\u2193${report.pulledProgress} / \u2191${report.pushedProgress}) and words (\u2193${report.pulledWords} / \u2191${report.pushedWords}).`;
+    : `${prefix} progress (\u2193${report.pulledProgress} / \u2191${report.pushedProgress}) and words (\u2193${report.pulledWords} / \u2191${report.pushedWords}).`;
   const link = report.anilistWarning || (report.linkedAnilist ? "Linked AniList!" : "");
+  const level: "error" | "warn" | "info" = report.syncError
+    ? "error"
+    : legacy || report.anilistWarning ? "warn" : "info";
   return {
-    message: [summary, link].filter(Boolean).join(" "),
-    level: legacy || report.anilistWarning ? "warn" as const : "info" as const,
-    duration: report.anilistWarning ? 10000 : 5500,
+    message: [summary, report.syncError, link].filter(Boolean).join(" "),
+    level,
+    duration: level === "info" ? 5500 : 10000,
   };
 }

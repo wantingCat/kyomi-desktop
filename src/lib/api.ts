@@ -681,6 +681,7 @@ export interface MobileSyncStateReport {
   pushedWords: number;
   linkedAnilist: boolean;
   anilistWarning: string | null;
+  syncError: string | null;
 }
 
 export interface MobileTransferReport {
