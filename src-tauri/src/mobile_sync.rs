@@ -628,6 +628,29 @@ fn build_series_metadata_payload(conn: &Connection, anilist_id: i64, clean_serie
     })
 }
 
+struct UploadReceipt {
+    bytes: u64,
+    unchanged: bool,
+}
+
+impl UploadReceipt {
+    fn from_response(bytes: u64, response: Option<Value>) -> Self {
+        // Legacy devices confirm success without a comparison result.
+        let unchanged = response.as_ref().and_then(|body| body["unchanged"].as_bool()).unwrap_or(false);
+        Self { bytes, unchanged }
+    }
+}
+
+#[test]
+fn only_a_confirmed_identical_upload_is_counted_as_skipped() {
+    for body in [None, Some(json!({"ok":true})), Some(json!({"unchanged":false}))] {
+        assert!(!UploadReceipt::from_response(5, body).unchanged);
+    }
+    let identical = UploadReceipt::from_response(5, Some(json!({"unchanged":true})));
+    assert!(identical.unchanged);
+    assert_eq!(identical.bytes, 5);
+}
+
 async fn stream_file_to_endpoint(
     app: &AppHandle,
     endpoint_url: &str,
@@ -638,7 +661,7 @@ async fn stream_file_to_endpoint(
     total_files: usize,
     cancel: Arc<AtomicBool>,
     batch: &BatchTransferCtx,
-) -> Result<u64> {
+) -> Result<UploadReceipt> {
     if cancel.load(Ordering::SeqCst) {
         bail!("Transfer cancelled");
     }
@@ -764,6 +787,12 @@ async fn stream_file_to_endpoint(
         bail!("Mobile device returned HTTP {status} for {display_file_name}: {err_txt}");
     }
 
+    let reply = if endpoint_url.ends_with("&skipIdentical=true") {
+        resp.json::<Value>().await.ok()
+    } else {
+        None
+    };
+    let receipt = UploadReceipt::from_response(total_bytes, reply);
     let batch_sent_after = batch.batch_bytes_before.saturating_add(total_bytes);
     let (batch_pct, mbps, eta_secs) = compute_batch_metrics(
         batch_sent_after,
@@ -788,12 +817,12 @@ async fn stream_file_to_endpoint(
             ep_key: batch.ep_key.clone(),
             device_name: batch.device_name.clone(),
             kind: batch.kind.clone(),
-            stage: "completed".into(),
-            message: Some("Transferred ✓".into()),
+            stage: if receipt.unchanged { "skipped" } else { "completed" }.into(),
+            message: Some(if receipt.unchanged { "Already on device" } else { "Transferred" }.into()),
         },
     );
 
-    Ok(total_bytes)
+    Ok(receipt)
 }
 
 /// Stream selected episodes + paired `.ja.srt`/`.ja.ass` sidecar subtitles directly to Kyomi Mobile (iOS & Android)!
@@ -996,9 +1025,13 @@ pub async fn transfer_episodes(
         )
         .await
         {
-            Ok(sent_sz) => {
-                batch_bytes_done = batch_bytes_done.saturating_add(sent_sz);
-                uploaded_files += 1;
+            Ok(receipt) => {
+                batch_bytes_done = batch_bytes_done.saturating_add(receipt.bytes);
+                if receipt.unchanged {
+                    skipped_files += 1;
+                } else {
+                    uploaded_files += 1;
+                }
             }
             Err(e) => {
                 let is_cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
@@ -1216,7 +1249,7 @@ pub async fn transfer_dictionaries(
         )
         .await;
         let cancelled = st.mobile_transfer_cancel.load(Ordering::SeqCst);
-        batch_bytes_done = batch_bytes_done.saturating_add(batch.record(&fname, transfer, cancelled)?);
+        batch_bytes_done = batch_bytes_done.saturating_add(batch.record(&fname, transfer.map(|r| r.bytes), cancelled)?);
     }
 
     let outcome = batch.finish();

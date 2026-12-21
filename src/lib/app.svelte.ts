@@ -16,6 +16,7 @@ import {
   type UnmatchedGroup,
 } from "./api";
 import { clearCachedMediaDetails, getCachedOrLoadMediaDetail } from "./mediaDetail.svelte";
+import { nextEpisodeStatus } from "./mobileTransfer";
 import { updater } from "./updater.svelte";
 
 interface PlaybackPrefs {
@@ -443,17 +444,8 @@ class AppStore {
       const cur = this.mobileTransfer;
       const nextEpStates = { ...cur.epStates };
       if (p.epKey) {
-        const isSub = /\.(srt|ass|ssa|vtt|sub|sup)$/i.test(p.fileName);
-        if (p.stage === "skipped") {
-          nextEpStates[p.epKey] = { status: "skipped", pct: 100 };
-        } else if (p.stage === "uploading") {
-          const prev = nextEpStates[p.epKey];
-          if (!isSub || prev?.status !== "done") {
-            nextEpStates[p.epKey] = { status: "uploading", pct: p.pct };
-          }
-        } else if (p.stage === "completed") {
-          nextEpStates[p.epKey] = { status: "done", pct: 100 };
-        }
+        const status = nextEpisodeStatus(nextEpStates[p.epKey], p);
+        if (status) nextEpStates[p.epKey] = status;
       }
       const terminal = p.stage === "done" || p.stage === "cancelled" || p.stage === "error";
       this.mobileTransfer = {
