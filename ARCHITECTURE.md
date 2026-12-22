@@ -15,6 +15,7 @@ Kyomi indexes local video files, associates them with AniList media, launches a 
 | Find a device or diagnose a partial transfer | [Wi-Fi](docs/architecture/wifi-transfer.md) · [HTTP contract](docs/contracts/desktop-mobile-protocol.md) |
 | Prepare and verify a change | [Tests](docs/development/testing.md) · [Build and release](docs/development/build-and-release.md) · [Conventions](docs/development/coding-conventions.md) |
 | Understand previous tradeoffs and open risks | [Decisions](docs/decisions/README.md) · [Stabilization](docs/stabilization.md) |
+| Plan maintenance after stabilization | [Technical debt](docs/technical-debt.md) |
 
 For agent instructions start at [AGENTS.md](AGENTS.md). Paths in prose are relative to this repository root unless stated otherwise. The two contracts are mirrored in both projects. Review both implementations before changing them.
 
