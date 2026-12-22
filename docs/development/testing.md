@@ -15,7 +15,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 | Jimaku and local subtitles | `cargo test --manifest-path src-tauri/Cargo.toml --lib subtitles::` | Include search, extraction, rejection without writes and neighboring episode |
 | LAN client | `cargo test --manifest-path src-tauri/Cargo.toml --lib mobile_sync::` | Exercise timeout, non-success response, late receipt and partial state |
 | Database and list sync | Full library suite with old DB fixtures | Inspect reopened data, backup round trip and pending mutation on failure |
-| Bundled player | Rebuild the native executable and launch it | Check playback, live lookup and resume. Cargo does not compile the Qt test surface |
+| Bundled player | Rebuild the native executable and launch it | Check playback, live lookup and resume. Cargo does not compile or test the C++/Qt player |
+
+[build-player.ps1](../../scripts/build-player.ps1) smoke-tests the staged player with `--version` and `--warmup`. Neither invocation plays media. Verify playback, subtitles and player communication separately with a disposable video.
 
 [Vitest files](../../src/lib/__tests__) and [Rust integration scenarios](../../src-tauri/src/mobile_sync/integration.rs) cover different layers. Compare [shared fixtures](../../src-tauri/tests/fixtures) with Mobile. The script below compares episode identity only. Run the local subtitle regression suites for timing and cue changes.
 

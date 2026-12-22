@@ -47,6 +47,6 @@ All eight entries are **open** at this baseline. The order below groups related 
 
 ## Evidence and closure
 
-The prior review reported 69 passing cases in an existing Rust test binary and one ignored peer test. It did not establish a fresh full build or physical Wi-Fi verification. Run [the current test plan](development/testing.md) against the actual working tree.
+The prior review ran an existing Desktop Rust library test binary with the `subtitles::` and `mobile_sync::` filters. Of the 70 selected tests, 69 passed and the Flutter-driven `resend_with_active_retime` peer was ignored. The binary's full inventory at this baseline was 179 tests (178 active, one ignored). Listing tests establishes the count only. The review did not run the full suite, rebuild the binary or verify physical Wi-Fi. Run [the current test plan](development/testing.md) against the actual working tree.
 
 For each change record the failing scenario, expected result, regression test name, fix commit, suites run and remaining device checks. Keep a risk open when only the happy path passes. If a hypothesis is disproved, record the exact fixture and the guard preventing it. Avoid real accounts, private libraries and production releases during reproduction.
