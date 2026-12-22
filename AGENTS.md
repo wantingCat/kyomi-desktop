@@ -1,5 +1,5 @@
 ---
-description: Guidelines for writing Kyomi Desktop changelogs and release notes in plain, user-facing English.
+description: Kyomi Desktop development, documentation, verification and user-facing release notes.
 ---
 
 # Kyomi Desktop Agent Rules
@@ -42,6 +42,12 @@ This is Kyomi Desktop. The companion is Kyomi Mobile (often checked out as `../a
 - Keep local subtitle offsets and selections on ordinary progress sync. A replacement can invalidate timing only for the intended video and language. Check crash recovery between filesystem and database changes.
 - Preserve confirmed partial successes and report failures separately. A transfer can finish sending bytes before the phone finishes importing. Test delayed responses and cancellation.
 - Keep explicit user choices intact across asynchronous refreshes. Check persisted settings as well as visible state.
+
+## Verify runtime behavior before documenting it
+
+- Trace a real entry point to the implementation and its observable effect. Check the caller, registration, defaults, feature flags and platform conditions. A function name, comment, enum variant or test double alone cannot establish reachability.
+- For Desktop, follow a UI action through the API and registered Tauri command, or start from setup for a background worker. For shared state, find who populates it and who consumes it. For native playback, verify which executable and arguments the launch path actually selects.
+- Link the relevant source. Distinguish active behavior from legacy code, intended policy and unverified hypotheses. Say what was inspected, built or actually run. For test counts include filters and skips. Record maintenance candidates in [technical debt](docs/technical-debt.md) and user-facing regressions in [stabilization](docs/stabilization.md).
 
 ## Keep the next session useful
 
