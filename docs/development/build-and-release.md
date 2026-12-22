@@ -10,8 +10,9 @@ Use [package scripts](../../package.json), [Tauri configuration](../../src-tauri
 
 ## Publication boundaries
 
-- Pull requests and pushes to `main` run verification and a Windows build in CI.
-- [Release workflow](../../.github/workflows/release.yml) listens to `v*` tag pushes and manual dispatch. It checks signing configuration, uses the [release override](../../src-tauri/tauri.release.conf.json) and publishes release assets. Manual dispatch includes a tag input. Review it before running.
+- Pull requests and pushes to `main` trigger [Windows CI](../../.github/workflows/ci.yml). It runs the frontend checks and `cargo test --lib`, stages Kyomi Player and builds an NSIS installer without publishing a release.
+- The [release workflow](../../.github/workflows/release.yml) runs on `v*` tag pushes or manual dispatch. It runs `npm run check` and `npm test` but omits `cargo test --lib`. Verify the Rust suite for the intended commit before release. It checks signing configuration, builds with the [release override](../../src-tauri/tauri.release.conf.json) and publishes release assets.
+- Manual dispatch defaults the `tag` input to `v1.0.0`. Check the selected Git ref and intended tag before running. The workflow gives a selected tag ref precedence over the input.
 - For an authorized release check version agreement, generated installer, signatures, updater metadata and user-facing notes against [agent rules](../../AGENTS.md). Do not include signing material in tickets or logs. A change to Mobile can have different publication consequences.
 
 [Architecture map](../../ARCHITECTURE.md) · [Open risks](../stabilization.md)
