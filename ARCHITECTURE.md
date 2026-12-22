@@ -34,8 +34,8 @@ flowchart LR
   State <-->|events| UI
 ```
 
-1. [main.rs](src-tauri/src/main.rs) enters [lib.rs](src-tauri/src/lib.rs). Tauri setup opens `kyomi.db`, manages an `Arc<AppState>` and grants the configured library paths to the asset scope. [service.rs](src-tauri/src/service.rs) owns shared state, including DB access and active player handles.
-2. Existing folders can trigger a startup scan. Setup starts watching, automatic backups, AniList sync, Jimaku retries, qBittorrent progress, RSS and storage workers. It schedules player standby and initializes the quick dictionary. These can operate independently of an open feature screen.
+1. [main.rs](src-tauri/src/main.rs) enters [lib.rs](src-tauri/src/lib.rs). Tauri setup opens `kyomi.db` and manages an [AppState](src-tauri/src/service.rs) shared by the services. It allows the app's images and audio cache directories in the asset scope. Despite its name, [allow_all_library_folders_in_scope](src-tauri/src/commands/mod.rs) adds only individual local cover, banner and logo files with recognized image extensions from `media`. Library folders receive no blanket access from that helper.
+2. Existing folders can trigger a startup scan. Setup starts watching, automatic backups, AniList sync, Jimaku retries, qBittorrent progress, RSS and storage workers. It schedules a short-lived [player warmup](docs/architecture/player.md) and initializes the quick dictionary. These can operate independently of an open feature screen.
 3. [The layout](src/routes/+layout.svelte) runs `app.init()` for normal routes. The quick dictionary has a separate path. [app.svelte.ts](src/lib/app.svelte.ts) coordinates UI state and transfers. Follow [api.ts](src/lib/api.ts) to [commands](src-tauri/src/commands) and the invoke handler in `lib.rs`. Check both serialized field names and event listeners if UI state diverges from the database.
 4. Closing a window and exiting the app can have different effects. Check tray handling and the safety copy in `lib.rs` before changing shutdown or cleanup.
 
@@ -45,11 +45,12 @@ Paths below `src-tauri/src/` unless indicated.
 
 | Area | Start here | Follow through |
 |---|---|---|
-| Scan and match | `scan.rs`, `watcher.rs` | `parser.rs` extracts release information, `matcher.rs` helps associate media, `db.rs` stores the results. Distinguish an unmatched group from a missing file. |
+| Scan and match | `scan.rs`, `watcher.rs` | `parser.rs` extracts release information, `matcher.rs` helps associate media and `db.rs` stores the results. The [Needs review page](src/routes/review/+page.svelte) lets users resolve library matches. |
 | Discover and display | `commands/catalog.rs`, `providers.rs` | `franchise.rs`, `src/routes/discover`, `src/routes/calendar` and `src/lib/mediaDetail.svelte.ts` |
 | Acquire and remove media | `commands/downloader.rs` | `indexers.rs`, `qbit.rs` and `qbit/` for searches, RSS and downloads. Check `storage.rs` for automatic removal, protection and queued work. |
 | Playback and subtitles | `player.rs`, `subtitles.rs` | Submodules, `player_bridge.rs` and [the bundled player](kyomi-player/src). Desktop and the player have different process lifetimes. |
-| Study | `commands/immersion.rs`, `commands/study.rs` | `dictionary.rs`, `quick_dict.rs`, `anki.rs`, `src/lib/srs.ts` and the immersion, review and study routes |
+| Study and statistics | `commands/immersion.rs`, `commands/study.rs` | [Study](src/routes/study), `src/lib/srs.ts` and [Stats](src/routes/stats). The [immersion route](src/routes/immersion/+page.svelte) redirects to `/stats`. |
+| Lookups and mining | [Quick Dictionary](src/routes/quick-dict), `commands/anki.rs` | `quick_dict.rs` and `dictionary.rs` handle lookups, `audio.rs` provides pronunciation audio and `anki.rs` handles Anki integration. |
 | Data portability | `commands/settings.rs`, `commands/mobile.rs` | `backup.rs` and `backup/` handle backup operations. `mobile_sync.rs` exchanges selected data independently. |
 
 A useful debugging path is to identify the first wrong value at an interface. For a wrong episode inspect the local file association, selected subtitle key, queued transfer name and phone interpretation in that order. For stale UI inspect the persisted result, event emission and active selection before adding another refresh.

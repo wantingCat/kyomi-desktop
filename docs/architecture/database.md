@@ -10,6 +10,7 @@
 | Subtitle availability | `linked_subtitles`, `jimaku_cache`, `jimaku_retry_queue` | Originals, retimed outputs and adjacent files on disk |
 | External list | `anilist_entries`, `anilist_scrobble_queue` | Cached remote state and outstanding local intent |
 | Study | `immersion_words`, `immersion_contexts`, `immersion_sessions`, `study_scores`, `anki_mined_cards` | Separate dictionary data and external Anki state |
+| Preferences and integration state | `settings` | Key/value store including `pref.quick_dict_shortcut` and `pref.mobile_last_url`. Sensitive keys are filtered on export. |
 | Storage policy | `storage_protected_media`, `storage_auto_delete_queue` | Verify ownership before file removal |
 
 ## Transactions and time
@@ -17,6 +18,10 @@
 [AppState](../../src-tauri/src/service.rs) owns a mutex-protected writer and pooled reads. `db_read()` may also use an ephemeral connection or fall back to a writer guard. Do not acquire a second guard while holding the first. Extract values, release the guard, perform slow work and recheck state before publishing results. Use the same transaction for related writes.
 
 The watch key combines AniList ID and string episode key. Positions and durations here are seconds. Version 7 added millisecond clocks alongside legacy seconds. Read `COALESCE(updated_at_ms, updated_at * 1000)` and the corresponding watched clock when comparing LAN updates. Keep units explicit when writing both representations.
+
+## Backup coverage
+
+[Backup and snapshot](../../src-tauri/src/backup.rs) define the JSON export. It includes filtered settings, libraries, watched rows, resume progress, track preferences, manual matches, indexers and protected media IDs. It excludes `immersion_*` tables, `study_scores`, `anki_mined_cards` and `linked_subtitles`. Restoring track preferences therefore cannot reconstruct subtitle links. Verify these boundaries before relying on an export for migration.
 
 ## Changing persisted state
 

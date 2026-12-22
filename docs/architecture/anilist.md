@@ -1,6 +1,8 @@
 # Desktop AniList reconciliation
 
-[AniList operations](../../src-tauri/src/anilist_sync.rs) include OAuth or pasted token connection, account lookup, a cached list, mutation queue and background synchronization. Catalog metadata and a user's list entry have different lifetimes. A media match does not imply account access.
+Desktop exposes OAuth through [anilist_start_oauth](../../src-tauri/src/commands/settings.rs). The [OAuth flow](../../src-tauri/src/anilist_sync.rs) calls `connect_with_token` internally after receiving a token. Manual token entry is available on Mobile only.
+
+The service also handles account lookup, a cached list, mutation queue and background synchronization. Catalog metadata and a user's list entry have different lifetimes. A media match does not imply account access.
 
 ## How progress moves
 

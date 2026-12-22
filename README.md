@@ -52,7 +52,7 @@ Most Japanese learners spend **days** duct-taping an immersion setup together �
 - **Unified Cinema Player** — Clean edge-to-edge player with hover dictionary popups, furigana toggle, pitch accent, docked subtitle transcript, live `+ Anki` mining (`E`), and OP/ED skip (`Tab`).
 - **Built-In Study Hub** — Review your looked-up anime words with zero-config spaced repetition (**Self-Test**), drill **Hiragana & Katakana** by row (**Kana Practice**), or defend the neon skyline in **Kotoba Rush**, all with working Japanese pronunciation audio.
 - **Full Anki Mining (Optional)** — 1-click **Animecards** setup (Vocab Cards or Sentence Cards) with automatic scene screenshots, anime dialogue audio clips, and a post-episode recap modal to preview or edit cards.
-- **Global Quick Dictionary** — Press `Ctrl+Alt+D` from anywhere on Windows to pop open a fast bottom-right Japanese dictionary with romaji-to-kana conversion, pronunciation audio, and `+ Anki` mining.
+- **Global Quick Dictionary** — Press `Alt+Shift+D` (default) from anywhere on Windows to pop open a fast bottom-right Japanese dictionary with romaji-to-kana conversion, pronunciation audio, and `+ Anki` mining.
 - **Storage Management** — See disk usage per show, clean up watched episodes safely via Recycle Bin, or enable optional auto-cleanup after watching.
 - **Smart Batch Downloads (Optional)** — Connect local **qBittorrent** + user-configured **RSS 2.0 / Torznab** feeds with **SeaDex** badges to grab partial batches (`Next 3` / `Next 10`) and start watching Episode 1 while the rest downloads in order.
 - **1-Click Kyomi Mobile Sync** — Send episodes, retimed `.ja` subtitles, and Yomitan dictionaries to **Kyomi Mobile** (iOS & Android) over Wi-Fi and sync progress both ways.
@@ -120,7 +120,7 @@ Connect local **AnkiConnect** in Settings or during first-time setup:
 
 ---
 
-### 6. Global Quick Dictionary (`Ctrl+Alt+D`)
+### 6. Global Quick Dictionary (`Alt+Shift+D` by default)
 
 Look up any Japanese word from anywhere on Windows — while reading manga, browsing the web, or playing visual novels — without switching windows. Supports Japanese IME, automatic romaji-to-hiragana conversion, cached `🔊` pronunciation audio, Vocabulary Bank tracking, and 1-click `+ Anki` mining.
 
