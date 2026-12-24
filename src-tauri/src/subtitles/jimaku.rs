@@ -120,7 +120,7 @@ fn link_downloads(conn: &Connection, id: i64, requested: &str, updates: Vec<Pend
 }
 
 mod identity;
-use identity::SeriesIdentity;
+pub(super) use identity::SeriesIdentity;
 
 #[cfg(test)]
 fn single_matches(stem: &str, key: &str, season: Option<i64>, titles: &[String]) -> bool {
@@ -1430,4 +1430,210 @@ async fn fractional_jimaku_names_never_rank_or_install_as_episode_five_or_wrong_
         episode_subtitle_paths(&state.db(), 1, "25"),
         vec![dir.path().join("25.ja.srt").to_string_lossy().to_string()]
     );
+}
+
+#[tokio::test]
+async fn rejected_season_never_reenters_through_offset_fallback_across_search_download_zip_and_heal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::open(&dir.path().join("kyomi.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO libraries(id,name,created_at) VALUES(1,'test',0);
+         INSERT INTO media(anilist_id,title_romaji,format,fetched_at) VALUES(10,'Show','TV',0);
+         INSERT INTO media(anilist_id,title_romaji,format,fetched_at) VALUES(11,'SpecialShow','OVA',0);
+         INSERT INTO settings(key,value) VALUES('pref.jimaku_api_key','test-key');
+         INSERT INTO episodes(anilist_id,ep_key,number,tvdb_season,tvdb_episode,absolute_number,is_special)
+         VALUES(10,'1',1,2,1,13,0);
+         INSERT INTO episodes(anilist_id,ep_key,number,tvdb_season,tvdb_episode,absolute_number,is_special)
+         VALUES(11,'1',1,0,1,NULL,0);",
+    )
+    .unwrap();
+
+    let ep1_video = dir.path().join("s2_ep1.mkv");
+    std::fs::write(&ep1_video, b"video").unwrap();
+    let ep1_sidecar = ep1_video.with_extension("ja.srt");
+    std::fs::write(&ep1_sidecar, b"orig-s2-ep1").unwrap();
+    db.execute(
+        "INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+         VALUES(1,?1,5,0,'{}',10,'1',0)",
+        params![ep1_video.to_string_lossy()],
+    )
+    .unwrap();
+    upsert_linked_subtitle(
+        &db,
+        10,
+        "1",
+        &ep1_sidecar.to_string_lossy(),
+        "ja",
+        false,
+        "sidecar",
+        false,
+        None,
+    )
+    .unwrap();
+
+    let s0_video = dir.path().join("s0_ep1.mkv");
+    std::fs::write(&s0_video, b"video").unwrap();
+    db.execute(
+        "INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+         VALUES(1,?1,5,0,'{}',11,'1',0)",
+        params![s0_video.to_string_lossy()],
+    )
+    .unwrap();
+
+    let entry = serde_json::json!({"id": 100, "name": "Show S2", "anilistId": 10});
+    let raw_files = serde_json::json!([
+        {"name": "Show.S01E13.srt", "url": "https://jimaku.cc/f/s01e13", "size": 100},
+        {"name": "Show.S03E13.srt", "url": "https://jimaku.cc/f/s03e13", "size": 100},
+        {"name": "Show.S01E02.srt", "url": "https://jimaku.cc/f/s01e02", "size": 100},
+        {"name": "Show.S01E13.zip", "url": "https://jimaku.cc/f/s01e13_zip", "size": 150},
+        {"name": "Show.S00E01.srt", "url": "https://jimaku.cc/f/s00e01", "size": 100},
+        {"name": "Show.S02E01.srt", "url": "https://jimaku.cc/f/s02e01", "size": 100},
+        {"name": "Show - 13.srt", "url": "https://jimaku.cc/f/abs13", "size": 100}
+    ]);
+    db.execute(
+        "INSERT INTO jimaku_cache(cache_key,payload,fetched_at) VALUES('entry:10',?1,?2),('files:100',?3,?2)",
+        params![entry.to_string(), now(), raw_files.to_string()],
+    )
+    .unwrap();
+
+    let state = AppState::new(db, dir.path().into(), crate::watcher::WatcherHandle::new().0);
+
+    // 1. Direct resolver and SeriesIdentity must agree on contradictory seasons and valid forms.
+    let target = KnownEpisodeTarget {
+        ep_key: "1".into(),
+        number: 1,
+        tvdb_season: Some(2),
+        tvdb_episode: Some(1),
+        absolute_number: Some(13),
+        video_path: ep1_video.to_string_lossy().into_owned(),
+    };
+    assert!(resolve_episode_target(Some(1), 13, &[target.clone()], 12).is_err());
+    assert!(resolve_episode_target(Some(3), 13, &[target.clone()], 12).is_err());
+    assert!(resolve_episode_target(Some(1), 2, &[target.clone()], 12).is_err());
+    assert!(resolve_episode_target(Some(0), 1, &[target.clone()], 12).is_err());
+    assert_eq!(resolve_episode_target(None, 13, &[target.clone()], 12).unwrap().0.ep_key, "1");
+    assert_eq!(resolve_episode_target(Some(2), 1, &[target.clone()], 12).unwrap().0.ep_key, "1");
+
+    let id_s2 = SeriesIdentity::load(&state.db_read(), 10).unwrap();
+    assert_eq!(id_s2.key("Show.S01E13").as_deref(), Some("S01E13"));
+    assert_eq!(id_s2.key("Show.S03E13").as_deref(), Some("S03E13"));
+    assert_eq!(id_s2.key("Show.S01E02").as_deref(), Some("S01E02"));
+    assert_eq!(id_s2.key("Show.S00E01").as_deref(), Some("S1"));
+    assert_eq!(id_s2.key("Show - 13").as_deref(), Some("1"));
+    assert_eq!(id_s2.key("Show.S02E01").as_deref(), Some("1"));
+    assert!(!id_s2.accepts("Show.S01E13", "1"));
+    assert!(!id_s2.accepts("Show.S03E13", "1"));
+    assert!(!id_s2.accepts("Show.S01E02", "1"));
+    assert!(!id_s2.accepts("Show.S01E02", "2"));
+    assert!(!id_s2.accepts("Show.S00E01", "1"));
+
+    let id_s0 = SeriesIdentity::load(&state.db_read(), 11).unwrap();
+    assert_eq!(id_s0.key("SpecialShow.S00E01").as_deref(), Some("1"));
+    assert!(id_s0.accepts("SpecialShow.S00E01", "1"));
+
+    // 2. Search ranking and prefetch reject contradictory seasons and preserve valid matches.
+    let res = jimaku_search_files(&state, 10, Some(1)).await.unwrap();
+    let item = |name: &str| res.files.iter().find(|f| f.name == name).unwrap();
+    for bad in ["Show.S01E13.srt", "Show.S03E13.srt", "Show.S01E02.srt", "Show.S01E13.zip", "Show.S00E01.srt"] {
+        let f = item(bad);
+        assert_eq!(f.detected_episode, None, "{bad}");
+        assert!(f.match_score < 0, "{bad} must be penalized for S2 ep 1, got {}", f.match_score);
+    }
+    for good in ["Show.S02E01.srt", "Show - 13.srt"] {
+        let f = item(good);
+        assert_eq!(f.detected_episode, Some(1.0), "{good}");
+        assert_eq!(f.match_score, 115, "{good}");
+    }
+    let only_bad: Vec<JimakuFileItem> = res
+        .files
+        .iter()
+        .filter(|f| f.name != "Show.S02E01.srt" && f.name != "Show - 13.srt")
+        .cloned()
+        .collect();
+    assert!(select_prefetch_candidate(&only_bad, &id_s2, 1).is_none());
+
+    // 3. Direct download and single-file ZIP reject contradictory seasons and preserve existing ep 1 sidecar.
+    for bad in ["Show.S01E13.srt", "Show.S03E13.srt", "Show.S01E02.srt", "Show.S00E01.srt"] {
+        assert!(
+            process_download(&state, 10, "1", bad, Some("srt".into()), b"wrong".to_vec(), false, false)
+                .await
+                .is_err(),
+            "direct {bad} must be rejected"
+        );
+        assert!(
+            process_download(&state, 10, "1", "pack.zip", None, single_entry_zip(bad, b"wrong"), false, false)
+                .await
+                .is_err(),
+            "zip {bad} must be rejected"
+        );
+    }
+    assert!(
+        process_download(&state, 10, "1", "Show.S01E13.zip", None, single_entry_zip("sub.ja.srt", b"wrong"), false, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&ep1_sidecar).unwrap(), b"orig-s2-ep1");
+    assert_eq!(
+        episode_subtitle_paths(&state.db(), 10, "1"),
+        vec![ep1_sidecar.to_string_lossy().to_string()]
+    );
+
+    // 4. Heal prunes contradictory-season and unmapped season-zero pack rows while preserving valid rows.
+    let pack_dir = dir.path().join("pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    for bad in ["Show.S01E13.srt", "Show.S03E13.srt", "Show.S01E02.srt", "Show.S00E01.srt"] {
+        let p = pack_dir.join(bad);
+        std::fs::write(&p, b"wrong").unwrap();
+        upsert_linked_subtitle(&state.db(), 10, "1", &p.to_string_lossy(), "ja", false, "jimaku", false, None)
+            .unwrap();
+    }
+    let valid_abs = pack_dir.join("Show - 13.srt");
+    let valid_s2 = pack_dir.join("Show.S02E01.srt");
+    std::fs::write(&valid_abs, b"abs").unwrap();
+    std::fs::write(&valid_s2, b"s2").unwrap();
+    upsert_linked_subtitle(&state.db(), 10, "1", &valid_abs.to_string_lossy(), "ja", false, "jimaku", false, None)
+        .unwrap();
+    upsert_linked_subtitle(&state.db(), 10, "1", &valid_s2.to_string_lossy(), "ja", false, "jimaku", false, None)
+        .unwrap();
+
+    let healed = candidate_subtitle_paths_for_episode(&state.db(), 10, "1");
+    for bad in ["Show.S01E13.srt", "Show.S03E13.srt", "Show.S01E02.srt", "Show.S00E01.srt"] {
+        assert!(
+            !healed.iter().any(|p| p.ends_with(bad)),
+            "heal must prune contradictory pack row {bad}, remaining: {healed:?}"
+        );
+    }
+    assert!(healed.iter().any(|p| p.ends_with("Show - 13.srt")));
+    assert!(healed.iter().any(|p| p.ends_with("Show.S02E01.srt")));
+    assert!(healed.iter().any(|p| p.ends_with("s2_ep1.ja.srt")));
+
+    // Unique TVDB season-zero mapping survives heal, direct download, and single-file ZIP.
+    let s0_pack = pack_dir.join("SpecialShow.S00E01.srt");
+    std::fs::write(&s0_pack, b"s0-pack").unwrap();
+    upsert_linked_subtitle(&state.db(), 11, "1", &s0_pack.to_string_lossy(), "ja", false, "jimaku", false, None)
+        .unwrap();
+    let healed_s0 = candidate_subtitle_paths_for_episode(&state.db(), 11, "1");
+    assert!(healed_s0.iter().any(|p| p.ends_with("SpecialShow.S00E01.srt")));
+
+    // Valid absolute-number, explicit correct season, and unique season-zero downloads still succeed.
+    process_download(&state, 10, "1", "Show - 13.srt", Some("srt".into()), b"abs-ok".to_vec(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&ep1_sidecar).unwrap(), b"abs-ok");
+    process_download(&state, 10, "1", "Show.S02E01.srt", Some("srt".into()), b"s2-ok".to_vec(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&ep1_sidecar).unwrap(), b"s2-ok");
+    process_download(&state, 10, "1", "pack.zip", None, single_entry_zip("Show - 13.srt", b"zip-abs-ok"), false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&ep1_sidecar).unwrap(), b"zip-abs-ok");
+    process_download(&state, 11, "1", "SpecialShow.S00E01.srt", Some("srt".into()), b"s0-ok".to_vec(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(s0_video.with_extension("ja.srt")).unwrap(), b"s0-ok");
+    process_download(&state, 11, "1", "pack.zip", None, single_entry_zip("SpecialShow.S00E01.srt", b"s0-zip-ok"), false, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(s0_video.with_extension("ja.srt")).unwrap(), b"s0-zip-ok");
 }

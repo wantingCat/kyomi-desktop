@@ -3,7 +3,7 @@ use super::*;
 // Search, direct downloads and one-file archives must all agree about the
 // target. A genuinely unnumbered file can still be selected manually.
 #[derive(Default)]
-pub(super) struct SeriesIdentity {
+pub(in crate::subtitles) struct SeriesIdentity {
     titles: Vec<String>,
     standalone: bool,
     targets: Vec<KnownEpisodeTarget>,
@@ -11,7 +11,7 @@ pub(super) struct SeriesIdentity {
 }
 
 impl SeriesIdentity {
-    pub(super) fn load(conn: &Connection, id: i64) -> Result<Self> {
+    pub(in crate::subtitles) fn load(conn: &Connection, id: i64) -> Result<Self> {
         let (titles, standalone) = conn.query_row(
             "SELECT title_romaji, title_english, title_native, format FROM media WHERE anilist_id = ?1",
             [id], |r| {
@@ -19,7 +19,7 @@ impl SeriesIdentity {
                 let format = r.get::<_,Option<String>>(3)?;
                 Ok((names.into_iter().flatten().collect(),matches!(format.as_deref(),Some("OVA"|"SPECIAL"))))
             }).optional()?.unwrap_or_default();
-        let (mut targets, offset, _) = load_series_targets(conn, id)?;
+        let (mut targets, mut offset, _) = load_series_targets(conn, id)?;
         // Include metadata for streaming episodes with no local video.
         let owned: HashSet<_> = targets.iter().map(|t| t.ep_key.clone()).collect();
         for (ep_key, tvdb_season, tvdb_episode, absolute_number, special) in
@@ -38,6 +38,14 @@ impl SeriesIdentity {
                     video_path: String::new(),
                 });
             }
+        }
+        if offset == 0 {
+            offset = targets
+                .iter()
+                .filter_map(|t| t.absolute_number.map(|abs| abs - t.number))
+                .filter(|&off| off > 0)
+                .min()
+                .unwrap_or(0);
         }
         Ok(Self {
             titles,
@@ -68,7 +76,7 @@ impl SeriesIdentity {
         }
     }
 
-    pub(super) fn accepts(&self, stem: &str, requested: &str) -> bool {
+    pub(in crate::subtitles) fn accepts(&self, stem: &str, requested: &str) -> bool {
         self.key(stem).is_none_or(|key| key == requested)
     }
 
@@ -107,8 +115,8 @@ impl SeriesIdentity {
                 }
                 if self.targets.iter().any(|t| {
                     t.tvdb_season == Some(season) && t.tvdb_episode == Some(n)
-                        || t.number == n && t.tvdb_season.is_some_and(|s| s != season)
-                }) {
+                }) || self.season_conflicts(season, Some(n))
+                {
                     return Some(format!("S{season:02}E{n:02}"));
                 }
             }
@@ -163,13 +171,29 @@ impl SeriesIdentity {
         None
     }
 
+    fn season_conflicts(&self, season: i64, episode: Option<i64>) -> bool {
+        let has_known_season = self.targets.iter().any(|t| t.tvdb_season.is_some());
+        if has_known_season && !self.targets.iter().any(|t| t.tvdb_season == Some(season)) {
+            return true;
+        }
+        if let Some(n) = episode {
+            let rel = (self.offset > 0 && n > self.offset).then_some(n - self.offset);
+            if self.targets.iter().any(|t| {
+                t.tvdb_season.is_some_and(|s| s != season)
+                    && (t.number == n || t.absolute_number == Some(n) || rel == Some(t.number))
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn format_fractional_key(&self, season: Option<i64>, ep: &str) -> String {
         if let Some(season) = season {
             if season == 0 {
                 return format!("S{ep}");
             }
-            let has_known_season = self.targets.iter().any(|t| t.tvdb_season.is_some());
-            if has_known_season && !self.targets.iter().any(|t| t.tvdb_season == Some(season)) {
+            if self.season_conflicts(season, None) {
                 return format!("S{season:02}E{ep}");
             }
         }
@@ -393,4 +417,83 @@ fn fractional_identity_forms_and_season_guards() {
     assert_eq!(s1.key("Show.23.976fps.ja"), None);
     assert_eq!(s1.key("Show.29.97fps.ja"), None);
     assert_eq!(s1.key("Show.v1.5.ja"), None);
+}
+
+#[test]
+fn rejected_season_does_not_fall_back_through_offset_or_multi_season_targets() {
+    let s2_only_ep1 = SeriesIdentity {
+        titles: vec!["Show".into()],
+        standalone: false,
+        targets: vec![KnownEpisodeTarget {
+            ep_key: "1".into(),
+            number: 1,
+            tvdb_season: Some(2),
+            tvdb_episode: Some(1),
+            absolute_number: Some(13),
+            video_path: String::new(),
+        }],
+        offset: 12,
+    };
+    assert_eq!(s2_only_ep1.key("Show.S01E13").as_deref(), Some("S01E13"));
+    assert_eq!(s2_only_ep1.key("Show.S03E13").as_deref(), Some("S03E13"));
+    assert_eq!(s2_only_ep1.key("Show.S01E02").as_deref(), Some("S01E02"));
+    assert_eq!(s2_only_ep1.key("Show.S00E01").as_deref(), Some("S1"));
+    assert_eq!(s2_only_ep1.key("Show - 13").as_deref(), Some("1"));
+    assert_eq!(s2_only_ep1.key("Show.S02E01").as_deref(), Some("1"));
+    assert_eq!(s2_only_ep1.key("Show.S02E13").as_deref(), Some("1"));
+    assert_eq!(s2_only_ep1.key("Show.S02E02").as_deref(), Some("2"));
+
+    // Multi-season AniList entry (cour 1 = TVDB S1, cour 2 = TVDB S2): S01E13 must not target ep 13.
+    let multi_cour = SeriesIdentity {
+        titles: vec!["Show".into()],
+        standalone: false,
+        targets: vec![
+            KnownEpisodeTarget {
+                ep_key: "1".into(),
+                number: 1,
+                tvdb_season: Some(1),
+                tvdb_episode: Some(1),
+                absolute_number: Some(1),
+                video_path: String::new(),
+            },
+            KnownEpisodeTarget {
+                ep_key: "13".into(),
+                number: 13,
+                tvdb_season: Some(2),
+                tvdb_episode: Some(1),
+                absolute_number: Some(13),
+                video_path: String::new(),
+            },
+        ],
+        offset: 0,
+    };
+    assert_eq!(multi_cour.key("Show.S01E13").as_deref(), Some("S01E13"));
+    assert_eq!(multi_cour.key("Show.S02E01").as_deref(), Some("13"));
+
+    // Ambiguous duplicate TVDB season-zero mapping must reject both regular targets.
+    let dup_s0 = SeriesIdentity {
+        titles: vec!["Show".into()],
+        standalone: false,
+        targets: vec![
+            KnownEpisodeTarget {
+                ep_key: "1".into(),
+                number: 1,
+                tvdb_season: Some(0),
+                tvdb_episode: Some(1),
+                absolute_number: None,
+                video_path: String::new(),
+            },
+            KnownEpisodeTarget {
+                ep_key: "2".into(),
+                number: 2,
+                tvdb_season: Some(0),
+                tvdb_episode: Some(1),
+                absolute_number: None,
+                video_path: String::new(),
+            },
+        ],
+        offset: 0,
+    };
+    assert!(!dup_s0.accepts("Show.S00E01", "1"));
+    assert!(!dup_s0.accepts("Show.S00E01", "2"));
 }

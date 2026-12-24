@@ -670,52 +670,9 @@ pub fn discover_existing_ja_sidecar(video_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn compute_prequel_offset(conn: &Connection, anilist_id: i64) -> i64 {
-    let from_abs: Option<i64> = conn
-        .query_row(
-            "SELECT MIN(absolute_number - number)
-             FROM episodes
-             WHERE anilist_id = ?1 AND is_special = 0 AND absolute_number IS NOT NULL AND absolute_number > number",
-            [anilist_id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .ok()
-        .flatten();
-    if let Some(off) = from_abs.filter(|&o| o > 0) {
-        return off;
-    }
-
-    let mut prequel_offset = 0i64;
-    let mut cur = anilist_id;
-    let mut visited = HashSet::new();
-    visited.insert(cur);
-    while let Ok(Some((pre_id, pre_eps))) = conn
-        .query_row(
-            "SELECT r.related_id, COALESCE(m.episodes, r.episodes, 0)
-             FROM media_relations r
-             LEFT JOIN media m ON m.anilist_id = r.related_id
-             WHERE r.anilist_id = ?1 AND r.relation_type = 'PREQUEL'
-               AND COALESCE(r.format, '') IN ('TV', 'TV_SHORT', 'ONA')
-             LIMIT 1",
-            [cur],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()
-    {
-        if !visited.insert(pre_id) {
-            break;
-        }
-        if pre_eps > 0 {
-            prequel_offset += pre_eps;
-        }
-        cur = pre_id;
-    }
-    prequel_offset
-}
-
 /// Validate `linked_subtitles` rows for `(anilist_id, ep_key)` without rolling back valid retimed files (`H-12`).
-/// Only recovers missing retimed files if deleted from disk and prunes clearly mismatched `pack/` rows after
-/// checking `absolute_number`, TVDB season/episode, and franchise prequel offsets.
+/// Only recovers missing retimed files if deleted from disk and prunes clearly mismatched `pack/` rows using
+/// the shared `SeriesIdentity` rules (explicit TVDB season, season zero, fractional recaps, absolute numbers, and offsets).
 fn heal_linked_subtitles_for_episode(conn: &Connection, anilist_id: i64, ep_key: &str) {
     let Ok(mut stmt) = conn.prepare_cached(
         "SELECT id, path FROM linked_subtitles WHERE anilist_id = ?1 AND ep_key = ?2",
@@ -732,17 +689,7 @@ fn heal_linked_subtitles_for_episode(conn: &Connection, anilist_id: i64, ep_key:
         return;
     }
 
-    let ep_meta: Option<(i64, Option<i64>, Option<i64>, Option<i64>)> = conn
-        .query_row(
-            "SELECT number, tvdb_season, tvdb_episode, absolute_number
-             FROM episodes WHERE anilist_id = ?1 AND ep_key = ?2 LIMIT 1",
-            params![anilist_id, ep_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let prequel_offset = compute_prequel_offset(conn, anilist_id);
+    let mut identity: Option<jimaku::SeriesIdentity> = None;
 
     for (row_id, path_str) in rows {
         let p = Path::new(&path_str);
@@ -768,36 +715,22 @@ fn heal_linked_subtitles_for_episode(conn: &Connection, anilist_id: i64, ep_key:
             continue;
         }
 
-        // If this file came from `.../pack/{fname}`, verify its detected episode matches `ep_key`, `absolute_number`, TVDB, or prequel offset.
-        if parent.file_name().and_then(|n| n.to_str()) == Some("pack") {
-            if let Some(parsed) = parse_subtitle_filename(fname) {
-                if let Some(det_ep) = parsed.episode {
-                    let mut matches_ep = det_ep.to_string() == ep_key;
-                    if !matches_ep {
-                        if let Some((num, tvdb_s, tvdb_e, abs_num)) = ep_meta {
-                            if det_ep == num || abs_num == Some(det_ep) {
-                                matches_ep = true;
-                            } else if let Some(s) = parsed.season {
-                                if tvdb_s == Some(s) && tvdb_e == Some(det_ep) {
-                                    matches_ep = true;
-                                }
-                            }
-                            if !matches_ep
-                                && prequel_offset > 0
-                                && det_ep == num + prequel_offset
-                            {
-                                matches_ep = true;
-                            }
-                        } else if let Ok(ep_num) = ep_key.parse::<i64>() {
-                            if prequel_offset > 0 && det_ep == ep_num + prequel_offset {
-                                matches_ep = true;
-                            }
-                        }
-                    }
-                    if !matches_ep {
-                        let _ = conn.execute("DELETE FROM linked_subtitles WHERE id = ?1", [row_id]);
-                    }
+        // If this file came from `.../pack/{fname}`, verify its episode identity matches `ep_key`.
+        if parent.file_name().and_then(|n| n.to_str()) == Some("pack") && is_subtitle_file(p) {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let id = match identity.as_ref() {
+                Some(id) => id,
+                None => {
+                    let Ok(loaded) = jimaku::SeriesIdentity::load(conn, anilist_id) else {
+                        continue;
+                    };
+                    identity.insert(loaded)
                 }
+            };
+            if !id.accepts(stem, ep_key) {
+                let _ = conn.execute("DELETE FROM linked_subtitles WHERE id = ?1", [row_id]);
             }
         }
     }
