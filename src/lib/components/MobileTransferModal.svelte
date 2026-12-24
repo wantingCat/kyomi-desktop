@@ -107,18 +107,34 @@
     return `~${hrs}h ${mins % 60}m left`;
   }
 
-  async function discover(hint?: string) {
+  function normalizeHostInput(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) return "";
+    const withScheme = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.includes(":")
+        ? `http://${trimmed}`
+        : `http://${trimmed}:8080`;
+    return withScheme.toLowerCase();
+  }
+
+  async function discover(hint?: string, persistHintMatch = false) {
     discovering = true;
     localError = null;
     devices = [];
     mobile = null;
     let finished = false;
+    const targetHost = persistHintMatch && hint?.trim() ? normalizeHostInput(hint) : null;
     const showDevices = (found: MobileStatus[]) => {
       if (finished) return;
       // Keep the selection and any newer status from transfers started during discovery.
       const selected = mobile;
       devices = found.map(dev => selected?.baseUrl === dev.baseUrl ? selected : dev);
-      if (!selected && devices[0]) selectDevice(devices[0]);
+      if (!selected && devices[0]) {
+        const shouldPersist =
+          targetHost !== null && normalizeHostInput(devices[0].baseUrl) === targetHost;
+        selectDevice(devices[0], shouldPersist);
+      }
     };
     try {
       showDevices(await api.mobileDiscoverAll(hint?.trim() || null, showDevices));
@@ -130,9 +146,12 @@
     }
   }
 
-  function selectDevice(dev: MobileStatus) {
+  function selectDevice(dev: MobileStatus, persist = false) {
     mobile = dev;
     manualHost = dev.baseUrl.replace(/^https?:\/\//, "");
+    if (persist) {
+      void api.setPref("mobile_last_url", dev.baseUrl).catch(() => {});
+    }
   }
 
   onMount(async () => {
@@ -275,7 +294,7 @@
             </div>
           {/if}
         </div>
-        <button class="btn btn-sm" onclick={() => discover(manualHost)} disabled={discovering || transferActive}>
+        <button class="btn btn-sm" onclick={() => discover(manualHost)} disabled={discovering || transferActive || stateSyncing}>
           <Icon name="wifi" size={14} /> {discovering ? "Scanning…" : "Scan LAN"}
         </button>
       </div>
@@ -287,8 +306,8 @@
               type="button"
               class="dev-pill"
               class:active={mobile?.baseUrl === dev.baseUrl}
-              disabled={transferActive}
-              onclick={() => selectDevice(dev)}
+              disabled={transferActive || stateSyncing}
+              onclick={() => selectDevice(dev, true)}
             >
               <Icon name="smartphone" size={12} />
               {formatDeviceLabel(dev)}
@@ -301,7 +320,7 @@
         class="manual-row"
         onsubmit={(e) => {
           e.preventDefault();
-          if (!discovering && !transferActive) discover(manualHost);
+          if (!discovering && !transferActive && !stateSyncing) discover(manualHost, true);
         }}
       >
         <input
@@ -309,9 +328,9 @@
           bind:value={manualHost}
           placeholder="Manual device address (e.g. 192.168.1.42:8080)"
           aria-label="Manual mobile IP and port"
-          disabled={transferActive}
+          disabled={transferActive || stateSyncing}
         />
-        <button class="btn btn-sm" type="submit" disabled={discovering || transferActive || !manualHost.trim()}>
+        <button class="btn btn-sm" type="submit" disabled={discovering || transferActive || stateSyncing || !manualHost.trim()}>
           Connect
         </button>
         {#if mobile?.reachable}
@@ -521,7 +540,7 @@
     <div class="spacer"></div>
     <button
       class="btn btn-cta"
-      disabled={!mobile?.reachable || selectedKeys.size === 0 || transferActive}
+      disabled={!mobile?.reachable || selectedKeys.size === 0 || transferActive || stateSyncing}
       onclick={sendEpisodes}
     >
       {#if transferringEpisodes}

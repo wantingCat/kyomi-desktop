@@ -209,3 +209,161 @@ it("retains partial results after automatic episode sync", async () => {
   expect(app.mobileTransfer.lastError).toContain(failure);
   expect(toast).toHaveBeenCalledWith(expect.stringContaining("progress (\u21931 / \u21913)"), "error", 10000);
 });
+
+it("picker persists explicit device selection, blocks switching during sync, and retains choice across reopen", async () => {
+  const tablet = { ...phone, baseUrl: "http://127.0.0.1:8088", deviceName: "Tablet" };
+  let savedLastUrl = phone.baseUrl;
+  const savedWrites: string[] = [];
+  let finishStatus!: () => void;
+  const pendingStatus = new Promise<void>(resolve => { finishStatus = resolve; });
+  let finishSync!: () => void;
+  const pendingSync = new Promise<void>(resolve => { finishSync = resolve; });
+  const status = vi.fn(async (overrideUrl?: string | null) => {
+    if (overrideUrl === phone.baseUrl) {
+      await pendingStatus;
+      return phone;
+    }
+    return tablet;
+  });
+
+  mockIPC(async (cmd, args) => {
+    switch (cmd) {
+      case "mobile_discover_all":
+        return savedLastUrl === tablet.baseUrl ? [tablet, phone] : [phone, tablet];
+      case "mobile_transfer_episodes":
+        savedLastUrl = (args as { baseUrl: string }).baseUrl;
+        return { uploadedFiles: 1, skippedFiles: 0 };
+      case "mobile_status":
+        return status((args as { overrideUrl?: string | null }).overrideUrl);
+      case "mobile_sync_state":
+        await pendingSync;
+        return {
+          protocolVersion: 2, pulledProgress: 0, pushedProgress: 0,
+          pulledWords: 0, pushedWords: 0, linkedAnilist: false,
+        };
+      case "set_pref": {
+        const { key, value } = args as { key: string; value: string };
+        if (key === "mobile_last_url") {
+          savedLastUrl = value;
+          savedWrites.push(value);
+        }
+        return {};
+      }
+      default:
+        return {};
+    }
+  }, { shouldMockEvents: true });
+  vi.spyOn(app, "toast").mockImplementation(() => {});
+
+  const target = document.body.appendChild(document.createElement("div"));
+  const props = {
+    detail: { anilistId: 10, episodeList: [{
+      epKey: "1", number: 1, files: [{ fileName: "show.mkv", size: 10, path: "show.mkv" }], subtitles: [],
+    }] } as unknown as MediaDetail,
+    title: "Show", onclose: () => {},
+  };
+  let view = mount(Picker, { target, props });
+  try {
+    await vi.waitFor(() => expect(button("Tablet")).toBeDefined());
+    // Passive discovery must not write pref.mobile_last_url.
+    expect(savedWrites).toEqual([]);
+
+    // Send on Phone, then switch to Tablet while Phone's post-transfer status is delayed.
+    button("Send 1 Episode")!.click();
+    await vi.waitFor(() => expect(status).toHaveBeenCalledWith(phone.baseUrl));
+    button("Tablet")!.click();
+    await vi.waitFor(() => expect(savedLastUrl).toBe(tablet.baseUrl));
+    expect(savedWrites).toEqual([tablet.baseUrl]);
+
+    // Resolving Phone's late status leaves both UI and persisted destination on Tablet.
+    finishStatus();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(target.querySelector(".dev-pill.active")?.textContent).toContain("Tablet");
+    expect(savedLastUrl).toBe(tablet.baseUrl);
+
+    // Device switching is locked while state sync is in flight.
+    button("Sync Progress & Words")!.click();
+    await vi.waitFor(() => {
+      const pills = Array.from(target.querySelectorAll<HTMLButtonElement>(".dev-pill"));
+      expect(pills.length).toBe(2);
+      expect(pills.every(p => p.disabled)).toBe(true);
+    });
+    finishSync();
+    await vi.waitFor(() => {
+      const pills = Array.from(target.querySelectorAll<HTMLButtonElement>(".dev-pill"));
+      expect(pills.every(p => !p.disabled)).toBe(true);
+    });
+  } finally {
+    finishStatus();
+    finishSync();
+    await unmount(view);
+  }
+
+  // Reopening the modal in the next session retains Tablet as the active destination.
+  view = mount(Picker, { target, props });
+  try {
+    await vi.waitFor(() => expect(target.querySelector(".dev-pill.active")?.textContent).toContain("Tablet"));
+  } finally {
+    await unmount(view);
+  }
+});
+
+it("settings ignores a late status after switching to a manually entered device", async () => {
+  const tablet = { ...phone, baseUrl: "http://127.0.0.1:8088", deviceName: "Tablet" };
+  let savedLastUrl = phone.baseUrl;
+  let finishPhoneStatus!: () => void;
+  const pendingPhoneStatus = new Promise<void>(resolve => { finishPhoneStatus = resolve; });
+  const status = vi.fn(async () => {
+    await pendingPhoneStatus;
+    return { ...phone, dictionaryCount: 1 };
+  });
+
+  mockIPC(async (cmd, args) => {
+    switch (cmd) {
+      case "get_prefs":
+        return { mobile_last_url: savedLastUrl };
+      case "mobile_discover": {
+        const hint = (args as { manualHint?: string | null }).manualHint;
+        return hint === tablet.baseUrl ? tablet : phone;
+      }
+      case "mobile_transfer_dictionaries":
+        return 1;
+      case "mobile_status":
+        return status();
+      case "set_pref": {
+        const { key, value } = args as { key: string; value: string };
+        if (key === "mobile_last_url") savedLastUrl = value;
+        return {};
+      }
+      default:
+        return {};
+    }
+  }, { shouldMockEvents: true });
+  vi.spyOn(app, "toast").mockImplementation(() => {});
+
+  const target = document.body.appendChild(document.createElement("div"));
+  const view = mount(Settings, { target });
+  try {
+    button("Find Device")!.click();
+    await vi.waitFor(() => expect(target.textContent).toContain(phone.baseUrl));
+
+    button("Send Yomitan Dicts")!.click();
+    await vi.waitFor(() => expect(status).toHaveBeenCalled());
+
+    const input = target.querySelector<HTMLInputElement>("#mobile-url-hint")!;
+    input.value = tablet.baseUrl;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    button("Find Device")!.click();
+    await vi.waitFor(() => expect(target.textContent).toContain("Tablet"));
+    expect(savedLastUrl).toBe(tablet.baseUrl);
+
+    finishPhoneStatus();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(target.textContent).toContain("Tablet");
+    expect(target.textContent).not.toContain(phone.baseUrl);
+    expect(savedLastUrl).toBe(tablet.baseUrl);
+  } finally {
+    finishPhoneStatus();
+    await unmount(view);
+  }
+});

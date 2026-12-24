@@ -27,11 +27,24 @@
 
   // Kyomi Mobile LAN Sync (iOS & Android)
   let mobileHint = $state("");
+  let mobileHintEdited = $state(false);
+  let mobileHintVersion = 0;
   let mobileStatus = $state<MobileStatus | null>(null);
   let mobileChecking = $state(false);
   let mobileSyncingState = $state(false);
   const mobileTransfer = $derived(app.mobileTransfer);
   const mobileSendingDicts = $derived(mobileTransfer.active && mobileTransfer.kind === "dictionaries");
+
+  function normalizeMobileHost(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    if (!trimmed) return "";
+    const withScheme = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : trimmed.includes(":")
+        ? `http://${trimmed}`
+        : `http://${trimmed}:8080`;
+    return withScheme.toLowerCase();
+  }
 
   // Fanart.tv
   let fanartKeyInput = $state(app.fanartApiKey);
@@ -56,7 +69,9 @@
     api
       .getPrefs()
       .then((p) => {
-        if (!disposed) mobileHint = p.mobile_last_url || p.ipad_last_url || "";
+        if (!disposed && !mobileHintEdited && !mobileChecking && !mobileHint.trim() && !mobileStatus) {
+          mobileHint = p.mobile_last_url || p.ipad_last_url || "";
+        }
       })
       .catch(() => {});
 
@@ -194,11 +209,19 @@
   async function discoverMobile() {
     if (mobileChecking) return;
     mobileChecking = true;
+    const requestedHint = mobileHint.trim();
+    const startVersion = mobileHintVersion;
+    const persistExplicit = mobileHintEdited && requestedHint.length > 0;
     try {
-      const res = await api.mobileDiscover(mobileHint.trim() || null);
+      const res = await api.mobileDiscover(requestedHint || null);
+      if (mobileHintVersion !== startVersion) return;
       mobileStatus = res;
       if (res) {
         mobileHint = res.baseUrl;
+        if (persistExplicit && normalizeMobileHost(res.baseUrl) === normalizeMobileHost(requestedHint)) {
+          mobileHintEdited = false;
+          void api.setPref("mobile_last_url", res.baseUrl).catch(() => {});
+        }
         app.toast(`Found Kyomi Mobile at ${res.baseUrl} (${res.seriesCount} series, ${res.dictionaryCount} dicts)!`, "info", 5000);
       } else {
         app.toast("Couldn't find Kyomi Mobile on your LAN — make sure Wi-Fi Transfer is open in the iOS or Android app.", "warn", 6500);
@@ -221,22 +244,26 @@
 
   async function sendDictsToMobile() {
     const base = mobileStatus?.baseUrl || mobileHint.trim();
-    if (!base || mobileTransfer.active) return;
+    if (!base || mobileTransfer.active || mobileSyncingState) return;
     await app.startMobileDictTransfer(base, mobileStatus?.deviceName || "Kyomi Mobile");
     // A failed batch can still install some dictionaries.
     const status = await api.mobileStatus(base).catch(() => null);
-    if (status && (mobileStatus?.baseUrl || mobileHint.trim()) === base) mobileStatus = status;
+    if (status && normalizeMobileHost(mobileStatus?.baseUrl || mobileHint.trim()) === normalizeMobileHost(base)) {
+      mobileStatus = status;
+    }
   }
 
   async function syncMobileProgressAndWords() {
     const base = mobileStatus?.baseUrl || mobileHint.trim();
-    if (!base || mobileSyncingState) return;
+    if (!base || mobileSyncingState || mobileTransfer.active) return;
     mobileSyncingState = true;
     try {
       const feedback = syncFeedback(await api.mobileSyncState(base));
       app.toast(feedback.message, feedback.level, feedback.duration);
       const status = await api.mobileStatus(base).catch(() => null);
-      if (status && (mobileStatus?.baseUrl || mobileHint.trim()) === base) mobileStatus = status;
+      if (status && normalizeMobileHost(mobileStatus?.baseUrl || mobileHint.trim()) === normalizeMobileHost(base)) {
+        mobileStatus = status;
+      }
     } catch (e) {
       app.toast(`Mobile sync failed: ${e}`, "error", 6500);
     } finally {
@@ -391,15 +418,23 @@
           id="mobile-url-hint"
           class="input"
           bind:value={mobileHint}
+          disabled={mobileChecking || mobileTransfer.active || mobileSyncingState}
+          oninput={() => {
+            mobileHintEdited = true;
+            mobileHintVersion += 1;
+            if (mobileStatus && normalizeMobileHost(mobileHint) !== normalizeMobileHost(mobileStatus.baseUrl)) {
+              mobileStatus = null;
+            }
+          }}
           placeholder="Auto-discover on LAN (:8080) or enter IP…"
         />
-        <button class="btn btn-primary btn-sm" onclick={discoverMobile} disabled={mobileChecking} id="btn-mobile-discover">
+        <button class="btn btn-primary btn-sm" onclick={discoverMobile} disabled={mobileChecking || mobileTransfer.active || mobileSyncingState} id="btn-mobile-discover">
           {#if mobileChecking}<span class="spinner"></span> Scanning…{:else}<Icon name="smartphone" size={14} /> Find Device{/if}
         </button>
         <button
           class="btn btn-sm"
           onclick={sendDictsToMobile}
-          disabled={mobileTransfer.active || (!mobileStatus?.reachable && !mobileHint.trim())}
+          disabled={mobileTransfer.active || mobileSyncingState || (!mobileStatus?.reachable && !mobileHint.trim())}
           id="btn-mobile-send-dicts"
         >
           {#if mobileSendingDicts}<span class="spinner"></span> Sending…{:else}<Icon name="upload" size={14} /> Send Yomitan Dicts{/if}
@@ -408,7 +443,7 @@
           <button
             class="btn btn-sm"
             onclick={syncMobileProgressAndWords}
-            disabled={mobileSyncingState}
+            disabled={mobileSyncingState || mobileTransfer.active}
             id="btn-mobile-sync-state"
           >
             {#if mobileSyncingState}<span class="spinner"></span> Syncing…{:else}<Icon name="refresh" size={14} /> Sync Progress &amp; Words{/if}

@@ -435,7 +435,7 @@ pub async fn check_mobile_status(st: &AppState, override_url: Option<String>) ->
         .or_else(|| read_saved_last_url(&st.db_read()));
     let url = target?;
     let status = probe_kyomi_mobile(&url).await?;
-    remember_mobile_device(&st.db(), &status.base_url);
+    remember_discovery(st, std::slice::from_ref(&status));
     Some(status)
 }
 
@@ -456,37 +456,36 @@ async fn discover_devices(
         &MOBILE_HTTP_PORTS,
         |port, tried| ip.map(|ip| discovery::fallback_urls(ip, port, tried)).unwrap_or_default(),
     ).await;
-    if updates.is_some() {
-        remember_discovery(st, &found);
-    } else if let Some(device) = found.first() {
-        remember_mobile_device(&st.db(), &device.base_url);
-        crate::backup::mark_dirty();
-    }
+    remember_discovery(st, &found);
     found
 }
 
-// Discovery can finish after the user has started a transfer to a different
-// device. Update the candidate cache without writing the last-used setting.
+// Discovery and passive status checks can finish after the user has selected
+// or started using a different device. Update the candidate cache without
+// overwriting `pref.mobile_last_url`.
 fn remember_discovery(st: &AppState, found: &[MobileStatus]) {
     if found.is_empty() {
         return;
     }
-    let db = st.db();
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    for url in read_saved_last_url(&db).into_iter()
-        .chain(found.iter().map(|device| device.base_url.clone()))
-        .chain(read_recent_device_urls(&db))
     {
-        if seen.insert(url.to_ascii_lowercase()) {
-            urls.push(url);
-            if urls.len() == 6 {
-                break;
+        let db = st.db();
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for url in read_saved_last_url(&db)
+            .into_iter()
+            .chain(found.iter().map(|device| device.base_url.clone()))
+            .chain(read_recent_device_urls(&db))
+        {
+            if seen.insert(url.to_ascii_lowercase()) {
+                urls.push(url);
+                if urls.len() == 6 {
+                    break;
+                }
             }
         }
-    }
-    if let Ok(json) = serde_json::to_string(&urls) {
-        let _ = db::set_setting(&db, "pref.mobile_recent_devices", &json);
+        if let Ok(json) = serde_json::to_string(&urls) {
+            let _ = db::set_setting(&db, "pref.mobile_recent_devices", &json);
+        }
     }
     crate::backup::mark_dirty();
 }
@@ -897,6 +896,7 @@ pub async fn transfer_episodes(
     }
 
     remember_mobile_device(&st.db(), &norm_base);
+    crate::backup::mark_dirty();
 
     // Map remote files already present in `clean_series` on Mobile for smart byte-size deduplication
     let mut remote_videos: HashMap<String, Option<u64>> = HashMap::new();
@@ -1288,6 +1288,7 @@ pub async fn transfer_dictionaries(
         100.0
     };
     remember_mobile_device(&st.db(), &norm_base);
+    crate::backup::mark_dirty();
     app.progress(MobileTransferProgress {
         file_name: String::new(),
         series_name: "Yomitan Dictionaries".into(),
@@ -1528,6 +1529,7 @@ pub async fn sync_mobile_state(
         .ok_or_else(|| anyhow!("Could not reach Kyomi Mobile at {norm_base}"))?;
 
     remember_mobile_device(&st.db(), &norm_base);
+    crate::backup::mark_dirty();
 
     let mut report = MobileSyncStateReport {
         protocol_version: status.protocol_version,

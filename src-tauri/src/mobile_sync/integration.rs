@@ -370,6 +370,170 @@ async fn discovery_includes_uncached_devices_without_changing_the_last_used_phon
 }
 
 #[tokio::test]
+async fn late_status_and_discovery_probes_do_not_overwrite_saved_destination() {
+    use std::future::ready;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    async fn gated_status_peer() -> (String, Arc<Notify>, Arc<Notify>) {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_tx = started.clone();
+        let release_rx = release.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut gated = true;
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                assert!(line.starts_with("GET /api/status "), "{line}");
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if gated {
+                    gated = false;
+                    started_tx.notify_one();
+                    release_rx.notified().await;
+                }
+                let body = r#"{"app":"Kyomi","protocolVersion":2,"deviceName":"Device A"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, started, release)
+    }
+
+    async fn syncable_peer_b() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req_line = line.clone();
+                let mut length = 0usize;
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse::<usize>().unwrap();
+                    }
+                }
+                if length > 0 {
+                    let _ = stream.read_exact(&mut vec![0; length]).await;
+                }
+                let body = if req_line.starts_with("GET /api/status ") {
+                    r#"{"app":"Kyomi","protocolVersion":2,"deviceName":"Device B","anilistConnected":true}"#
+                } else if req_line.starts_with("GET /api/sync/progress") {
+                    r#"{"items":[]}"#
+                } else if req_line.starts_with("POST /api/sync/progress") {
+                    r#"{"ok":true,"updated":0}"#
+                } else if req_line.starts_with("GET /api/sync/words") {
+                    r#"{"words":[]}"#
+                } else if req_line.starts_with("POST /api/sync/words") {
+                    r#"{"ok":true,"inserted":0}"#
+                } else {
+                    panic!("unexpected request on Device B: {req_line}");
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    let (a, a_started, a_release) = gated_status_peer().await;
+    let (a_disc, disc_started, disc_release) = gated_status_peer().await;
+    let b = syncable_peer_b().await;
+
+    // Session starts with Device A as the saved destination.
+    remember_mobile_device(&st.db(), &a);
+
+    // Start delayed passive status and single-device discovery probes for A / A2.
+    let st_status = st.clone();
+    let a_for_status = a.clone();
+    let late_status = tokio::spawn(async move {
+        check_mobile_status(&st_status, Some(a_for_status)).await
+    });
+    let st_disc = st.clone();
+    let a_for_disc = a_disc.clone();
+    let late_discover = tokio::spawn(async move {
+        discover_mobile(&st_disc, Some(a_for_disc)).await.unwrap()
+    });
+    a_started.notified().await;
+    disc_started.notified().await;
+
+    // While both probes are in flight, the user explicitly uses Device B.
+    sync_mobile_state(&Recorder::default(), &st, &b)
+        .await
+        .unwrap();
+    assert_eq!(read_saved_last_url(&st.db()).as_deref(), Some(b.as_str()));
+
+    // Now the late probes for A and A2 complete.
+    a_release.notify_one();
+    disc_release.notify_one();
+    assert_eq!(late_status.await.unwrap().unwrap().base_url, a);
+    assert_eq!(late_discover.await.unwrap().unwrap().base_url, a_disc);
+
+    // Persisted destination must still be Device B, while A remains a recent candidate.
+    assert_eq!(read_saved_last_url(&st.db()).as_deref(), Some(b.as_str()));
+    let recent = read_recent_device_urls(&st.db());
+    assert_eq!(recent.first().map(String::as_str), Some(b.as_str()));
+    assert!(recent.contains(&a));
+    assert!(recent.contains(&a_disc));
+
+    // Next-session reopen against the same SQLite database still resolves Device B first.
+    drop(st);
+    let reopened = state(dir.path());
+    assert_eq!(
+        read_saved_last_url(&reopened.db_read()).as_deref(),
+        Some(b.as_str())
+    );
+    assert_eq!(
+        check_mobile_status(&reopened, None).await.unwrap().base_url,
+        b
+    );
+    assert_eq!(
+        discover_mobile(&reopened, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_url,
+        b
+    );
+    let ordered = discovery::resolve(
+        read_recent_device_urls(&reopened.db_read()),
+        ready(vec![]),
+        ready(vec![]),
+        None,
+        &MOBILE_HTTP_PORTS,
+        |_, _| vec![],
+    )
+    .await;
+    assert_eq!(ordered[0].base_url, b);
+}
+
+#[tokio::test]
 async fn cancelling_after_the_last_body_waits_for_actual_import_result() {
     let dir = tempfile::tempdir().unwrap();
     let st = state(dir.path());
