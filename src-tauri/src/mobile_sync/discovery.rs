@@ -97,7 +97,12 @@ pub(super) async fn resolve(
     }
     let mut advertised = candidates(bonjour.await);
     advertised.sort();
-    found.extend(verified_devices(advertised).await);
+    let extra = verified_devices(advertised).await;
+    if !extra.is_empty() {
+        found.extend(extra);
+        let Some(send) = updates else { return found };
+        send(&found);
+    }
     // A broadcast-capable phone says nothing about its peers. The full
     // picker also probes silent devices. Quick lookup stops at the first hit.
     if updates.is_some() || found.is_empty() {

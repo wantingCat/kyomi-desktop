@@ -186,6 +186,101 @@ async fn picker_preserves_priority_and_includes_later_ports() {
 }
 
 #[tokio::test]
+async fn bonjour_devices_appear_before_delayed_fallback_completes() {
+    use std::future::ready;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::Notify;
+
+    let bonjour = phone(vec![(0, 200)], None).await;
+
+    // Silent fallback peer holds its /api/status response until the picker
+    // callback has already received the verified Bonjour device.
+    let release_fallback = Arc::new(Notify::new());
+    let release_peer = release_fallback.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /api/status "), "{line}");
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        release_peer.notified().await;
+        let body = r#"{"app":"Kyomi","protocolVersion":2}"#;
+        let response = format!(
+            "HTTP/1.1 200 Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let snapshots: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+    let record = |devices: &[MobileStatus]| {
+        let urls: Vec<String> = devices.iter().map(|d| d.base_url.clone()).collect();
+        if urls == [bonjour.clone()] {
+            release_fallback.notify_one();
+        }
+        snapshots.lock().unwrap().push(urls);
+    };
+
+    let found = tokio::time::timeout(
+        Duration::from_secs(2),
+        discovery::resolve(
+            vec![],
+            ready(vec![]),
+            ready(vec![format!("{bonjour}/"), bonjour.clone()]),
+            Some(&record),
+            &MOBILE_HTTP_PORTS,
+            |port, tried| {
+                assert!(tried.contains(&bonjour));
+                if port == 8080 {
+                    [bonjour.clone(), silent.clone()]
+                        .into_iter()
+                        .filter(|url| tried.insert(url.clone()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            },
+        ),
+    )
+    .await
+    .expect("picker must deliver verified Bonjour device before fallback completes");
+
+    peer.await.unwrap();
+    assert_eq!(
+        *snapshots.lock().unwrap(),
+        vec![vec![bonjour.clone()], vec![bonjour.clone(), silent.clone()]]
+    );
+    assert_eq!(
+        found.into_iter().map(|d| d.base_url).collect::<Vec<_>>(),
+        vec![bonjour.clone(), silent]
+    );
+
+    // Quick lookup (no callback) still stops after verifying Bonjour without fallback.
+    let quick_bonjour = phone(vec![(0, 200)], None).await;
+    let quick = discovery::resolve(
+        vec![],
+        ready(vec![]),
+        ready(vec![quick_bonjour.clone()]),
+        None,
+        &MOBILE_HTTP_PORTS,
+        |_, _| panic!("quick lookup must not run fallback after Bonjour succeeds"),
+    )
+    .await;
+    assert_eq!(
+        quick.into_iter().map(|d| d.base_url).collect::<Vec<_>>(),
+        vec![quick_bonjour]
+    );
+}
+
+#[tokio::test]
 async fn rejected_or_cancelled_dictionary_batches_finish_once_without_rewinding() {
     for cancel in [false, true] {
         let dir = tempfile::tempdir().unwrap();
