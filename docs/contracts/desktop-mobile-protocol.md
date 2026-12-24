@@ -43,7 +43,7 @@ Paths below start with `/api/`. Use JSON unless raw bytes are specified. Percent
 | GET `status` | No body | Current snapshot above. A cold library scan may take time |
 | POST `series` | Nonempty `name`, optional `anilistId`, `metadata`, `posterBase64`, `bannerBase64` | `ok`, folder `name`, optional ID. Metadata may precede video bytes |
 | POST `upload?series=…&filename=…` | Raw file. Optional `skipIdentical=true` for subtitles | `ok`, `file`, `sizeBytes`, `unchanged`. A concurrent upload to the same active target can return 409 |
-| POST `upload-dictionary?filename=…` | Raw Yomitan ZIP | `ok`, `dictionary`, `terms` after import. Desktop currently counts HTTP success without validating those fields |
+| POST `upload-dictionary?filename=…` | Raw Yomitan ZIP | `ok`, `dictionary`, `terms` after import. Desktop (`d78e9ec`) validates `ok: true`, non-empty `dictionary`, and non-negative integer `terms` before reporting completion |
 | DELETE `file?path=…` | Dashboard request for a path within the media root | Destructive. Verify companion cleanup with disposable data |
 | GET / POST `sync/progress` | GET returns `items`. POST accepts `items` and optional `playback` | POST replies with `ok` and `updated` |
 | GET `sync/words?since=0` | Millisecond lower bound | `words` array |

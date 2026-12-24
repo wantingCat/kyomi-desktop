@@ -1,6 +1,6 @@
 # 004 — Distinguish dictionary upload from import confirmation
 
-**Status** — Current HTTP completion policy. Stronger payload validation is an open question in [risk 8](../stabilization.md).
+**Status** — Implemented in Desktop `d78e9ec` (closes [risk 8](../stabilization.md)).
 
 ## Context
 
@@ -8,7 +8,7 @@ An archive can be fully transmitted before the server validates its index, impor
 
 ## Decision
 
-Account separately for streamed bytes, queued files and acknowledged requests. After cancellation with a completed request body Desktop can wait up to 60 seconds for the current response and stop subsequent files. Mobile returns a success body after import. Existing Desktop code treats HTTP success as confirmation.
+Account separately for streamed bytes, queued files and acknowledged requests. After cancellation with a completed request body Desktop can wait up to 60 seconds for the current response (and bounds normal confirmation waits to 300 seconds) and stops subsequent files. Mobile returns a JSON receipt (`ok: true`, non-empty `dictionary`, non-negative integer `terms`) after import, and Desktop validates those fields before reporting completion so unrelated HTTP 2xx payloads are rejected.
 
 ## Alternatives and consequences
 
