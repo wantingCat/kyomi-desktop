@@ -97,12 +97,100 @@ async fn phone(replies: Vec<(u64, u16)>, cancel: Option<Arc<AtomicBool>>) -> Str
                 }
             }
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            let body = r#"{"app":"Kyomi","protocolVersion":2}"#;
+            let body = if index == 0 {
+                r#"{"app":"Kyomi","protocolVersion":2}"#
+            } else if (200..300).contains(&status) {
+                r#"{"ok":true,"dictionary":"Mock Dictionary","terms":42}"#
+            } else {
+                "Invalid Yomitan dictionary: missing index.json inside ZIP."
+            };
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    url
+}
+
+enum DictReply {
+    Response {
+        delay_ms: u64,
+        status: u16,
+        body: &'static str,
+    },
+    Hang,
+}
+
+async fn dictionary_phone(replies: Vec<DictReply>, cancel: Option<Arc<AtomicBool>>) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        // First request is the pre-transfer `/api/status` probe.
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /api/status "), "{line}");
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let status_body = r#"{"app":"Kyomi","protocolVersion":2,"deviceName":"Test Phone"}"#;
+        let status_resp = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{status_body}",
+            status_body.len()
+        );
+        stream.write_all(status_resp.as_bytes()).await.unwrap();
+
+        for reply in replies {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut stream = BufReader::new(socket);
+            let mut length = 0usize;
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            assert!(line.starts_with("POST /api/upload-dictionary?"), "{line}");
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert!(length > 0);
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            if let Some(flag) = &cancel {
+                flag.store(true, Ordering::SeqCst);
+            }
+            match reply {
+                DictReply::Response {
+                    delay_ms,
+                    status,
+                    body,
+                } => {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+                DictReply::Hang => {
+                    // Hold the socket open without replying until the client times out and closes.
+                    let mut buf = [0u8; 1];
+                    let _ = stream.read(&mut buf).await;
+                }
+            }
         }
     });
     url
@@ -617,4 +705,284 @@ async fn partial_sync_reports_both_failures_and_progress() {
     assert_eq!(wire["pushedProgress"], 3);
     assert!(wire["anilistWarning"].as_str().unwrap().contains("AniList"));
     assert!(wire["syncError"].as_str().unwrap().contains("words"));
+}
+
+#[tokio::test]
+async fn dictionary_import_accepts_real_mobile_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    for title in ["JMdict", "KANJIDIC"] {
+        crate::dictionary::persist_shared_dict_zip(&st.data_dir, title, b"test archive");
+    }
+    let events = Recorder::default();
+    let url = dictionary_phone(
+        vec![
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: r#"{"ok":true,"dictionary":"JMdict","terms":205000}"#,
+            },
+            // Kanji / frequency / pitch-accent dictionaries legitimately report 0 terms.
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: r#"{"ok":true,"dictionary":"KANJIDIC","terms":0}"#,
+            },
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(transfer_dictionaries(&events, &st, &url).await.unwrap(), 2);
+    let log = events.0.lock().unwrap();
+    assert_eq!(
+        log.iter().filter(|p| p.stage == "completed").count(),
+        2
+    );
+    let last = log.last().unwrap();
+    assert_eq!(last.stage, "done");
+    assert_eq!(last.batch_pct, 100.0);
+}
+
+#[tokio::test]
+async fn dictionary_import_rejects_unrelated_2xx_bodies() {
+    // 1. `/api/status` JSON on HTTP 200 must never confirm a dictionary import.
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    crate::dictionary::persist_shared_dict_zip(&st.data_dir, "JMdict", b"test archive");
+    let events = Recorder::default();
+    let url = dictionary_phone(
+        vec![DictReply::Response {
+            delay_ms: 0,
+            status: 200,
+            body: r#"{"app":"Kyomi","protocolVersion":2}"#,
+        }],
+        None,
+    )
+    .await;
+    let err = transfer_dictionaries(&events, &st, &url)
+        .await
+        .expect_err("unrelated 2xx status payload must not confirm dictionary import")
+        .to_string();
+    assert!(err.contains("Synced 0") && err.contains("1 failed") && err.contains("receipt"), "{err}");
+    {
+        let log = events.0.lock().unwrap();
+        assert!(!log.iter().any(|p| p.stage == "completed"));
+        assert_eq!(log.last().unwrap().stage, "error");
+    }
+
+    // 2. Non-JSON 2xx HTML and `ok: false` 2xx fail individually without blocking a valid receipt.
+    let dir2 = tempfile::tempdir().unwrap();
+    let st2 = state(dir2.path());
+    for title in ["Alpha", "Beta", "Gamma"] {
+        crate::dictionary::persist_shared_dict_zip(&st2.data_dir, title, b"test archive");
+    }
+    let events2 = Recorder::default();
+    let url2 = dictionary_phone(
+        vec![
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: "<html><body>OK</body></html>",
+            },
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: r#"{"ok":false,"dictionary":"Beta","terms":0}"#,
+            },
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: r#"{"ok":true,"dictionary":"Gamma","terms":55}"#,
+            },
+        ],
+        None,
+    )
+    .await;
+    let err2 = transfer_dictionaries(&events2, &st2, &url2)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("Synced 1") && err2.contains("2 failed"), "{err2}");
+    let log2 = events2.0.lock().unwrap();
+    assert_eq!(log2.iter().filter(|p| p.stage == "completed").count(), 1);
+    assert!(log2.iter().any(|p| p.file_index == 3 && p.stage == "completed"));
+    assert_eq!(log2.last().unwrap().stage, "error");
+}
+
+#[tokio::test]
+async fn dictionary_import_handles_rejected_http_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    for title in ["01_BadIndex", "02_ServerErr", "03_GoodDict"] {
+        crate::dictionary::persist_shared_dict_zip(&st.data_dir, title, b"test archive");
+    }
+    let events = Recorder::default();
+    let url = dictionary_phone(
+        vec![
+            DictReply::Response {
+                delay_ms: 0,
+                status: 400,
+                body: "Invalid Yomitan dictionary: missing index.json inside ZIP.",
+            },
+            DictReply::Response {
+                delay_ms: 0,
+                status: 500,
+                body: "Database locked",
+            },
+            DictReply::Response {
+                delay_ms: 0,
+                status: 200,
+                body: r#"{"ok":true,"dictionary":"GoodDict","terms":99}"#,
+            },
+        ],
+        None,
+    )
+    .await;
+    let err = transfer_dictionaries(&events, &st, &url)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Synced 1") && err.contains("2 failed") && err.contains("400") && err.contains("500"),
+        "{err}"
+    );
+    let log = events.0.lock().unwrap();
+    assert!(log
+        .windows(2)
+        .all(|pair| pair[0].batch_pct <= pair[1].batch_pct
+            && pair[0].batch_bytes_sent <= pair[1].batch_bytes_sent));
+    assert_eq!(log.iter().filter(|p| p.stage == "completed").count(), 1);
+    assert!(log.iter().any(|p| p.file_index == 3 && p.stage == "completed"));
+    assert_eq!(log.last().unwrap().stage, "error");
+}
+
+#[tokio::test]
+async fn dictionary_import_times_out_cleanly_on_stalled_response() {
+    // 1. Stalled response without cancellation fails cleanly via confirm_timeout.
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    crate::dictionary::persist_shared_dict_zip(&st.data_dir, "Stalled", b"test archive");
+    let events = Recorder::default();
+    let url = dictionary_phone(vec![DictReply::Hang], None).await;
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        transfer_dictionaries_with_timeouts(
+            &events,
+            &st,
+            &url,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+        ),
+    )
+    .await
+    .expect("stalled dictionary response must time out instead of hanging")
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Synced 0") && err.contains("1 failed") && err.contains("timeout"), "{err}");
+    {
+        let log = events.0.lock().unwrap();
+        assert!(!log.iter().any(|p| p.stage == "completed"));
+        assert_eq!(log.last().unwrap().stage, "error");
+    }
+
+    // 2. Stalled response after cancel stops waiting at cancel_confirm_timeout and halts queue.
+    let dir2 = tempfile::tempdir().unwrap();
+    let st2 = state(dir2.path());
+    for title in ["First", "Second"] {
+        crate::dictionary::persist_shared_dict_zip(&st2.data_dir, title, b"test archive");
+    }
+    let events2 = Recorder::default();
+    let url2 = dictionary_phone(
+        vec![DictReply::Hang],
+        Some(st2.mobile_transfer_cancel.clone()),
+    )
+    .await;
+    let err2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        transfer_dictionaries_with_timeouts(
+            &events2,
+            &st2,
+            &url2,
+            Duration::from_secs(5),
+            Duration::from_millis(120),
+        ),
+    )
+    .await
+    .expect("cancelled stalled dictionary response must fail cleanly at cancel timeout")
+    .unwrap_err()
+    .to_string();
+    assert!(err2.contains("0 confirmed, 1 failed") && err2.contains("timeout"), "{err2}");
+    let log2 = events2.0.lock().unwrap();
+    assert!(!log2.iter().any(|p| p.stage == "completed"));
+    assert!(log2.iter().all(|p| p.file_index <= 1));
+    assert_eq!(log2.last().unwrap().stage, "cancelled");
+}
+
+#[tokio::test]
+async fn dictionary_import_late_completion_after_cancel_validates_receipt() {
+    // 1. Real Mobile receipt arriving within the post-cancel wait window counts as 1 confirmed.
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    for title in ["One", "Two"] {
+        crate::dictionary::persist_shared_dict_zip(&st.data_dir, title, b"test archive");
+    }
+    let events = Recorder::default();
+    let url = dictionary_phone(
+        vec![DictReply::Response {
+            delay_ms: 200,
+            status: 200,
+            body: r#"{"ok":true,"dictionary":"One","terms":88}"#,
+        }],
+        Some(st.mobile_transfer_cancel.clone()),
+    )
+    .await;
+    let err = transfer_dictionaries_with_timeouts(
+        &events,
+        &st,
+        &url,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("1 confirmed, 0 failed"), "{err}");
+    {
+        let log = events.0.lock().unwrap();
+        assert_eq!(log.iter().filter(|p| p.stage == "completed").count(), 1);
+        assert!(log.iter().all(|p| p.file_index <= 1));
+        assert_eq!(log.last().unwrap().stage, "cancelled");
+    }
+
+    // 2. Unrelated 2xx body arriving within the post-cancel wait window must NOT count as confirmed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let st2 = state(dir2.path());
+    for title in ["One", "Two"] {
+        crate::dictionary::persist_shared_dict_zip(&st2.data_dir, title, b"test archive");
+    }
+    let events2 = Recorder::default();
+    let url2 = dictionary_phone(
+        vec![DictReply::Response {
+            delay_ms: 150,
+            status: 200,
+            body: r#"{"app":"Kyomi","protocolVersion":2}"#,
+        }],
+        Some(st2.mobile_transfer_cancel.clone()),
+    )
+    .await;
+    let err2 = transfer_dictionaries_with_timeouts(
+        &events2,
+        &st2,
+        &url2,
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err2.contains("0 confirmed, 1 failed") && err2.contains("receipt"), "{err2}");
+    let log2 = events2.0.lock().unwrap();
+    assert!(!log2.iter().any(|p| p.stage == "completed"));
+    assert!(log2.iter().all(|p| p.file_index <= 1));
+    assert_eq!(log2.last().unwrap().stage, "cancelled");
 }

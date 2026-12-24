@@ -6,7 +6,7 @@ Start with [the architecture map](../ARCHITECTURE.md), [identity rules](contract
 
 ## Open work
 
-All eight entries are **open** at this baseline. The order below groups related work. Reproduce in the native implementation before changing behavior. Parser evidence came from replaying the expressions during review. Other findings were traced through source and tests. No physical-device reproduction is implied.
+All eight entries were **open** at this baseline; Desktop entries **#2, #3, #4, #5, #8** and the Batch A `parser.rs` fractional video scanner fix are now **closed on Desktop** (Mobile entries **#1, #6, #7** remain open and mirroring this register plus shared contract notes to Mobile is deferred to the Mobile pass). The order below groups related work. Reproduce in the native implementation before changing behavior. Parser evidence came from replaying the expressions during review. Other findings were traced through source and tests. No physical-device reproduction is implied.
 
 ### Batch A — Episode identity and data integrity
 
@@ -30,7 +30,7 @@ All eight entries are **open** at this baseline. The order below groups related 
 
 ### Batch C — Confirmation tests
 
-**8 · Coverage · Desktop — Dictionary stub returns a status payload.** The mock in `mobile_sync/integration.rs` replies with device status for a successful import. Desktop accepts any successful HTTP status. Mobile normally returns import fields. Specify whether compatibility requires accepting older success bodies before tightening validation. Exercise a real receipt, unrelated 2xx body, rejected import, timeout and late completion. No production rejection of a valid Mobile receipt was observed in the review.
+**8 · Coverage · Desktop — Dictionary stub returns a status payload.** **Closed on Desktop** (this commit; Mobile copy of this register and updating the mirrored `docs/contracts/desktop-mobile-protocol.md` / `docs/decisions/004-confirm-dictionary-import-before-success.md` receipt notes are deferred to the Mobile pass). Compatibility check: inspecting Mobile's `_handleDictionaryUpload` history confirms Mobile has always returned `{"ok": true, "dictionary": <non-empty title>, "terms": <u64>}` (`terms` may be `0` for kanji/frequency/pitch dictionaries), so no legacy 2xx empty-body compatibility exception is needed. Failing scenario: previously `mobile_sync/integration.rs` returned `/api/status` JSON for dictionary uploads, Desktop accepted any HTTP `2xx` body as a confirmed import, and non-cancelled stalled responses lacked a bounded confirmation timeout. Expected result: `confirm_dictionary_receipt` validates `ok: true`, non-empty `dictionary`, and non-negative integer `terms` before emitting `stage: "completed"` (rejecting unrelated 2xx payloads such as `/api/status`, HTML, or `ok: false`); stalled dictionary confirmations fail cleanly via bounded timeouts (`300s` normal, `60s` post-cancel per ADR 004); and the mock peer returns real Mobile receipts. Regression tests: `mobile_sync::dictionary_receipt_requires_mobile_import_fields`, `mobile_sync::integration::dictionary_import_accepts_real_mobile_receipts`, `mobile_sync::integration::dictionary_import_rejects_unrelated_2xx_bodies`, `mobile_sync::integration::dictionary_import_handles_rejected_http_responses`, `mobile_sync::integration::dictionary_import_times_out_cleanly_on_stalled_response`, and `mobile_sync::integration::dictionary_import_late_completion_after_cancel_validates_receipt`. Suites & remaining checks: Desktop `cargo test --lib` on Windows host using loopback HTTP peers; real large Yomitan ZIP import and cancel-after-send over physical Wi-Fi to a phone remain hardware checks.
 
 ## What the prior commits established
 
@@ -50,5 +50,12 @@ All eight entries are **open** at this baseline. The order below groups related 
 ## Evidence and closure
 
 The prior review ran an existing Desktop Rust library test binary with the `subtitles::` and `mobile_sync::` filters. Of the 70 selected tests, 69 passed and the Flutter-driven `resend_with_active_retime` peer was ignored. The binary's full inventory at this baseline was 179 tests (178 active, one ignored). Listing tests establishes the count only. The review did not run the full suite, rebuild the binary or verify physical Wi-Fi. Run [the current test plan](development/testing.md) against the actual working tree.
+
+**Desktop stabilization pass (Windows host, 6 local commits on top of `e631a37`):** Closed Desktop items #2, #3, Batch A `parser.rs` fractional video scanner, #4, #5, and #8. Rebuilt and executed the full Desktop suites against the final combined working tree:
+- `npm run check`: `svelte-check found 0 errors and 0 warnings`
+- `npm test` (Vitest): `9` test files passed, `42` tests passed (`mobileScreens.test.ts`: `10/10`)
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib`: `195 passed; 0 failed; 1 ignored` (`196` total, `+17` active tests over the `179` baseline; ignored: `mobile_sync::integration::resend_with_active_retime`, Flutter-driven loopback peer)
+- Shared fixture parity: LF-normalized `src-tauri/tests/fixtures/episode_identity.json` matches Mobile's `test/fixtures/episode_identity.json` byte-for-byte (`480` bytes).
+- Remaining open verification: Mobile stabilization items #1, #6, #7 and mirroring this register (plus updating the mirrored receipt note in `docs/contracts/desktop-mobile-protocol.md` and `docs/decisions/004-confirm-dictionary-import-before-success.md`) remain for the Mobile pass; cross-app `scripts/test-mobile-transfer.ps1`, physical Wi-Fi/Bonjour/multi-phone transfer checks, live Jimaku/AniList API checks, and native Qt/libmpv player binary playback were not exercised in host unit tests.
 
 For each change record the failing scenario, expected result, regression test name, fix commit, suites run and remaining device checks. Keep a risk open when only the happy path passes. If a hypothesis is disproved, record the exact fixture and the guard preventing it. Avoid real accounts, private libraries and production releases during reproduction.

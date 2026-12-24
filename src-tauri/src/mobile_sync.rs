@@ -96,6 +96,7 @@ struct BatchTransferCtx {
     ep_key: Option<String>,
     streamed: Arc<AtomicU64>,
     body_complete: Arc<AtomicBool>,
+    body_sent: Arc<tokio::sync::Notify>,
     batch_bytes_before: u64,
     batch_total_bytes: u64,
     batch_started: Instant,
@@ -652,6 +653,43 @@ impl UploadReceipt {
     }
 }
 
+// Mobile's `/api/upload-dictionary` has always replied with
+// `{ "ok": true, "dictionary": <title>, "terms": <count> }` (`terms` may be 0
+// for kanji, frequency, or pitch-accent dictionaries). Reject unrelated 2xx payloads.
+fn confirm_dictionary_receipt(body: &Value) -> Result<()> {
+    let ok = body.get("ok").and_then(Value::as_bool) == Some(true);
+    let has_title = body
+        .get("dictionary")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_terms = body.get("terms").and_then(Value::as_u64).is_some();
+    if ok && has_title && has_terms {
+        return Ok(());
+    }
+    bail!("Mobile did not return a valid dictionary import receipt. Check the device before retrying.")
+}
+
+#[test]
+fn dictionary_receipt_requires_mobile_import_fields() {
+    confirm_dictionary_receipt(&json!({"ok": true, "dictionary": "JMdict", "terms": 205000}))
+        .unwrap();
+    confirm_dictionary_receipt(&json!({"ok": true, "dictionary": "KANJIDIC", "terms": 0}))
+        .unwrap();
+    for invalid in [
+        json!({"app": "Kyomi", "protocolVersion": 2}),
+        json!({"ok": true}),
+        json!({"ok": false, "dictionary": "JMdict", "terms": 10}),
+        json!({"ok": true, "dictionary": "   ", "terms": 10}),
+        json!({"ok": true, "dictionary": "JMdict", "terms": -1}),
+        json!({"ok": true, "dictionary": "JMdict", "terms": "10"}),
+    ] {
+        assert!(
+            confirm_dictionary_receipt(&invalid).is_err(),
+            "expected rejection for {invalid}"
+        );
+    }
+}
+
 #[test]
 fn only_a_confirmed_identical_upload_is_counted_as_skipped() {
     for body in [None, Some(json!({"ok":true})), Some(json!({"unchanged":false}))] {
@@ -732,8 +770,8 @@ async fn stream_file_to_endpoint(
         if let Ok(ref bytes) = chunk_res {
             sent = sent.saturating_add(bytes.len() as u64);
             batch_prog.streamed.store(sent, Ordering::Relaxed);
-            if sent == total_bytes {
-                batch_prog.body_complete.store(true, Ordering::Release);
+            if sent == total_bytes && !batch_prog.body_complete.swap(true, Ordering::AcqRel) {
+                batch_prog.body_sent.notify_one();
             }
             if last_emit.elapsed() >= Duration::from_millis(100) || sent >= total_bytes {
                 last_emit = Instant::now();
@@ -775,6 +813,10 @@ async fn stream_file_to_endpoint(
         chunk_res
     });
 
+    if total_bytes == 0 && !batch.body_complete.swap(true, Ordering::AcqRel) {
+        batch.body_sent.notify_one();
+    }
+
     let resp = lan_upload_client()
         .post(endpoint_url)
         .header(reqwest::header::CONTENT_LENGTH, total_bytes)
@@ -798,7 +840,15 @@ async fn stream_file_to_endpoint(
         bail!("Mobile device returned HTTP {status} for {display_file_name}: {err_txt}");
     }
 
-    let reply = if endpoint_url.ends_with("&skipIdentical=true") {
+    let reply = if batch.kind == "dictionaries" {
+        let body = resp.json::<Value>().await.map_err(|_| {
+            anyhow!("Mobile did not return a valid dictionary import receipt for {display_file_name}. Check the device before retrying.")
+        })?;
+        confirm_dictionary_receipt(&body).map_err(|_| {
+            anyhow!("Mobile did not return a valid dictionary import receipt for {display_file_name}. Check the device before retrying.")
+        })?;
+        Some(body)
+    } else if endpoint_url.ends_with("&skipIdentical=true") {
         resp.json::<Value>().await.ok()
     } else {
         None
@@ -1011,6 +1061,7 @@ pub async fn transfer_episodes(
             ep_key: Some(ep_key.clone()),
             streamed: Arc::default(),
             body_complete: Arc::default(),
+            body_sent: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1158,11 +1209,34 @@ fn a_rejected_dictionary_does_not_block_the_next_archive() {
     assert!(summary.contains("Synced 1") && summary.contains("old.zip"));
 }
 
+// Bounded confirmation timeouts after a dictionary archive finishes streaming:
+// large archives (e.g. Jitendex) can take minutes to index into SQLite on
+// mobile, while cancelled uploads wait up to 60s (ADR 004) for the current receipt.
+const DICTIONARY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
+const DICTIONARY_CANCEL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// 1-click "Send Yomitan Dictionaries to Mobile" (`POST /api/upload-dictionary?filename=<dict.zip>`).
 pub async fn transfer_dictionaries(
     app: &impl TransferEvents,
     st: &AppState,
     base_url: &str,
+) -> Result<usize> {
+    transfer_dictionaries_with_timeouts(
+        app,
+        st,
+        base_url,
+        DICTIONARY_CONFIRM_TIMEOUT,
+        DICTIONARY_CANCEL_CONFIRM_TIMEOUT,
+    )
+    .await
+}
+
+async fn transfer_dictionaries_with_timeouts(
+    app: &impl TransferEvents,
+    st: &AppState,
+    base_url: &str,
+    confirm_timeout: Duration,
+    cancel_confirm_timeout: Duration,
 ) -> Result<usize> {
     st.mobile_transfer_cancel.store(false, Ordering::SeqCst);
 
@@ -1227,6 +1301,7 @@ pub async fn transfer_dictionaries(
             ep_key: None,
             streamed: Arc::default(),
             body_complete: Arc::default(),
+            body_sent: Arc::default(),
             batch_bytes_before: batch_bytes_done,
             batch_total_bytes,
             batch_started,
@@ -1243,21 +1318,30 @@ pub async fn transfer_dictionaries(
             &batch_ctx,
         );
         // Once the complete request has left the reader, Mobile may already
-        // be committing the dictionary. Stop the queue but keep its receipt.
+        // be committing the dictionary. Bound the confirmation wait whether
+        // cancelled or stalled, and keep its receipt before stopping the queue.
         tokio::pin!(transfer);
         let result = tokio::select! {
             result = &mut transfer => result,
             _ = async {
+                batch_ctx.body_sent.notified().await;
+                tokio::time::sleep(confirm_timeout).await;
+            } => {
+                Err(anyhow!(
+                    "Mobile did not confirm importing {fname} before the timeout. Check the device before retrying."
+                ))
+            }
+            _ = async {
                 while !st.mobile_transfer_cancel.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             } => {
                 if !batch_ctx.body_complete.load(Ordering::Acquire) {
                     Err(anyhow!("Dictionary transfer cancelled"))
                 } else {
-                    tokio::time::timeout(Duration::from_secs(60), &mut transfer)
+                    tokio::time::timeout(cancel_confirm_timeout, &mut transfer)
                         .await.unwrap_or_else(|_| Err(anyhow!(
-                            "Mobile did not confirm the import. Check the device before retrying."
+                            "Mobile did not confirm importing {fname} before the timeout. Check the device before retrying."
                         )))
                 }
             }
