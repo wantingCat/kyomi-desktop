@@ -31,10 +31,14 @@ pub struct Parsed {
     pub part: Option<u32>,
     pub episode: Option<u32>,
     pub episode_end: Option<u32>,
-    /// e.g. episode "12.5" — usually a recap/special.
+    /// e.g. episode "12.5" or "12.25" — usually a recap/special.
     pub episode_fraction: bool,
+    /// Single-digit fraction (`1..=9`) kept for compatibility with cached DB rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_digit: Option<u8>,
+    /// Canonical decimal fractional part without leading dot or trailing zeros (e.g. `"5"`, `"25"`, `"05"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_fraction_part: Option<String>,
     pub special: Option<SpecialKind>,
     pub special_number: Option<u32>,
     /// Openings, endings, PVs, menus, ... — not real content.
@@ -54,21 +58,43 @@ re!(RE_GROUP, r"^\s*[\[【]([^\]】]+)[\]】]");
 re!(RE_BRACKETS, r"[\[\(\{【（]([^\]\)\}】）]*)[\]\)\}】）]");
 re!(RE_YEAR, r"^\s*((?:19|20)\d{2})\s*$");
 re!(RE_EXTRA, r"(?i)(?:\b(?:NC\s?OP|NC\s?ED|NCOP\d*|NCED\d*|creditless|textless\s*(?:op|ed|opening|ending)|clean\s*(?:op|ed|opening|ending)|PV\s?\d*|CM\s?\d*|menu\s?\d*|trailer|teaser|preview|sample|bonus|making|featurette)\b|(?:^|\s)-\s*(?:opening|ending)(?:\s*\d+|\s*\([^)]*\))?\s*$)");
-re!(RE_TECH, r"(?i)\b(\d{3,4}p|\d{3,4}x\d{3,4}|4k|uhd|x26[45]|h\s?26[45]|hevc|avc|av1|aac(\s?\d\s\d|\d\.\d)?|flac|opus|e?ac3|dts(-hd)?|ddp?\s?\d(\s\d)?|truehd|web(-?dl|-?rip)?|bd(rip)?|blu-?ray|dvd(rip)?|hdtv|tv(rip)?|10-?bits?|8-?bits?|hi10p?|hdr(10)?|dual[- ]audio|multi[- ]?subs?|eng(lish)?[- ]?(subs?|dub)|subbed|dubbed|uncensored|uncut|remux|batch|complete|crunchyroll|amzn|dsnp|hidive|b-global|v\d)\b");
+re!(
+    RE_FPS,
+    r"(?i)(?:^|[\s.\-])(?:(?:23\.9(?:76?|8)|29\.970?|59\.940?|47\.952?|119\.880?|(?:24|25|30|48|50|60|120)\.0{1,3})|\d{2,3})[\s.]?fps\b"
+);
+re!(RE_AUDIO_CH, r"(?:^|[\s.])(2\.0|5\.1|7\.1)");
+re!(RE_TECH, r"(?i)\b(\d{3,4}p|\d{3,4}x\d{3,4}|4k|uhd|x[\s.]?26[45]|h[\s.]?26[45]|hevc|avc|av1|aac(?:[\s.]?\d[\s.]\d(?:ch)?)?|flac(?:[\s.]?\d[\s.]\d(?:ch)?)?|opus(?:[\s.]?\d[\s.]\d(?:ch)?)?|e?-?ac-?3(?:[\s.]?\d[\s.]\d(?:ch)?)?|dts(?:-?hd)?(?:[\s.]?\d[\s.]\d(?:ch)?)?|ddp?[\s.]?\d(?:[\s.]\d)?(?:ch)?|truehd(?:[\s.]?\d[\s.]\d(?:ch)?)?|lpcm(?:[\s.]?\d[\s.]\d(?:ch)?)?|(?:2\.0|5\.1|7\.1)ch|web(?:[-.\s]?(?:dl|rip))?|bd(?:rip)?|blu[-.\s]?ray|dvd(?:rip)?|hdtv|tv(?:rip)?|10[-.\s]?bits?|8[-.\s]?bits?|hi10p?|hdr(?:10)?|dual[-.\s]audio|multi[-.\s]?subs?|eng(?:lish)?[-.\s]?(?:subs?|dub)|subbed|dubbed|uncensored|uncut|remux|batch|complete|crunchyroll|amzn|dsnp|hidive|b-global|v\d)\b");
 re!(RE_CRC, r"(?i)\b[0-9a-f]{8}\b");
 re!(RE_SCENE_GROUP, r"-([A-Za-z0-9]+)\s*$");
+re!(
+    RE_SCENE_EP_FRAC,
+    r"(?ix)
+    (?:
+        \bS\d{1,2}\.?E\d{1,4}
+        | \b\d{1,2}x\d{1,4}
+        | \b(?:episode|episodio|ep|e)\.?\d{1,4}
+        | (?:^|[.\s])[-\u{2013}\u{2014}]\.?\d{1,4}
+        | \b(?:stage|turn)\.\d{1,3}
+        | 第\d{1,4}
+        | \b(?:ova|oad|ona|sp|specials?)\.?\d{1,3}
+        | \#\d{1,4}
+    )
+    (\.)(\d{1,2})(?:v\d)?
+    "
+);
 
 // Episode patterns, in priority order.
-re!(RE_SXXEYY, r"(?i)\bS(\d{1,2})\s?E(\d{1,4})(?:\.(\d))?(?:v(\d))?(?:\s?-\s?E?(\d{1,4}))?\b");
-re!(RE_NXNN, r"(?i)\b(\d{1,2})x(\d{1,3})\b");
-re!(RE_S_DASH_EP, r"(?i)\bS(\d{1,2})\s+-\s+(\d{1,4})(?:v(\d))?\b");
-re!(RE_DASH_EP, r"(?:^|\s)-\s+(\d{1,4})(?:\.(\d))?(?:v(\d))?(?:\s*-\s*(\d{1,4}))?(?:\s|$)");
-re!(RE_WORD_EP, r"(?i)\b(?:episode|episodio|ep\.?|e)\s?(\d{1,4})(?:v(\d))?\b");
-re!(RE_STAGE_EP, r"(?i)(?:^|\s-\s)(?:stage|turn)\s+(\d{1,3})(?:\.(\d))?(?:v(\d))?\b");
-re!(RE_JP_EP, r"第\s?(\d{1,4})\s?[話话集]");
-re!(RE_SPECIAL, r"(?i)\b(OVA|OAD|ONA|SP|specials?|movie|gekijouban|film)\s?(\d{1,3})?\b");
+re!(RE_SXXEYY, r"(?i)\bS(\d{1,2})\s?E(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?(?:\s?-\s?E?(\d{1,4}))?\b");
+re!(RE_NXNN, r"(?i)\b(\d{1,2})x(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?\b");
+re!(RE_S_DASH_EP, r"(?i)\bS(\d{1,2})\s+[-\u{2013}\u{2014}]\s+(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?\b");
+re!(RE_DASH_EP, r"(?:^|\s)[-\u{2013}\u{2014}]\s+(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?(?:\s*-\s*(\d{1,4}))?(?:\s|\.(?:\s|$)|$)");
+re!(RE_WORD_EP, r"(?i)\b(?:episode|episodio|ep\.?|e)\s?(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?\b");
+re!(RE_HASH_EP, r"(?i)(?:^|\s)#\s?(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?\b");
+re!(RE_STAGE_EP, r"(?i)(?:^|\s-\s)(?:stage|turn)\s+(\d{1,3})(?:\.(\d{1,2}))?(?:v(\d))?\b");
+re!(RE_JP_EP, r"第\s?(\d{1,4})(?:\.(\d{1,2}))?\s?[話话集]");
+re!(RE_SPECIAL, r"(?i)\b(OVA|OAD|ONA|SP|specials?|movie|gekijouban|film)(?:\s?(\d{1,3})(?:\.(\d{1,2}))?(?:v(\d))?)?\b");
 re!(RE_MOVIE_LABEL, r"(?i)\b(?:movie|film|gekijouban)\s*\d{0,3}\b");
-re!(RE_TRAILING_NUM, r"(?:^|\s)(\d{1,4})(?:v(\d))?\s*$");
+re!(RE_TRAILING_NUM, r"(?:^|\s)(\d{1,4})(?:\.(\d{1,2}))?(?:v(\d))?\s*$");
 
 // Season / part markers.
 re!(RE_SEASON_S, r"(?i)\bS(\d{1,2})\b");
@@ -81,6 +107,159 @@ re!(RE_JP_SEASON, r"第\s?(\d{1,2})\s?期");
 re!(RE_YEAR_SUFFIX, r"\s((?:19|20)\d{2})$");
 re!(RE_BATCH_RANGE, r"\s-?\s*\d{1,4}\s?[-~]\s?\d{1,4}\s*$");
 re!(RE_SPACES, r"\s+");
+
+/// Canonicalize a captured fractional digit string (e.g. `"5"` -> `Some("5")`,
+/// `"25"` -> `Some("25")`, `"50"` -> `Some("5")`, `"05"` -> `Some("05")`, `"0"`/`"00"` -> `None`).
+pub fn canonical_fraction(raw: &str) -> Option<String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+impl Parsed {
+    /// Canonical decimal fractional suffix (e.g. `"5"`, `"25"`, `"05"`),
+    /// compatible with legacy single-digit `fraction_digit` records.
+    pub fn fraction_part(&self) -> Option<String> {
+        self.episode_fraction_part
+            .as_deref()
+            .and_then(canonical_fraction)
+            .or_else(|| {
+                self.fraction_digit
+                    .filter(|&d| (1..=9).contains(&d))
+                    .map(|d| d.to_string())
+            })
+    }
+
+    /// Canonical decimal episode key (e.g. `"12"`, `"12.5"`, `"12.25"`).
+    /// Returns `None` if no episode number was parsed, or if `episode_fraction` is set
+    /// without a recoverable non-zero fractional part.
+    pub fn canonical_episode_key(&self) -> Option<String> {
+        let n = self.episode?;
+        if self.episode_fraction {
+            let frac = self.fraction_part()?;
+            Some(format!("{n}.{frac}"))
+        } else {
+            Some(n.to_string())
+        }
+    }
+}
+
+fn set_fraction(p: &mut Parsed, raw: Option<&str>) {
+    if let Some(frac) = raw.and_then(canonical_fraction) {
+        p.episode_fraction = true;
+        p.fraction_digit = if frac.len() == 1 {
+            frac.parse::<u8>().ok()
+        } else {
+            None
+        };
+        p.episode_fraction_part = Some(frac);
+    } else {
+        p.episode_fraction = false;
+        p.fraction_digit = None;
+        p.episode_fraction_part = None;
+    }
+}
+
+/// Returns true if `after` begins with `.` followed by 1..=3 ASCII digits (e.g. `.1`, `.97`, `.976`),
+/// indicating a multi-dot metadata tuple like `5.1` or `23.976` rather than a recap fraction
+/// followed by a 4-digit year (`.2024`) or text tag (`.Recap`).
+fn is_multi_dot_number_tail(after: &str) -> bool {
+    let Some(rest) = after.strip_prefix('.') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (1..=3).contains(&digits)
+}
+
+fn validated_fraction<'a>(s: &str, frac_match: Option<regex::Match<'a>>) -> Option<&'a str> {
+    let m = frac_match?;
+    let after = &s[m.end()..];
+    if is_multi_dot_number_tail(after) {
+        return None;
+    }
+    Some(m.as_str())
+}
+
+fn strip_audio_channels(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for m in RE_AUDIO_CH.find_iter(s) {
+        let full_start = m.start();
+        let full_end = m.end();
+        if full_start < last {
+            continue;
+        }
+        let after = &s[full_end..];
+        let valid_right = after.is_empty()
+            || matches!(after.as_bytes()[0], b' ' | b'\t' | b'.' | b'-');
+        if !valid_right {
+            continue;
+        }
+        let token = m.as_str().trim_start_matches([' ', '\t', '.']);
+        let before = s[..full_start].trim_end_matches([' ', '\t', '.']);
+        if before.is_empty() {
+            continue;
+        }
+        let prev_tok = before
+            .rsplit(|c: char| c.is_whitespace() || c == '.')
+            .next()
+            .unwrap_or("");
+        let prev_lower = prev_tok.to_ascii_lowercase();
+        let after_ep_keyword = matches!(
+            prev_lower.as_str(),
+            "-" | "\u{2013}" | "\u{2014}" | "ep" | "episode" | "episodio" | "e"
+                | "ova" | "oad" | "ona" | "sp" | "special" | "specials" | "stage" | "turn" | "#"
+        );
+        if after_ep_keyword {
+            continue;
+        }
+        // For `2.0`, require a preceding digit/episode token so titles like `Evangelion 2.0` survive.
+        if token == "2.0" && !prev_tok.ends_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        out.push_str(&s[last..full_start]);
+        out.push(' ');
+        last = full_end;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn replace_scene_dots(s: &str) -> String {
+    let mut preserved_dots = Vec::new();
+    for c in RE_SCENE_EP_FRAC.captures_iter(s) {
+        let Some(dot) = c.get(1) else { continue };
+        let Some(frac) = c.get(2) else { continue };
+        if canonical_fraction(frac.as_str()).is_none() {
+            continue;
+        }
+        let full_end = c.get(0).unwrap().end();
+        let after = &s[full_end..];
+        let clean_boundary = after
+            .chars()
+            .next()
+            .map_or(true, |ch| !ch.is_ascii_alphanumeric());
+        if !clean_boundary || is_multi_dot_number_tail(after) {
+            continue;
+        }
+        preserved_dots.push(dot.start());
+    }
+    let mut out = String::with_capacity(s.len());
+    for (idx, ch) in s.char_indices() {
+        if ch == '.' && !preserved_dots.contains(&idx) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Fold Romaji macrons and circumflexes (`ā`->`a`, `ī`->`i`, `ū`->`u`, `ē`->`e`, `ō`->`o`).
 pub fn fold_macrons(s: &str) -> String {
@@ -215,21 +394,29 @@ fn normalise(input: &str, p: &mut Parsed) -> String {
     s = RE_BRACKETS.replace_all(&s, " ").to_string();
 
     s = s.replace('_', " ");
-    let had_spaces = s.trim().contains(' ');
-    if !had_spaces {
+    let is_scene_dotted = !s.trim().contains(' ') && s.contains('.');
+    if is_scene_dotted {
         // Scene style: Title.S01E01.1080p.WEB.x264-GROUP
         if p.group.is_none() {
             if let Some(c) = RE_SCENE_GROUP.captures(&s) {
-                if s.contains('.') {
-                    p.group = Some(c[1].to_string());
-                    s = s[..c.get(0).unwrap().start()].to_string();
-                }
+                p.group = Some(c[1].to_string());
+                s = s[..c.get(0).unwrap().start()].to_string();
             }
         }
-        s = s.replace('.', " ");
     }
 
+    // Strip frame rates, codec/release tags, and standalone surround channels before
+    // converting scene dots so metadata like `23.976fps`, `5.1`, `AAC2.0`, `DDP5.1`,
+    // and `H.264` cannot be misread as fractional episode numbers.
+    s = RE_FPS.replace_all(&s, " ").to_string();
     s = RE_TECH.replace_all(&s, " ").to_string();
+    s = strip_audio_channels(&s);
+
+    if is_scene_dotted {
+        s = replace_scene_dots(&s);
+        s = RE_TECH.replace_all(&s, " ").to_string();
+    }
+
     s = RE_CRC.replace_all(&s, |caps: &regex::Captures| {
         // Only drop hex blobs that contain at least one digit and one letter (CRC32-like).
         let m = &caps[0];
@@ -277,39 +464,74 @@ pub fn parse_filename(name: &str) -> Parsed {
     if let Some(c) = RE_SXXEYY.captures(&s) {
         p.season = c[1].parse().ok();
         p.episode = c[2].parse().ok();
-        p.fraction_digit = c.get(3).and_then(|v| v.as_str().parse().ok());
-        p.episode_fraction = p.fraction_digit.is_some();
-        p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        let raw_frac = c.get(3);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        }
         p.episode_end = c.get(5).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_NXNN.captures(&s) {
         p.season = c[1].parse().ok();
         p.episode = c[2].parse().ok();
+        let raw_frac = c.get(3);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        }
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_S_DASH_EP.captures(&s) {
         p.season = c[1].parse().ok();
         p.episode = c[2].parse().ok();
-        p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        let raw_frac = c.get(3);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        }
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_DASH_EP.captures(&s) {
         p.episode = c[1].parse().ok();
-        p.fraction_digit = c.get(2).and_then(|v| v.as_str().parse().ok());
-        p.episode_fraction = p.fraction_digit.is_some();
-        p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        let raw_frac = c.get(2);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        }
         p.episode_end = c.get(4).and_then(|m| m.as_str().parse().ok());
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_JP_EP.captures(&s) {
         p.episode = c[1].parse().ok();
+        set_fraction(&mut p, c.get(2).map(|m| m.as_str()));
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_WORD_EP.captures(&s) {
         p.episode = c[1].parse().ok();
-        p.version = c.get(2).and_then(|m| m.as_str().parse().ok());
+        let raw_frac = c.get(2);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        }
+        title_end = Some(c.get(0).unwrap().start());
+    } else if let Some(c) = RE_HASH_EP.captures(&s) {
+        p.episode = c[1].parse().ok();
+        let raw_frac = c.get(2);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        }
         title_end = Some(c.get(0).unwrap().start());
     } else if let Some(c) = RE_STAGE_EP.captures(&s) {
         p.episode = c[1].parse().ok();
-        p.fraction_digit = c.get(2).and_then(|v| v.as_str().parse().ok());
-        p.episode_fraction = p.fraction_digit.is_some();
-        p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        let raw_frac = c.get(2);
+        let frac = validated_fraction(&s, raw_frac);
+        set_fraction(&mut p, frac);
+        if frac.is_some() || raw_frac.is_none() {
+            p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
+        }
         title_end = Some(c.get(0).unwrap().start());
     }
 
@@ -325,6 +547,19 @@ pub fn parse_filename(name: &str) -> Parsed {
         };
         p.special = Some(kind);
         p.special_number = c.get(2).and_then(|m| m.as_str().parse().ok());
+        if let Some(raw_frac) = c.get(3) {
+            if !p.episode_fraction {
+                if let Some(frac) = validated_fraction(special_scope, Some(raw_frac)) {
+                    set_fraction(&mut p, Some(frac));
+                    if p.episode_fraction && p.episode.is_none() {
+                        p.episode = p.special_number;
+                    }
+                }
+            }
+        }
+        if p.version.is_none() && (c.get(3).is_none() || p.episode_fraction) {
+            p.version = c.get(4).and_then(|m| m.as_str().parse().ok());
+        }
         let start = c.get(0).unwrap().start();
         // Title stops at the special marker ("Title OVA 2", "Title - SP1").
         title_end = Some(title_end.map_or(start, |e| e.min(start)));
@@ -339,9 +574,15 @@ pub fn parse_filename(name: &str) -> Parsed {
             let digits = c[1].len();
             let before = &s[..c.get(0).unwrap().start()];
             let looks_like_year = digits == 4 && (1900..=2099).contains(&n);
-            if (digits <= 3 || !before.trim().is_empty()) && !looks_like_year {
+            let raw_frac = c.get(2).map(|m| m.as_str());
+            let valid_frac_or_int = match raw_frac {
+                Some(raw) => canonical_fraction(raw).is_some(),
+                None => true,
+            };
+            if (digits <= 3 || !before.trim().is_empty()) && !looks_like_year && valid_frac_or_int {
                 p.episode = Some(n);
-                p.version = c.get(2).and_then(|m| m.as_str().parse().ok());
+                set_fraction(&mut p, raw_frac);
+                p.version = c.get(3).and_then(|m| m.as_str().parse().ok());
                 title_end = Some(c.get(0).unwrap().start());
             }
         }
@@ -796,5 +1037,165 @@ mod tests {
             ("Mob Psycho 100".into(), Some(2), Some(5))
         );
         assert_eq!(fold_macrons("Sōsō no Frieren: Yūsha Āīūēō"), "Soso no Frieren: Yusha Aiueo");
+    }
+
+    #[test]
+    fn scene_and_multiformat_fractional_episodes_are_preserved() {
+        let cases = [
+            ("Show.S01E12.5.1080p.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.5v2.mkv", Some(1), 12, "12.5", Some(5), Some(2)),
+            ("Show.S01E12.25v2.mkv", Some(1), 12, "12.25", None, Some(2)),
+            ("Show S01E12.25.mkv", Some(1), 12, "12.25", None, None),
+            ("Show.S01E12.25.1080p.mkv", Some(1), 12, "12.25", None, None),
+            ("Show.S01E12.50.1080p.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.05.1080p.mkv", Some(1), 12, "12.05", None, None),
+            ("Show.S01E12.5.2024.1080p.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.5.24fps.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.25.24fps.mkv", Some(1), 12, "12.25", None, None),
+            ("Show.S01E12.5.60fps.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.5.23.976fps.1080p.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.5.5.1.24fps.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show.S01E12.5.5.1.1080p.H.264-GRP.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("[Group] Show - 12.5.24fps.mkv", None, 12, "12.5", Some(5), None),
+            ("Show EP12.5.mkv", None, 12, "12.5", Some(5), None),
+            ("Show EP12.25.mkv", None, 12, "12.25", None, None),
+            ("Show.EP12.5.1080p.mkv", None, 12, "12.5", Some(5), None),
+            ("Show.EP.12.5.1080p.mkv", None, 12, "12.5", Some(5), None),
+            ("Show 1x12.5.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show 1x12.25v2.mkv", Some(1), 12, "12.25", None, Some(2)),
+            ("Show.1x12.5.1080p.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show 第12.5話.mkv", None, 12, "12.5", Some(5), None),
+            ("Show 第12.25話.mkv", None, 12, "12.25", None, None),
+            ("Show.第12.5話.1080p.mkv", None, 12, "12.5", Some(5), None),
+            ("Show S01 - 12.5.mkv", Some(1), 12, "12.5", Some(5), None),
+            ("Show S02 - 12.25v2.mkv", Some(2), 12, "12.25", None, Some(2)),
+            ("[Group] Show - 12.25.mkv", None, 12, "12.25", None, None),
+            ("[Group] Show - 12.25v2 [1080p].mkv", None, 12, "12.25", None, Some(2)),
+            ("Show - 12.25.1080p.mkv", None, 12, "12.25", None, None),
+            ("Show.S01E12.25.5.1.mkv", Some(1), 12, "12.25", None, None),
+            ("Show.S01E05.1.mkv", Some(1), 5, "5.1", Some(1), None),
+            ("Show #12.5.mkv", None, 12, "12.5", Some(5), None),
+            ("Show OVA 12.5.mkv", None, 12, "12.5", Some(5), None),
+            ("Show.OVA.12.5.1080p.mkv", None, 12, "12.5", Some(5), None),
+            ("Show - 5.1.mkv", None, 5, "5.1", Some(1), None),
+        ];
+        for (name, season, ep_num, key, legacy_digit, version) in cases {
+            let p = parse_filename(name);
+            assert_eq!(p.title, "Show", "{name}: {p:?}");
+            assert_eq!(p.season, season, "{name}: {p:?}");
+            assert_eq!(p.episode, Some(ep_num), "{name}: {p:?}");
+            assert!(p.episode_fraction, "{name}: expected episode_fraction = true, got {p:?}");
+            assert_eq!(p.fraction_digit, legacy_digit, "{name}: {p:?}");
+            assert_eq!(p.canonical_episode_key().as_deref(), Some(key), "{name}: {p:?}");
+            assert_eq!(p.version, version, "{name}: {p:?}");
+        }
+
+        // Neighboring integer episode stays a regular whole episode.
+        let regular = parse_filename("Show.S01E12.1080p.mkv");
+        assert_eq!(regular.season, Some(1));
+        assert_eq!(regular.episode, Some(12));
+        assert!(!regular.episode_fraction);
+        assert_eq!(regular.fraction_digit, None);
+        assert_eq!(regular.episode_fraction_part, None);
+        assert_eq!(regular.canonical_episode_key().as_deref(), Some("12"));
+
+        // Zero fraction collapses to regular whole episode.
+        let zero_frac = parse_filename("Show.S01E12.0.1080p.mkv");
+        assert_eq!(zero_frac.episode, Some(12));
+        assert!(!zero_frac.episode_fraction);
+        assert_eq!(zero_frac.canonical_episode_key().as_deref(), Some("12"));
+
+        // Legacy cached JSON deserializes cleanly with both single-digit and boolean-only shapes.
+        let legacy_digit: Parsed = serde_json::from_str(
+            r#"{"title":"Show","title_full":"Show","season":1,"part":null,"episode":12,"episode_end":null,"episode_fraction":true,"fraction_digit":5,"special":null,"special_number":null,"extra":false,"year":null,"group":null,"version":null}"#,
+        ).unwrap();
+        assert_eq!(legacy_digit.fraction_part().as_deref(), Some("5"));
+        assert_eq!(legacy_digit.canonical_episode_key().as_deref(), Some("12.5"));
+
+        let legacy_bool: Parsed = serde_json::from_str(
+            r#"{"title":"Show","title_full":"Show","season":1,"part":null,"episode":12,"episode_end":null,"episode_fraction":true,"special":null,"special_number":null,"extra":false,"year":null,"group":null,"version":null}"#,
+        ).unwrap();
+        assert_eq!(legacy_bool.fraction_part(), None);
+        assert_eq!(legacy_bool.canonical_episode_key(), None);
+    }
+
+    #[test]
+    fn release_metadata_does_not_create_false_fractions() {
+        for name in [
+            "Show.S01E01.23.976fps.mkv",
+            "Show.S01E01.23.98fps.mkv",
+            "Show.S01E01.29.97fps.mkv",
+            "Show.S01E01.59.94fps.mkv",
+            "Show.S01E01.24fps.mkv",
+            "Show.S01E01.5.1.mkv",
+            "Show.S01E01.5.1.24fps.mkv",
+            "Show.S01E01.2.0.mkv",
+            "Show.S01E01.2.0.24fps.mkv",
+            "Show.S01E01.7.1.mkv",
+            "Show.S01E01.AAC2.0.mkv",
+            "Show.S01E01.DDP5.1.mkv",
+            "Show.S01E01.H.264.mkv",
+            "Show.S01E01.1080p.mkv",
+            "Show.S01E01.2024.1080p.mkv",
+            "Show.S01E01.23.976fps.DDP5.1.H.264-GRP.mkv",
+            "Show S01E01.23.976fps.mkv",
+            "Show S01E01.29.97fps.mkv",
+            "Show S01E01.24fps.mkv",
+            "Show S01E01.5.1.mkv",
+            "Show S01E01.AAC2.0.mkv",
+            "Show S01E01.DDP5.1.mkv",
+            "Show S01E01.H.264.mkv",
+            "Show S01E01.2024.1080p.mkv",
+        ] {
+            let p = parse_filename(name);
+            assert_eq!(p.title, "Show", "{name}: {p:?}");
+            assert_eq!(p.season, Some(1), "{name}: {p:?}");
+            assert_eq!(p.episode, Some(1), "{name}: {p:?}");
+            assert!(!p.episode_fraction, "{name}: false fraction in {p:?}");
+            assert_eq!(p.fraction_digit, None, "{name}: {p:?}");
+            assert_eq!(p.episode_fraction_part, None, "{name}: {p:?}");
+            assert_eq!(p.canonical_episode_key().as_deref(), Some("1"), "{name}: {p:?}");
+        }
+
+        let v2 = parse_filename("Show.S01E01v2.mkv");
+        assert_eq!(v2.title, "Show");
+        assert_eq!(v2.season, Some(1));
+        assert_eq!(v2.episode, Some(1));
+        assert_eq!(v2.version, Some(2));
+        assert!(!v2.episode_fraction);
+        assert_eq!(v2.canonical_episode_key().as_deref(), Some("1"));
+
+        // Integer FPS directly after a dash-separated episode must not consume the episode number.
+        let dash_fps = parse_filename("[Group] Show - 12.24fps.mkv");
+        assert_eq!(dash_fps.group.as_deref(), Some("Group"));
+        assert_eq!(dash_fps.title, "Show");
+        assert_eq!(dash_fps.episode, Some(12));
+        assert!(!dash_fps.episode_fraction);
+        assert_eq!(dash_fps.canonical_episode_key().as_deref(), Some("12"));
+
+        let ova_year = parse_filename("Show.OVA.2024.1080p.mkv");
+        assert_eq!(ova_year.title, "Show");
+        assert_eq!(ova_year.special, Some(SpecialKind::Ova));
+        assert_eq!(ova_year.episode, None);
+        assert_eq!(ova_year.special_number, None);
+        assert!(!ova_year.episode_fraction);
+        assert_eq!(ova_year.canonical_episode_key(), None);
+
+        // Season/title digits before an episode in scene style never turn into fake decimals.
+        let s2_ep = parse_filename("Show.S2.05.1080p.mkv");
+        assert_eq!(s2_ep.season, Some(2));
+        assert_eq!(s2_ep.episode, Some(5));
+        assert!(!s2_ep.episode_fraction);
+
+        let mob = parse_filename("Mob.Psycho.100.05.1080p.mkv");
+        assert_eq!(mob.title, "Mob Psycho 100");
+        assert_eq!(mob.episode, Some(5));
+        assert!(!mob.episode_fraction);
+
+        // Movie title version number stays untouched.
+        let eva = parse_filename("Evangelion 2.0 You Can Not Advance.mkv");
+        assert_eq!(eva.title, "Evangelion 2.0 You Can Not Advance");
+        assert_eq!(eva.episode, None);
+        assert!(!eva.episode_fraction);
     }
 }

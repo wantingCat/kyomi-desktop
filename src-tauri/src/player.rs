@@ -829,7 +829,9 @@ async fn track(
             marked = true;
             mark_watched(&st.db(), &ep);
             player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
-            crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, ep.ep_key.parse().ok());
+            if let Some(ep_num) = crate::anilist_sync::scrobble_episode_number(&ep.ep_key) {
+                crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, Some(ep_num));
+            }
             let _ = app.emit("library-changed", ());
         } else if !marked && pos > 15.0 && ticks % 5 == 0 {
             save_progress(&st.db(), &ep, pos, dur);
@@ -843,7 +845,9 @@ async fn track(
             if !force_next && !marked && dur > 0.0 {
                 mark_watched(&st.db(), &ep);
                 player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
-                crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, ep.ep_key.parse().ok());
+                if let Some(ep_num) = crate::anilist_sync::scrobble_episode_number(&ep.ep_key) {
+                    crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, Some(ep_num));
+                }
                 let _ = app.emit("library-changed", ());
             }
             if !force_next && !p.autoplay {
@@ -930,7 +934,9 @@ async fn track(
         if reached(pos, dur, p.threshold) {
             mark_watched(&st.db(), &ep);
             player_completed_ep = Some((ep.anilist_id, ep.ep_key.clone(), ep.path.clone()));
-            crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, ep.ep_key.parse().ok());
+            if let Some(ep_num) = crate::anilist_sync::scrobble_episode_number(&ep.ep_key) {
+                crate::anilist_sync::on_episode_watched(&app, &st, ep.anilist_id, Some(ep_num));
+            }
         } else {
             save_progress(&st.db(), &ep, pos, dur);
         }

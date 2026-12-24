@@ -623,11 +623,47 @@ pub fn seed_default_prefs_if_missing(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn repair_fractional_local_files(tx: &Connection, include_unflagged: bool) -> Result<()> {
+    // Only repair old automatic integer matches in `local_files`. History can belong to the
+    // regular episode, so never move or delete `watch_state` or `watch_progress` based on the filename.
+    let sql = if include_unflagged {
+        "SELECT id, path, ep_key FROM local_files
+         WHERE ep_key IS NOT NULL AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''"
+    } else {
+        "SELECT id, path, ep_key FROM local_files
+         WHERE parsed LIKE '%\"episode_fraction\":true%'
+           AND ep_key IS NOT NULL AND ep_key NOT GLOB '*[^0-9]*' AND ep_key != ''"
+    };
+    let mut stmt = tx.prepare(sql)?;
+    let candidates = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, path, key) in candidates {
+        let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let parsed = crate::parser::parse_filename(name);
+        if parsed.episode_fraction && parsed.special.is_none() {
+            if let (Some(n), Some(ep_key)) = (parsed.episode, parsed.canonical_episode_key()) {
+                if n.to_string() == key {
+                    tx.execute(
+                        "UPDATE local_files SET ep_key = ?2, parsed = ?3 WHERE id = ?1",
+                        params![id, ep_key, serde_json::to_string(&parsed)?],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
         conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 7; COMMIT;"
+            "BEGIN; {SCHEMA_V1} PRAGMA user_version = 8; COMMIT;"
         ))?;
         return Ok(());
     }
@@ -786,29 +822,14 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE watch_progress ADD COLUMN updated_at_ms INTEGER;
              ALTER TABLE watch_state ADD COLUMN watched_at_ms INTEGER;",
         )?;
-        // Only repair old automatic integer matches. History can belong to the
-        // regular episode, so never move or delete it based on the filename.
-        {
-            let mut stmt = tx.prepare(
-                "SELECT id, path, ep_key FROM local_files
-                 WHERE parsed LIKE '%\"episode_fraction\":true%'
-                   AND ep_key IS NOT NULL AND ep_key NOT GLOB '*[^0-9]*'",
-            )?;
-            let candidates = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, path, key) in candidates {
-                let Some(name) = Path::new(&path).file_name().and_then(|n| n.to_str()) else { continue };
-                let parsed = crate::parser::parse_filename(name);
-                if let (Some(n), Some(d @ 1..=9)) = (parsed.episode, parsed.fraction_digit) {
-                    if n.to_string() == key {
-                        tx.execute("UPDATE local_files SET ep_key = ?2 WHERE id = ?1",
-                            params![id, format!("{n}.{d}")])?;
-                    }
-                }
-            }
-        }
+        repair_fractional_local_files(&tx, false)?;
         tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if version < 8 {
+        let tx = conn.unchecked_transaction()?;
+        repair_fractional_local_files(&tx, true)?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     Ok(())
@@ -1233,7 +1254,7 @@ mod tests {
         seed_default_prefs_if_missing(&conn).unwrap();
 
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
         let key: String = conn.query_row("SELECT ep_key FROM local_files WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(key, "12.5");
 
@@ -1273,5 +1294,82 @@ mod tests {
         assert_eq!(get_setting(&conn, "pref.anki_card_style").unwrap(), Some("vocab".into()));
         assert_eq!(get_setting(&conn, "pref.study_card_style").unwrap(), Some("vocab".into()));
         assert_eq!(get_setting(&conn, "pref.study_include_anki_in_selftest").unwrap(), Some("0".into()));
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_repairs_fractional_local_files_without_touching_history_or_neighbors() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("BEGIN; {SCHEMA_V1} PRAGMA user_version = 7; COMMIT;")).unwrap();
+        conn.execute("INSERT INTO libraries (id, name, kind, created_at) VALUES (1, 'Anime', 'anime', 1)", []).unwrap();
+        let rows = [
+            (1, "C:/Anime/Show/Show.S01E12.1080p.mkv", "12", r#"{"episode":12,"episode_fraction":false}"#),
+            (2, "C:/Anime/Show/Show.S01E12.5.1080p.mkv", "12", r#"{"episode":12,"episode_fraction":false}"#),
+            (3, "C:/Anime/Show/Show S01E12.25.mkv", "12", r#"{"episode":12,"episode_fraction":false}"#),
+            (4, "C:/Anime/Show/Show EP12.5.mkv", "12", r#"{"episode":12,"episode_fraction":false}"#),
+            (5, "C:/Anime/Show/Show 1x12.5.mkv", "12", r#"{"episode":12,"episode_fraction":false}"#),
+            (6, "C:/Anime/Show/Show.S01E01.23.976fps.mkv", "1", r#"{"episode":1,"episode_fraction":false}"#),
+            (7, "C:/Anime/Show/Show.S01E01.5.1.mkv", "1", r#"{"episode":1,"episode_fraction":false}"#),
+        ];
+        for (id, path, ep_key, parsed) in rows {
+            conn.execute(
+                "INSERT INTO local_files (id, library_id, path, size, mtime, parsed, anilist_id, ep_key, added_at)
+                 VALUES (?1, 1, ?2, 100, 1, ?3, 100, ?4, 1)",
+                params![id, path, parsed, ep_key],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms) VALUES (100, '12', 10, 10000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO watch_progress (anilist_id, ep_key, position, duration, updated_at, updated_at_ms)
+             VALUES (100, '12', 300.0, 1440.0, 10, 10000)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 8);
+
+        let key_for = |id: i64| -> String {
+            conn.query_row("SELECT ep_key FROM local_files WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(key_for(1), "12");
+        assert_eq!(key_for(2), "12.5");
+        assert_eq!(key_for(3), "12.25");
+        assert_eq!(key_for(4), "12.5");
+        assert_eq!(key_for(5), "12.5");
+        assert_eq!(key_for(6), "1");
+        assert_eq!(key_for(7), "1");
+
+        // Repaired parsed JSON preserves canonical multi-digit fraction metadata.
+        let parsed_25: crate::parser::Parsed = serde_json::from_str(
+            &conn.query_row::<String, _, _>("SELECT parsed FROM local_files WHERE id = 3", [], |r| r.get(0)).unwrap(),
+        )
+        .unwrap();
+        assert!(parsed_25.episode_fraction);
+        assert_eq!(parsed_25.canonical_episode_key().as_deref(), Some("12.25"));
+
+        // Watch history & progress for regular integer ep 12 are never moved or deleted.
+        let ws_keys: Vec<String> = conn
+            .prepare("SELECT ep_key FROM watch_state WHERE anilist_id = 100")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ws_keys, vec!["12".to_string()]);
+        let wp_keys: Vec<String> = conn
+            .prepare("SELECT ep_key FROM watch_progress WHERE anilist_id = 100")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(wp_keys, vec!["12".to_string()]);
     }
 }

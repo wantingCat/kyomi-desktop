@@ -264,4 +264,18 @@ fn fractional_recap_does_not_hijack_regular_autoplay_and_advances_after_recap() 
     // After watching Ep 12.5 directly, autoplay still advances cleanly to Ep 13
     let after_recap = next_episode(&conn, &Ep { anilist_id: 50, ep_key: "12.5".into(), path: String::new() }).unwrap();
     assert_eq!(after_recap.ep_key, "13");
+
+    // Multi-digit decimal recap 12.25 also advances cleanly to Ep 13 and keeps its own local resume/watched rows.
+    let full_db = Connection::open_in_memory().unwrap();
+    crate::db::migrate_for_tests(&full_db).unwrap();
+    let ep12 = Ep { anilist_id: 50, ep_key: "12".into(), path: "/anime/ep12.mkv".into() };
+    let ep12_25 = Ep { anilist_id: 50, ep_key: "12.25".into(), path: "/anime/ep12.25.mkv".into() };
+    save_progress(&full_db, &ep12, 400.0, 1440.0);
+    save_progress(&full_db, &ep12_25, 620.0, 1440.0);
+    assert_eq!(saved_progress(&full_db, 50, "12"), Some((400.0, 1440.0)));
+    assert_eq!(saved_progress(&full_db, 50, "12.25"), Some((620.0, 1440.0)));
+    mark_watched(&full_db, &ep12_25);
+    assert!(saved_progress(&full_db, 50, "12.25").is_none());
+    assert_eq!(saved_progress(&full_db, 50, "12"), Some((400.0, 1440.0)));
+    assert_eq!(next_episode(&conn, &ep12_25).unwrap().ep_key, "13");
 }

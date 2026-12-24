@@ -765,74 +765,96 @@ pub fn reconcile_cached_entries(conn: &Connection) {
     }
 }
 
+/// Return the whole episode number if `ep_key` is eligible for regular AniList scrobbling.
+/// Fractional recaps (`"12.5"`, `"12.25"`), specials (`"S1"`), extras, and non-positive keys return `None`.
+pub fn scrobble_episode_number(ep_key: &str) -> Option<i64> {
+    if ep_key.is_empty() || !ep_key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    ep_key.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+pub(crate) fn queue_episode_watched(conn: &Connection, anilist_id: i64, episode: Option<i64>) -> bool {
+    // Only eligible whole episodes may trigger regular AniList scrobble mutations.
+    let Some(ep_num) = episode.filter(|&n| n > 0) else {
+        return false;
+    };
+    let acct = get_account(conn);
+    if !acct.connected || !acct.auto_scrobble {
+        return false;
+    }
+    let local_prog = local_watched_progress(conn, anilist_id);
+    if local_prog <= 0 {
+        return false;
+    }
+    let total_eps: Option<i64> = conn
+        .query_row("SELECT episodes FROM media WHERE anilist_id = ?1", [anilist_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let remote = get_remote_entry(conn, anilist_id);
+    let (merged_prog, status, _, push) = if let Some(entry) = remote.as_ref().filter(|r| r.status == "REPEATING") {
+        if ep_num <= entry.progress {
+            return false;
+        }
+        (ep_num, Some("REPEATING".to_string()), false, true)
+    } else {
+        decide_merge(
+            local_prog,
+            total_eps,
+            remote.as_ref().map(|r| r.progress),
+            remote.as_ref().map(|r| r.status.as_str()),
+            true,
+        )
+    };
+    if !push && remote.as_ref().map(|r| r.progress) == Some(merged_prog) {
+        return false;
+    }
+    if status.as_deref() != Some("REPEATING") {
+        let _ = apply_remote_progress_to_local(conn, anilist_id, merged_prog);
+    }
+    let effective_status = status
+        .clone()
+        .or_else(|| remote.as_ref().map(|r| r.status.clone()))
+        .unwrap_or_else(|| "CURRENT".to_string());
+    let _ = conn.execute(
+        "INSERT INTO anilist_entries (anilist_id, entry_id, status, progress, score, updated_at)
+         VALUES (?1, NULL, ?2, ?3, ?4, ?5)
+         ON CONFLICT(anilist_id) DO UPDATE SET
+           status = excluded.status,
+           progress = excluded.progress,
+           updated_at = excluded.updated_at",
+        params![
+            anilist_id,
+            effective_status,
+            merged_prog,
+            remote.and_then(|r| r.score),
+            now()
+        ],
+    );
+    let _ = conn.execute(
+        "INSERT INTO anilist_scrobble_queue (anilist_id, progress, status, queued_at, last_error)
+         VALUES (?1, ?2, ?3, ?4, NULL)
+         ON CONFLICT(anilist_id) DO UPDATE SET
+           progress = MAX(anilist_scrobble_queue.progress, excluded.progress),
+           status = COALESCE(excluded.status, anilist_scrobble_queue.status),
+           queued_at = excluded.queued_at",
+        params![anilist_id, merged_prog, Some(effective_status), now()],
+    );
+    true
+}
+
 /// Enqueue a scrobble when an episode is marked watched locally, and trigger an immediate async flush to AniList.
 pub fn on_episode_watched(app: &AppHandle, st: &Arc<AppState>, anilist_id: i64, episode: Option<i64>) {
     let should_flush = {
         let conn = st.db();
-        let acct = get_account(&conn);
-        if !acct.connected || !acct.auto_scrobble {
-            return;
+        let queued = queue_episode_watched(&conn, anilist_id, episode);
+        if queued {
+            let updated_acct = get_account(&conn);
+            let _ = app.emit("anilist-changed", &updated_acct);
         }
-        let local_prog = local_watched_progress(&conn, anilist_id);
-        if local_prog <= 0 {
-            return;
-        }
-        let total_eps: Option<i64> = conn
-            .query_row("SELECT episodes FROM media WHERE anilist_id = ?1", [anilist_id], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-            .flatten();
-        let remote = get_remote_entry(&conn, anilist_id);
-        let (merged_prog, status, _, push) = if let Some(entry) = remote.as_ref().filter(|r| r.status == "REPEATING") {
-            let Some(n) = episode.filter(|&n| n > entry.progress) else { return };
-            (n, Some("REPEATING".to_string()), false, true)
-        } else {
-            decide_merge(
-                local_prog,
-                total_eps,
-                remote.as_ref().map(|r| r.progress),
-                remote.as_ref().map(|r| r.status.as_str()),
-                true,
-            )
-        };
-        if !push && remote.as_ref().map(|r| r.progress) == Some(merged_prog) {
-            return;
-        }
-        if status.as_deref() != Some("REPEATING") {
-            let _ = apply_remote_progress_to_local(&conn, anilist_id, merged_prog);
-        }
-        let effective_status = status
-            .clone()
-            .or_else(|| remote.as_ref().map(|r| r.status.clone()))
-            .unwrap_or_else(|| "CURRENT".to_string());
-        let _ = conn.execute(
-            "INSERT INTO anilist_entries (anilist_id, entry_id, status, progress, score, updated_at)
-             VALUES (?1, NULL, ?2, ?3, ?4, ?5)
-             ON CONFLICT(anilist_id) DO UPDATE SET
-               status = excluded.status,
-               progress = excluded.progress,
-               updated_at = excluded.updated_at",
-            params![
-                anilist_id,
-                effective_status,
-                merged_prog,
-                remote.and_then(|r| r.score),
-                now()
-            ],
-        );
-        let _ = conn.execute(
-            "INSERT INTO anilist_scrobble_queue (anilist_id, progress, status, queued_at, last_error)
-             VALUES (?1, ?2, ?3, ?4, NULL)
-             ON CONFLICT(anilist_id) DO UPDATE SET
-               progress = MAX(anilist_scrobble_queue.progress, excluded.progress),
-               status = COALESCE(excluded.status, anilist_scrobble_queue.status),
-               queued_at = excluded.queued_at",
-            params![anilist_id, merged_prog, Some(effective_status), now()],
-        );
-        let updated_acct = get_account(&conn);
-        let _ = app.emit("anilist-changed", &updated_acct);
-        true
+        queued
     };
     if should_flush {
         let app_c = app.clone();
@@ -1651,6 +1673,80 @@ mod tests {
         // `reconcile_cached_entries` must not resurrect ep 12 while queued
         reconcile_cached_entries(&conn);
         assert_eq!(local_watched_progress(&conn, 200), 11);
+    }
+
+    #[test]
+    fn fractional_episodes_never_advance_or_enqueue_anilist_scrobble() {
+        assert_eq!(scrobble_episode_number("12"), Some(12));
+        assert_eq!(scrobble_episode_number("1"), Some(1));
+        assert_eq!(scrobble_episode_number("12.5"), None);
+        assert_eq!(scrobble_episode_number("12.25"), None);
+        assert_eq!(scrobble_episode_number("S1"), None);
+        assert_eq!(scrobble_episode_number("S12.5"), None);
+        assert_eq!(scrobble_episode_number("extra:op"), None);
+        assert_eq!(scrobble_episode_number("0"), None);
+        assert_eq!(scrobble_episode_number(""), None);
+
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate_for_tests(&conn).unwrap();
+        db::set_setting(&conn, "anilist.token", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig").unwrap();
+        db::set_setting(&conn, "anilist.user_id", "42").unwrap();
+        conn.execute(
+            "INSERT INTO media (anilist_id, format, episodes, fetched_at) VALUES (300, 'TV', 24, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO anilist_entries (anilist_id, entry_id, status, progress, score, updated_at)
+             VALUES (300, 777, 'CURRENT', 10, NULL, 1000)",
+            [],
+        )
+        .unwrap();
+        apply_remote_progress_to_local(&conn, 300, 11).unwrap();
+
+        // Completing fractional episodes 12.5 and 12.25 locally does NOT advance progress or enqueue AniList updates,
+        // even when local regular progress (11) is already ahead of remote (10).
+        conn.execute(
+            "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
+             VALUES (300, '12.5', 2000, 2000000), (300, '12.25', 2001, 2001000)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(local_watched_progress(&conn, 300), 11);
+        assert!(!queue_episode_watched(&conn, 300, scrobble_episode_number("12.5")));
+        assert!(!queue_episode_watched(&conn, 300, scrobble_episode_number("12.25")));
+
+        let queued_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM anilist_scrobble_queue WHERE anilist_id = 300", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queued_cnt, 0);
+        let remote_prog: i64 = conn
+            .query_row("SELECT progress FROM anilist_entries WHERE anilist_id = 300", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remote_prog, 10);
+
+        // Completing neighboring regular whole episode 12 DOES advance and enqueue progress 12,
+        // while keeping local fractional watch history intact.
+        conn.execute(
+            "INSERT INTO watch_state (anilist_id, ep_key, watched_at, watched_at_ms)
+             VALUES (300, '12', 2002, 2002000)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(local_watched_progress(&conn, 300), 12);
+        assert!(queue_episode_watched(&conn, 300, scrobble_episode_number("12")));
+        let q_prog: i64 = conn
+            .query_row("SELECT progress FROM anilist_scrobble_queue WHERE anilist_id = 300", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q_prog, 12);
+        let frac_still_watched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM watch_state WHERE anilist_id = 300 AND ep_key IN ('12.5', '12.25')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(frac_still_watched, 2);
     }
 }
 

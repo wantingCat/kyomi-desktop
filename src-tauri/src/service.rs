@@ -756,32 +756,51 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
         return Ok(None);
     }
 
-    if p.episode_fraction {
-        // Older cached parses only retained a boolean. Recover the digit from the file.
-        let digit = p.fraction_digit.or_else(|| crate::parser::parse_filename(h.file_name).fraction_digit);
-        if let (Some(n), Some(d @ 1..=9)) = (p.episode, digit) {
+    let frac_part = if p.episode_fraction {
+        // Older cached parses only retained a boolean or single digit. Recover the canonical fraction from the file.
+        p.fraction_part()
+            .or_else(|| crate::parser::parse_filename(h.file_name).fraction_part())
+    } else {
+        None
+    };
+
+    if p.episode_fraction && p.special.is_none() && !h.special_folder {
+        if let (Some(n), Some(frac)) = (p.episode, frac_part.as_deref()) {
             let season = h.season.or(p.season).unwrap_or(1).max(1) as usize;
             let id = if season > 1 {
                 franchise_chain(st, base).await?.get(season - 1).copied().unwrap_or(base)
-            } else { base };
+            } else {
+                base
+            };
             if id != base {
                 ensure_episodes(st, id).await?;
             }
-            return Ok(Some((id, format!("{n}.{d}"))));
+            return Ok(Some((id, format!("{n}.{frac}"))));
         }
+        // Never fall through and corrupt an unrecoverable fractional recap into an integer episode.
+        return Ok(None);
     }
 
     if p.special.is_some() || h.special_folder {
         let n = p.special_number.or(p.episode).map(|n| n as i64);
+        if p.episode_fraction && frac_part.is_none() {
+            return Ok(None);
+        }
+        let num_key = |num: i64| -> String {
+            match frac_part.as_deref() {
+                Some(frac) => format!("{num}.{frac}"),
+                None => num.to_string(),
+            }
+        };
         let idx = db::episode_index(&st.db_read(), base)?;
         if let Some(n) = n {
-            let key = format!("S{n}");
+            let key = format!("S{}", num_key(n));
             if idx.iter().any(|(k, ..)| *k == key) {
                 return Ok(Some((base, key)));
             }
         }
         if matches!(base_format.as_str(), "OVA" | "SPECIAL" | "ONA") {
-            return Ok(Some((base, n.unwrap_or(1).to_string())));
+            return Ok(Some((base, num_key(n.unwrap_or(1)))));
         }
         let wanted = match p.special {
             Some(SpecialKind::Ova) => Some("OVA"),
@@ -803,7 +822,7 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
             if pool[0].episodes.map_or(true, |e| num <= e) {
                 ensure_media(st, pool[0].related_id).await?;
                 ensure_episodes(st, pool[0].related_id).await?;
-                return Ok(Some((pool[0].related_id, num.to_string())));
+                return Ok(Some((pool[0].related_id, num_key(num))));
             }
         } else if !h.file_name.is_empty() {
             // Match named OVAs/theatrical OVAs placed inside an `OVAs` folder (e.g. Nunnally in Wonderland, Akito the Exiled)
@@ -823,19 +842,17 @@ pub async fn resolve_file(st: &AppState, base: i64, h: FileHints<'_>) -> Result<
             let matched_ova = best_media_title_match(&st.db_read(), &title_cands, h.file_name, 0.78, 0.05);
             if let Some(matched_id) = matched_ova {
                 let matched_rel = rels.iter().find(|r| r.related_id == matched_id);
-                let num = if matched_rel.and_then(|r| r.format.as_deref()) == Some("MOVIE") {
-                    1
-                } else {
-                    n.unwrap_or(1)
-                };
+                let is_movie = matched_rel.and_then(|r| r.format.as_deref()) == Some("MOVIE");
+                let num = if is_movie { 1 } else { n.unwrap_or(1) };
                 if matched_rel.and_then(|r| r.episodes).map_or(true, |e| num <= e) {
                     ensure_media(st, matched_id).await?;
                     ensure_episodes(st, matched_id).await?;
-                    return Ok(Some((matched_id, num.to_string())));
+                    let key = if is_movie { "1".to_string() } else { num_key(num) };
+                    return Ok(Some((matched_id, key)));
                 }
             }
         }
-        return Ok(n.map(|n| (base, format!("S{n}"))));
+        return Ok(n.map(|n| (base, format!("S{}", num_key(n)))));
     }
 
     let Some(ep) = p.episode.map(|e| e as i64) else { return Ok(None) };
@@ -933,5 +950,129 @@ mod tests {
             best_media_title_match(&conn, &cands, "[EncoderGroup] Code Geass - Movie 01 [1080p].mkv", 0.72, 0.04),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_file_preserves_fractional_keys_and_neighboring_integers() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db::open(&dir.path().join("kyomi.db")).unwrap();
+        let fresh = now();
+        conn.execute(
+            "INSERT INTO media (anilist_id, title_romaji, format, status, episodes, fetched_at, episodes_fetched_at)
+             VALUES (100, 'Show', 'TV', 'FINISHED', 24, ?1, ?1),
+                    (200, 'Show Season 2', 'TV', 'FINISHED', 24, ?1, ?1),
+                    (300, 'Show OVA', 'OVA', 'FINISHED', 2, ?1, ?1)",
+            [fresh],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_relations (anilist_id, related_id, relation_type, format, media_type, episodes)
+             VALUES (100, 200, 'SEQUEL', 'TV', 'ANIME', 24)",
+            [],
+        )
+        .unwrap();
+        let st = AppState::new(conn, dir.path().into(), crate::watcher::WatcherHandle::new().0);
+
+        let tv_cases = [
+            ("Show.S01E12.1080p.mkv", Some((100, "12"))),
+            ("Show.S01E12.5.1080p.mkv", Some((100, "12.5"))),
+            ("Show.S01E12.5v2.mkv", Some((100, "12.5"))),
+            ("Show S01E12.25.mkv", Some((100, "12.25"))),
+            ("Show EP12.5.mkv", Some((100, "12.5"))),
+            ("Show 1x12.5.mkv", Some((100, "12.5"))),
+            ("Show 第12.5話.mkv", Some((100, "12.5"))),
+            ("Show S01 - 12.5.mkv", Some((100, "12.5"))),
+            ("[Group] Show - 12.25.mkv", Some((100, "12.25"))),
+            ("Show.S02E12.25.1080p.mkv", Some((200, "12.25"))),
+            ("Show.S01E01.23.976fps.mkv", Some((100, "1"))),
+            ("Show.S01E01.29.97fps.mkv", Some((100, "1"))),
+            ("Show.S01E01.24fps.mkv", Some((100, "1"))),
+            ("Show.S01E01.5.1.mkv", Some((100, "1"))),
+            ("Show.S01E01.AAC2.0.mkv", Some((100, "1"))),
+            ("Show.S01E01.DDP5.1.mkv", Some((100, "1"))),
+            ("Show.S01E01.H.264.mkv", Some((100, "1"))),
+            ("Show.S01E01.1080p.mkv", Some((100, "1"))),
+            ("Show.S01E01v2.mkv", Some((100, "1"))),
+            ("Show OVA 12.5.mkv", Some((100, "S12.5"))),
+        ];
+        for (name, expected) in tv_cases {
+            let parsed = crate::parser::parse_filename(name);
+            let res = resolve_file(
+                &st,
+                100,
+                FileHints {
+                    season: parsed.season,
+                    special_folder: false,
+                    movie_folder: false,
+                    extra_folder: false,
+                    file_name: name,
+                    parsed: &parsed,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res.as_ref().map(|(id, k)| (*id, k.as_str())),
+                expected,
+                "TV resolve_file failed for {name}"
+            );
+        }
+
+        // Standalone OVA owns fractional numbers directly without S-prefix.
+        let ova_frac = crate::parser::parse_filename("Show OVA 12.5.mkv");
+        let ova_res = resolve_file(
+            &st,
+            300,
+            FileHints {
+                season: None,
+                special_folder: false,
+                movie_folder: false,
+                extra_folder: false,
+                file_name: "Show OVA 12.5.mkv",
+                parsed: &ova_frac,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ova_res, Some((300, "12.5".to_string())));
+
+        // Legacy boolean-only cached Parsed recovers multi-digit decimal from filename.
+        let legacy_parsed = Parsed {
+            episode: Some(12),
+            episode_fraction: true,
+            ..Default::default()
+        };
+        let legacy_res = resolve_file(
+            &st,
+            100,
+            FileHints {
+                season: Some(1),
+                special_folder: false,
+                movie_folder: false,
+                extra_folder: false,
+                file_name: "Show S01E12.25.mkv",
+                parsed: &legacy_parsed,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_res, Some((100, "12.25".to_string())));
+
+        // Unrecoverable fractional Parsed never falls through and corrupts regular integer episode 12.
+        let unrecoverable_res = resolve_file(
+            &st,
+            100,
+            FileHints {
+                season: Some(1),
+                special_folder: false,
+                movie_folder: false,
+                extra_folder: false,
+                file_name: "",
+                parsed: &legacy_parsed,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unrecoverable_res, None);
     }
 }

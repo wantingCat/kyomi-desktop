@@ -975,7 +975,14 @@ async fn load_detail(st_arc: std::sync::Arc<AppState>, anilist_id: i64) -> CmdRe
                 }
             }
         }
-        d.episode_list.sort_by(|a, b| a.is_special.cmp(&b.is_special).then(a.number.cmp(&b.number)));
+        d.episode_list.sort_by(|a, b| {
+            let num = |k: &str| k.trim_start_matches('S').parse::<f64>().unwrap_or(f64::INFINITY);
+            a.is_special
+                .cmp(&b.is_special)
+                .then(a.number.cmp(&b.number))
+                .then_with(|| num(&a.ep_key).total_cmp(&num(&b.ep_key)))
+                .then_with(|| a.ep_key.cmp(&b.ep_key))
+        });
         {
             let mut subs_by_ep: HashMap<String, Vec<crate::subtitles::LinkedSubtitle>> = HashMap::new();
             for s in crate::subtitles::list_linked_subtitles(&conn, anilist_id).unwrap_or_default() {
@@ -1237,7 +1244,10 @@ pub async fn set_watched(
     let mut conn = st.db();
     let tx = conn.transaction().map_err(err)?;
     let mut newly_completed = 0i64;
-    let regular = ep_keys.iter().filter_map(|k| k.parse::<i64>().ok()).max();
+    let regular = ep_keys
+        .iter()
+        .filter_map(|k| crate::anilist_sync::scrobble_episode_number(k))
+        .max();
     for key in ep_keys {
         if watched {
             let first = record_manual_completion(&tx, anilist_id, &key, chrono::Utc::now().timestamp_millis())
@@ -1507,7 +1517,7 @@ fn up_next_item(conn: &rusqlite::Connection, ep: &player::Ep, at: i64) -> Option
             Ok(UpNextItem {
                 anilist_id: ep.anilist_id,
                 ep_key: ep.ep_key.clone(),
-                number: ep.ep_key.trim_start_matches('S').parse().unwrap_or(0),
+                number: ep.ep_key.trim_start_matches('S').split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0),
                 path: ep.path.clone(),
                 title_romaji: r.get(0)?,
                 title_english: r.get(1)?,

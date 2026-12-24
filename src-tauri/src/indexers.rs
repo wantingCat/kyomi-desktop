@@ -546,7 +546,7 @@ pub fn parse_release_metadata(title: &str) -> ReleaseMeta {
         is_batch,
         is_dual_audio,
         is_dub_only,
-        episode: if is_batch { None } else { parsed.episode.map(|e| e as i64) },
+        episode: if is_batch || parsed.episode_fraction { None } else { parsed.episode.map(|e| e as i64) },
         version,
     }
 }
