@@ -120,6 +120,10 @@ impl SeriesIdentity {
             return Some(local.to_string());
         }
 
+        if let Some((season, ep)) = extract_prefixed_fractional(stem) {
+            return Some(self.format_fractional_key(season, &ep));
+        }
+
         static SPECIAL: OnceLock<Regex> = OnceLock::new();
         if let Some(c) = SPECIAL
             .get_or_init(|| {
@@ -132,23 +136,21 @@ impl SeriesIdentity {
         {
             return Some(format!("S{}", &c[1]));
         }
-        static RECAP: OnceLock<Regex> = OnceLock::new();
-        if let Some(c) = RECAP
-            .get_or_init(|| {
-                Regex::new(
-                    r"(?i)(?:^|[\s._\-\[(]|e)0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])",
-                )
-                .unwrap()
-            })
-            .captures(stem)
-        {
-            return c[1].parse::<f64>().ok().map(|n| n.to_string());
+        if let Some(ep) = extract_bare_fractional(stem) {
+            return Some(ep);
         }
         static DOTTED: OnceLock<Regex> = OnceLock::new();
         let dotted = DOTTED
             .get_or_init(|| Regex::new(r"(?i)^[._](\d{1,4})(?:v\d+)?(?:[._\s\[(]|$)").unwrap());
-        for (start, _) in stem.match_indices(['.', '_']) {
+        for (start, delim) in stem.match_indices(['.', '_']) {
+            if delim == "." && is_decimal_dot(stem, start) {
+                continue;
+            }
             if let Some(c) = dotted.captures(&stem[start..]) {
+                let after = &stem[start + c.get(1).unwrap().end()..];
+                if has_decimal_tail(after) {
+                    continue;
+                }
                 let n = c[1].parse::<i64>().ok()?;
                 if !matches!(
                     n,
@@ -160,6 +162,177 @@ impl SeriesIdentity {
         }
         None
     }
+
+    fn format_fractional_key(&self, season: Option<i64>, ep: &str) -> String {
+        if let Some(season) = season {
+            if season == 0 {
+                return format!("S{ep}");
+            }
+            let has_known_season = self.targets.iter().any(|t| t.tvdb_season.is_some());
+            if has_known_season && !self.targets.iter().any(|t| t.tvdb_season == Some(season)) {
+                return format!("S{season:02}E{ep}");
+            }
+        }
+        ep.to_string()
+    }
+}
+
+fn parse_fractional_value(raw: &str) -> Option<String> {
+    let n = raw.parse::<f64>().ok()?;
+    if !n.is_finite() || n.fract() == 0.0 {
+        return None;
+    }
+    Some(n.to_string())
+}
+
+fn extract_prefixed_fractional(stem: &str) -> Option<(Option<i64>, String)> {
+    static RE_SXXEXX_FRAC: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_SXXEXX_FRAC
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:^|[\s._\-\[\(])s(\d{1,2})[\s._\-]*e0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])",
+            )
+            .unwrap()
+        })
+        .captures(stem)
+    {
+        if let (Ok(s), Some(ep)) = (c[1].parse::<i64>(), parse_fractional_value(&c[2])) {
+            return Some((Some(s), ep));
+        }
+    }
+
+    static RE_NXN_FRAC: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_NXN_FRAC
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:^|[\s._\-\[\(])(\d{1,2})x0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])",
+            )
+            .unwrap()
+        })
+        .captures(stem)
+    {
+        if let (Ok(s), Some(ep)) = (c[1].parse::<i64>(), parse_fractional_value(&c[2])) {
+            return Some((Some(s), ep));
+        }
+    }
+
+    static RE_EP_FRAC: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_EP_FRAC
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:^|[\s._\-\[\(])(?:episode|ep|e)\.?\s*0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])",
+            )
+            .unwrap()
+        })
+        .captures(stem)
+    {
+        if let Some(ep) = parse_fractional_value(&c[1]) {
+            return Some((None, ep));
+        }
+    }
+
+    static RE_HASH_FRAC: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_HASH_FRAC
+        .get_or_init(|| {
+            Regex::new(r"(?i)#\s*0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])").unwrap()
+        })
+        .captures(stem)
+    {
+        if let Some(ep) = parse_fractional_value(&c[1]) {
+            return Some((None, ep));
+        }
+    }
+
+    static RE_KANJI_FRAC: OnceLock<Regex> = OnceLock::new();
+    if let Some(c) = RE_KANJI_FRAC
+        .get_or_init(|| {
+            Regex::new(r"(?i)(?:第\s*|(?:^|[^\d]))0*(\d{1,4}\.\d{1,2})(?:v\d+)?\s*[話话集화]")
+                .unwrap()
+        })
+        .captures(stem)
+    {
+        if let Some(ep) = parse_fractional_value(&c[1]) {
+            return Some((None, ep));
+        }
+    }
+
+    None
+}
+
+fn extract_bare_fractional(stem: &str) -> Option<String> {
+    static RECAP: OnceLock<Regex> = OnceLock::new();
+    let re = RECAP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[(])0*(\d{1,4}\.\d{1,2})(?:v\d+)?(?:$|[\s._\-\[\]()])")
+            .unwrap()
+    });
+    for c in re.captures_iter(stem) {
+        let raw = &c[1];
+        let int_part = raw.split('.').next().and_then(|s| s.parse::<i64>().ok());
+        if let Some(n) = int_part {
+            if matches!(
+                n,
+                264 | 265 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 1970..=2099
+            ) {
+                continue;
+            }
+        }
+        if let Some(ep) = parse_fractional_value(raw) {
+            return Some(ep);
+        }
+    }
+    None
+}
+
+fn is_decimal_dot(stem: &str, dot_pos: usize) -> bool {
+    let prefix = &stem[..dot_pos];
+    let digit_start = prefix
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    if digit_start == dot_pos {
+        return false;
+    }
+    match prefix[digit_start..].parse::<i64>() {
+        Ok(n) => !matches!(
+            n,
+            264 | 265 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 1970..=2099
+        ),
+        Err(_) => true,
+    }
+}
+
+fn has_decimal_tail(after: &str) -> bool {
+    let Some(rest) = after.strip_prefix('.') else {
+        return false;
+    };
+    let digit_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digit_end == 0 {
+        return false;
+    }
+    let digits = &rest[..digit_end];
+    let tail = &rest[digit_end..];
+    if tail.starts_with("bit")
+        || tail.starts_with('p')
+        || tail.starts_with('i')
+        || tail.starts_with('k')
+    {
+        return false;
+    }
+    if let Ok(n) = digits.parse::<i64>() {
+        if matches!(
+            n,
+            264 | 265 | 480 | 576 | 720 | 1080 | 1440 | 2160 | 1970..=2099
+        ) {
+            return false;
+        }
+        if tail.starts_with("fps") && matches!(n, 24 | 25 | 30 | 50 | 60 | 120) {
+            return false;
+        }
+    }
+    true
 }
 
 fn strip_tag(stem: &str) -> String {
@@ -192,4 +365,32 @@ fn shared_episode_identities() {
             }
         }
     }
+}
+
+#[test]
+fn fractional_identity_forms_and_season_guards() {
+    let s1 = SeriesIdentity::for_test(&["Show".into()], Some(1), false);
+    assert_eq!(s1.key("Show EP12.5").as_deref(), Some("12.5"));
+    assert_eq!(s1.key("Show 1x13.5").as_deref(), Some("13.5"));
+    assert_eq!(s1.key("Show #12.5").as_deref(), Some("12.5"));
+    assert_eq!(s1.key("Show EP12.25").as_deref(), Some("12.25"));
+    assert_eq!(s1.key("Show 第12.5話").as_deref(), Some("12.5"));
+    assert_eq!(s1.key("Show S01E12.5").as_deref(), Some("12.5"));
+    assert_eq!(s1.key("Show S01 E12.5").as_deref(), Some("12.5"));
+    assert_eq!(s1.key("Show S02E12.5").as_deref(), Some("S02E12.5"));
+    assert_eq!(s1.key("Show 2x13.5").as_deref(), Some("S02E13.5"));
+    assert_eq!(s1.key("Show S00E12.5").as_deref(), Some("S12.5"));
+    assert!(!s1.accepts("Show S02E12.5", "12.5"));
+    assert!(!s1.accepts("Show S02E12.5", "5"));
+    assert!(!s1.accepts("Show EP12.5", "5"));
+    assert!(!s1.accepts("Show EP12.25", "25"));
+    // Dotted episode still works after release year/tags, while decimal fragments never become integers.
+    assert_eq!(s1.key("Show.2024.05.ja").as_deref(), Some("5"));
+    assert_eq!(s1.key("Show.05.24fps.ja").as_deref(), Some("5"));
+    assert_eq!(s1.key("Show.05.1080p.ja").as_deref(), Some("5"));
+    assert_eq!(s1.key("Show.05.2024.ja").as_deref(), Some("5"));
+    assert_eq!(s1.key("Show.23.976.ja"), None);
+    assert_eq!(s1.key("Show.23.976fps.ja"), None);
+    assert_eq!(s1.key("Show.29.97fps.ja"), None);
+    assert_eq!(s1.key("Show.v1.5.ja"), None);
 }

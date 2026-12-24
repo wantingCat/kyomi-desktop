@@ -139,7 +139,7 @@ pub struct JimakuFileItem {
     pub is_archive: bool,
     pub is_rar: bool,
     pub is_bilingual: bool,
-    pub detected_episode: Option<i64>,
+    pub detected_episode: Option<f64>,
     pub match_score: i64,
 }
 

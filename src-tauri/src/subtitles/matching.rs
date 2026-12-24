@@ -175,9 +175,13 @@ pub fn extract_sub_episode(stem: &str) -> (Option<i64>, Option<i64>) {
         }
     }
 
-    // 5. 第08話 / 08話 / 第08集
-    let re_kanji = RE_KANJI.get_or_init(|| Regex::new(r"第?\s*0*(\d{1,4})\s*[話话集화]").unwrap());
+    // 5. 第08話 / 08話 / 第08集 (never round fractional recaps like 第12.5話 down to 12)
+    let re_kanji =
+        RE_KANJI.get_or_init(|| Regex::new(r"第?\s*0*(\d{1,4})(\.\d{1,2})?\s*[話话集화]").unwrap());
     if let Some(c) = re_kanji.captures(stem) {
+        if c.get(2).is_some() {
+            return (None, None);
+        }
         if let Ok(ep) = c[1].parse::<i64>() {
             return (None, Some(ep));
         }

@@ -300,6 +300,16 @@ pub async fn jimaku_search_files_opts(
     episode: Option<i64>,
     force_refresh: bool,
 ) -> Result<JimakuSearchResponse> {
+    let ep_key = episode.map(|e| e.to_string());
+    jimaku_search_files_for_key(st, anilist_id, ep_key.as_deref(), force_refresh).await
+}
+
+pub async fn jimaku_search_files_for_key(
+    st: &AppState,
+    anilist_id: i64,
+    ep_key: Option<&str>,
+    force_refresh: bool,
+) -> Result<JimakuSearchResponse> {
     let api_key = {
         let conn = st.db_read();
         get_jimaku_api_key(&conn)
@@ -466,16 +476,20 @@ pub async fn jimaku_search_files_opts(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&name);
-        let detected_episode = identity.key(stem).and_then(|k| k.parse::<i64>().ok());
+        let detected_key = identity.key(stem);
+        let detected_episode = detected_key
+            .as_deref()
+            .and_then(|k| k.parse::<f64>().ok())
+            .filter(|n| n.is_finite());
 
         let mut match_score: i64 = 0;
-        if let Some(target_ep) = episode {
-            if detected_episode == Some(target_ep) {
+        if let Some(target_key) = ep_key {
+            if detected_key.as_deref() == Some(target_key) {
                 match_score += 100;
-            } else if is_zip && detected_episode.is_none() {
-                // Season pack archive
+            } else if is_zip && detected_key.is_none() {
+                // Season pack archive (only genuinely unnumbered archives)
                 match_score += 40;
-            } else if detected_episode.is_some() {
+            } else if detected_key.is_some() {
                 match_score -= 50;
             }
         }
@@ -734,8 +748,17 @@ async fn process_download(
         preview.matches.retain(|item| extracted.iter().any(|p| p == Path::new(&item.source_path)));
         let single_selected = if let [file] = extracted.as_slice() {
             let conn = st.db_read();
+            let identity = SeriesIdentity::load(&conn, anilist_id)?;
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            if !SeriesIdentity::load(&conn, anilist_id)?.accepts(stem, ep_key) {
+            let archive_stem = Path::new(file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let matches_target = match identity.key(stem).as_deref() {
+                Some(k) => k == ep_key,
+                None => identity.accepts(archive_stem, ep_key),
+            };
+            if !matches_target {
                 bail!("This archive belongs to a different episode. No files were changed.");
             }
             preview.matches.retain(|m| m.ep_key == ep_key);
@@ -963,6 +986,36 @@ async fn process_download(
     })
 }
 
+fn select_prefetch_candidate<'a>(
+    files: &'a [JimakuFileItem],
+    identity: &SeriesIdentity,
+    episode: i64,
+) -> Option<&'a JimakuFileItem> {
+    let target_key = episode.to_string();
+    let key_of = |f: &JimakuFileItem| {
+        let stem = Path::new(&f.name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&f.name);
+        identity.key(stem)
+    };
+    let is_exact = |f: &JimakuFileItem| key_of(f).as_deref() == Some(target_key.as_str());
+    let is_pack = |f: &JimakuFileItem| {
+        !f.is_rar && f.is_archive && f.detected_episode.is_none() && key_of(f).is_none()
+    };
+
+    files
+        .iter()
+        .find(|f| !f.is_rar && !f.is_bilingual && is_exact(f) && f.match_score >= 90)
+        .or_else(|| files.iter().find(|f| !f.is_bilingual && is_pack(f)))
+        .or_else(|| {
+            // Only fall back to a bilingual file if zero pure-Japanese files exist on Jimaku
+            // (`strip_bilingual_chinese_lines` will automatically clean out the Chinese lines!)
+            files.iter().find(|f| !f.is_rar && is_exact(f))
+        })
+        .or_else(|| files.iter().find(|f| is_pack(f)))
+}
+
 /// Check if Japanese subtitles for `(anilist_id, episode)` are available on Jimaku,
 /// and if so, prefetch & link them into `linked_subtitles` so they are ready immediately.
 pub async fn check_and_prefetch_jimaku_episode(
@@ -985,28 +1038,8 @@ pub async fn check_and_prefetch_jimaku_episode(
     let Ok(resp) = jimaku_search_files(st, anilist_id, Some(episode)).await else {
         return false;
     };
-    let Some(best) = resp
-        .files
-        .iter()
-        .find(|f| !f.is_rar && !f.is_bilingual && f.detected_episode == Some(episode) && f.match_score >= 90)
-        .or_else(|| {
-            resp.files
-                .iter()
-                .find(|f| !f.is_rar && !f.is_bilingual && f.is_archive && f.detected_episode.is_none())
-        })
-        .or_else(|| {
-            // Only fall back to a bilingual file if zero pure-Japanese files exist on Jimaku
-            // (`strip_bilingual_chinese_lines` will automatically clean out the Chinese lines!)
-            resp.files
-                .iter()
-                .find(|f| !f.is_rar && f.detected_episode == Some(episode))
-        })
-        .or_else(|| {
-            resp.files
-                .iter()
-                .find(|f| !f.is_rar && f.is_archive && f.detected_episode.is_none())
-        })
-    else {
+    let identity = SeriesIdentity::load(&st.db_read(), anilist_id).unwrap_or_default();
+    let Some(best) = select_prefetch_candidate(&resp.files, &identity, episode) else {
         return false;
     };
 
@@ -1047,4 +1080,354 @@ fn season_zero_requires_an_exact_unambiguous_mapping() {
     assert_eq!(resolve_episode_target(Some(0),7,&targets,0).unwrap().0.number, 1);
     assert!(resolve_episode_target(Some(0),1,&targets,0).is_err());
     assert!(resolve_episode_target(Some(0),7,&[ep.clone(),ep],0).is_err());
+}
+
+#[cfg(test)]
+fn single_entry_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut crc_hasher = flate2::Crc::new();
+    crc_hasher.update(payload);
+    let crc = crc_hasher.sum();
+    let mut local = vec![0u8; 30];
+    local[..4].copy_from_slice(b"PK\x03\x04");
+    local[4..6].copy_from_slice(&20u16.to_le_bytes());
+    local[14..18].copy_from_slice(&crc.to_le_bytes());
+    local[18..22].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    local[22..26].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    local[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    let mut central = vec![0u8; 46];
+    central[..4].copy_from_slice(b"PK\x01\x02");
+    central[6..30].copy_from_slice(&local[4..28]);
+    central.extend_from_slice(name_bytes);
+    local.extend_from_slice(name_bytes);
+    local.extend_from_slice(payload);
+    let mut end = vec![0u8; 22];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8..10].copy_from_slice(&1u16.to_le_bytes());
+    end[10..12].copy_from_slice(&1u16.to_le_bytes());
+    end[12..16].copy_from_slice(&(central.len() as u32).to_le_bytes());
+    end[16..20].copy_from_slice(&(local.len() as u32).to_le_bytes());
+    [local, central, end].concat()
+}
+
+#[tokio::test]
+async fn fractional_jimaku_names_never_rank_or_install_as_episode_five_or_wrong_season() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::open(&dir.path().join("kyomi.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO libraries(id,name,created_at) VALUES(1,'test',0);
+         INSERT INTO media(anilist_id,title_romaji,format,fetched_at) VALUES(1,'Show','TV',0);
+         INSERT INTO settings(key,value) VALUES('pref.jimaku_api_key','test-key');",
+    )
+    .unwrap();
+    for ep in [1i64, 5, 12, 25] {
+        db.execute(
+            "INSERT INTO episodes(anilist_id,ep_key,number,tvdb_season,tvdb_episode,is_special)
+             VALUES(1,?1,?2,1,?2,0)",
+            params![ep.to_string(), ep],
+        )
+        .unwrap();
+    }
+    for key in ["5", "25", "12.5", "13.5", "12.25"] {
+        let video = dir.path().join(format!("{key}.mkv"));
+        std::fs::write(&video, b"video").unwrap();
+        let sidecar = video.with_extension("ja.srt");
+        std::fs::write(&sidecar, format!("orig-{key}")).unwrap();
+        db.execute(
+            "INSERT INTO local_files(library_id,path,size,mtime,parsed,anilist_id,ep_key,added_at)
+             VALUES(1,?1,5,0,'{}',1,?2,0)",
+            params![video.to_string_lossy(), key],
+        )
+        .unwrap();
+        if key == "5" || key == "25" {
+            upsert_linked_subtitle(
+                &db,
+                1,
+                key,
+                &sidecar.to_string_lossy(),
+                "ja",
+                false,
+                "sidecar",
+                false,
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    let entry = serde_json::json!({"id": 99, "name": "Show", "anilistId": 1});
+    let raw_files = serde_json::json!([
+        {"name": "Show S01E05.srt", "url": "https://jimaku.cc/f/ep5", "size": 100},
+        {"name": "Show Complete Pack.zip", "url": "https://jimaku.cc/f/pack", "size": 200},
+        {"name": "Show EP12.5.srt", "url": "https://jimaku.cc/f/ep12_5", "size": 100},
+        {"name": "Show 1x13.5.srt", "url": "https://jimaku.cc/f/1x13_5", "size": 100},
+        {"name": "Show #12.5.srt", "url": "https://jimaku.cc/f/hash12_5", "size": 100},
+        {"name": "Show EP12.25.srt", "url": "https://jimaku.cc/f/ep12_25", "size": 100},
+        {"name": "Show 第12.5話.srt", "url": "https://jimaku.cc/f/kanji12_5", "size": 100},
+        {"name": "Show S01E12.5.srt", "url": "https://jimaku.cc/f/s01e12_5", "size": 100},
+        {"name": "Show S02E12.5.srt", "url": "https://jimaku.cc/f/s02e12_5", "size": 100},
+        {"name": "Show 2x13.5.srt", "url": "https://jimaku.cc/f/2x13_5", "size": 100},
+        {"name": "Show S01E12.5.zip", "url": "https://jimaku.cc/f/s01e12_5_zip", "size": 150},
+        {"name": "Show S02E12.5.zip", "url": "https://jimaku.cc/f/s02e12_5_zip", "size": 150}
+    ]);
+    db.execute(
+        "INSERT INTO jimaku_cache(cache_key,payload,fetched_at) VALUES('entry:1',?1,?2),('files:99',?3,?2)",
+        params![entry.to_string(), now(), raw_files.to_string()],
+    )
+    .unwrap();
+
+    let state = AppState::new(db, dir.path().into(), crate::watcher::WatcherHandle::new().0);
+
+    // Integer extractor declines all fractional forms without rounding.
+    for stem in [
+        "Show EP12.5",
+        "Show 1x13.5",
+        "Show #12.5",
+        "Show EP12.25",
+        "Show 第12.5話",
+        "Show S01E12.5",
+        "Show S02E12.5",
+    ] {
+        assert_eq!(extract_sub_episode(stem), (None, None), "{stem}");
+    }
+
+    // Search scoring for episode 5: none of the fractional names or recap ZIPs may match ep 5 or get +40 pack boost.
+    let res5 = jimaku_search_files(&state, 1, Some(5)).await.unwrap();
+    let score_of = |name: &str| res5.files.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(score_of("Show S01E05.srt").match_score, 115);
+    assert_eq!(score_of("Show S01E05.srt").detected_episode, Some(5.0));
+    assert_eq!(score_of("Show Complete Pack.zip").match_score, 45);
+    assert_eq!(score_of("Show Complete Pack.zip").detected_episode, None);
+    for (name, expected_ep) in [
+        ("Show EP12.5.srt", Some(12.5)),
+        ("Show 1x13.5.srt", Some(13.5)),
+        ("Show #12.5.srt", Some(12.5)),
+        ("Show EP12.25.srt", Some(12.25)),
+        ("Show 第12.5話.srt", Some(12.5)),
+        ("Show S01E12.5.srt", Some(12.5)),
+        ("Show S02E12.5.srt", None),
+        ("Show 2x13.5.srt", None),
+    ] {
+        let item = score_of(name);
+        assert_eq!(item.detected_episode, expected_ep, "{name}");
+        assert!(
+            item.match_score < 0,
+            "{name} should be penalized for ep 5, got score={} detected={:?}",
+            item.match_score,
+            item.detected_episode
+        );
+    }
+    for (zip_name, expected_ep) in [
+        ("Show S01E12.5.zip", Some(12.5)),
+        ("Show S02E12.5.zip", None),
+    ] {
+        let recap_zip = score_of(zip_name);
+        assert_eq!(recap_zip.detected_episode, expected_ep, "{zip_name}");
+        assert!(
+            recap_zip.match_score < 0,
+            "{zip_name} must not get +40 season-pack boost, got score={}",
+            recap_zip.match_score
+        );
+    }
+
+    // Search scoring for episode 25: EP12.25 must not match episode 25.
+    let res25 = jimaku_search_files(&state, 1, Some(25)).await.unwrap();
+    let ep12_25_for_25 = res25
+        .files
+        .iter()
+        .find(|f| f.name == "Show EP12.25.srt")
+        .unwrap();
+    assert_eq!(ep12_25_for_25.detected_episode, Some(12.25));
+    assert!(ep12_25_for_25.match_score < 0);
+
+    // Auto-prefetch must never pick fractional files or recap/wrong-season ZIPs for episode 5.
+    let identity = SeriesIdentity::load(&state.db_read(), 1).unwrap();
+    let only_recaps: Vec<JimakuFileItem> = res5
+        .files
+        .iter()
+        .filter(|f| f.name != "Show S01E05.srt" && f.name != "Show Complete Pack.zip")
+        .cloned()
+        .collect();
+    assert!(select_prefetch_candidate(&only_recaps, &identity, 5).is_none());
+    let without_ep5: Vec<JimakuFileItem> = res5
+        .files
+        .iter()
+        .filter(|f| f.name != "Show S01E05.srt")
+        .cloned()
+        .collect();
+    assert_eq!(
+        select_prefetch_candidate(&without_ep5, &identity, 5)
+            .map(|f| f.name.as_str()),
+        Some("Show Complete Pack.zip")
+    );
+
+    // Search scoring targeting recap keys ranks matching recaps at top and penalizes conflicting seasons.
+    let res_12_5 = jimaku_search_files_for_key(&state, 1, Some("12.5"), false)
+        .await
+        .unwrap();
+    for name in [
+        "Show EP12.5.srt",
+        "Show #12.5.srt",
+        "Show 第12.5話.srt",
+        "Show S01E12.5.srt",
+        "Show S01E12.5.zip",
+    ] {
+        let item = res_12_5.files.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            item.match_score >= 100,
+            "{name} should match recap 12.5, got {}",
+            item.match_score
+        );
+    }
+    for name in ["Show S02E12.5.srt", "Show S02E12.5.zip", "Show S01E05.srt"] {
+        let item = res_12_5.files.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            item.match_score < 0,
+            "{name} must not rank for Season 1 recap 12.5, got {}",
+            item.match_score
+        );
+    }
+    let res_13_5 = jimaku_search_files_for_key(&state, 1, Some("13.5"), false)
+        .await
+        .unwrap();
+    assert!(
+        res_13_5
+            .files
+            .iter()
+            .find(|f| f.name == "Show 1x13.5.srt")
+            .unwrap()
+            .match_score
+            >= 100
+    );
+    assert!(
+        res_13_5
+            .files
+            .iter()
+            .find(|f| f.name == "Show 2x13.5.srt")
+            .unwrap()
+            .match_score
+            < 0
+    );
+    let res_12_25 = jimaku_search_files_for_key(&state, 1, Some("12.25"), false)
+        .await
+        .unwrap();
+    assert!(
+        res_12_25
+            .files
+            .iter()
+            .find(|f| f.name == "Show EP12.25.srt")
+            .unwrap()
+            .match_score
+            >= 100
+    );
+
+    // Direct download and single-file ZIP must reject fractional names for episode 5 and 25, preserving state.
+    for name in [
+        "Show EP12.5.srt",
+        "Show 1x13.5.srt",
+        "Show #12.5.srt",
+        "Show 第12.5話.srt",
+        "Show S01E12.5.srt",
+        "Show S02E12.5.srt",
+    ] {
+        assert!(
+            process_download(&state, 1, "5", name, Some("srt".into()), b"bad".to_vec(), false, false)
+                .await
+                .is_err(),
+            "direct {name} must be rejected for ep 5"
+        );
+        assert!(
+            process_download(&state, 1, "5", "recap.zip", None, single_entry_zip(name, b"bad"), false, false)
+                .await
+                .is_err(),
+            "zip {name} must be rejected for ep 5"
+        );
+    }
+    assert!(
+        process_download(
+            &state,
+            1,
+            "5",
+            "Show S01E12.5.zip",
+            None,
+            single_entry_zip("sub.ja.srt", b"bad"),
+            false,
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        process_download(&state, 1, "25", "Show EP12.25.srt", Some("srt".into()), b"bad".to_vec(), false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        process_download(&state, 1, "25", "recap.zip", None, single_entry_zip("Show EP12.25.srt", b"bad"), false, false)
+            .await
+            .is_err()
+    );
+
+    // Conflicting season S02E12.5 / 2x13.5 must be rejected for Season 1 recaps.
+    assert!(
+        process_download(&state, 1, "12.5", "Show S02E12.5.srt", Some("srt".into()), b"bad".to_vec(), false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        process_download(&state, 1, "12.5", "Show S02E12.5.zip", None, single_entry_zip("Show S02E12.5.srt", b"bad"), false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        process_download(&state, 1, "12.5", "Show S02E12.5.zip", None, single_entry_zip("sub.ja.srt", b"bad"), false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        process_download(&state, 1, "13.5", "Show 2x13.5.srt", Some("srt".into()), b"bad".to_vec(), false, false)
+            .await
+            .is_err()
+    );
+
+    // Unrelated episode 5 and 25 files and DB links remain completely untouched.
+    assert_eq!(std::fs::read(dir.path().join("5.ja.srt")).unwrap(), b"orig-5");
+    assert_eq!(std::fs::read(dir.path().join("25.ja.srt")).unwrap(), b"orig-25");
+    assert_eq!(
+        episode_subtitle_paths(&state.db(), 1, "5"),
+        vec![dir.path().join("5.ja.srt").to_string_lossy().to_string()]
+    );
+    assert_eq!(
+        episode_subtitle_paths(&state.db(), 1, "25"),
+        vec![dir.path().join("25.ja.srt").to_string_lossy().to_string()]
+    );
+
+    // Correct recap targeting across direct download and single-file ZIP.
+    for (key, name) in [
+        ("12.5", "Show EP12.5.srt"),
+        ("12.5", "Show #12.5.srt"),
+        ("12.5", "Show 第12.5話.srt"),
+        ("12.5", "Show S01E12.5.srt"),
+        ("13.5", "Show 1x13.5.srt"),
+        ("12.25", "Show EP12.25.srt"),
+    ] {
+        process_download(&state, 1, key, name, Some("srt".into()), b"direct-ok".to_vec(), false, false)
+            .await
+            .unwrap_or_else(|e| panic!("direct {name} should target {key}: {e}"));
+        assert_eq!(std::fs::read(dir.path().join(format!("{key}.ja.srt"))).unwrap(), b"direct-ok");
+        process_download(&state, 1, key, "recap.zip", None, single_entry_zip(name, b"zip-ok"), false, false)
+            .await
+            .unwrap_or_else(|e| panic!("zip {name} should target {key}: {e}"));
+        assert_eq!(std::fs::read(dir.path().join(format!("{key}.ja.srt"))).unwrap(), b"zip-ok");
+    }
+    assert_eq!(std::fs::read(dir.path().join("5.ja.srt")).unwrap(), b"orig-5");
+    assert_eq!(std::fs::read(dir.path().join("25.ja.srt")).unwrap(), b"orig-25");
+    assert_eq!(
+        episode_subtitle_paths(&state.db(), 1, "5"),
+        vec![dir.path().join("5.ja.srt").to_string_lossy().to_string()]
+    );
+    assert_eq!(
+        episode_subtitle_paths(&state.db(), 1, "25"),
+        vec![dir.path().join("25.ja.srt").to_string_lossy().to_string()]
+    );
 }
